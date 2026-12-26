@@ -7,6 +7,11 @@ if [ ! -x ".venv/bin/python" ]; then
   bash ./install.sh || true
 fi
 
+# Make sure the PDF reader is present in an older .venv created before pypdf was included.
+if [ -x ".venv/bin/python" ] && ! ".venv/bin/python" -c 'import pypdf' >/dev/null 2>&1; then
+  ".venv/bin/python" -m pip install -r requirements.txt >/dev/null 2>&1 || true
+fi
+
 if [ -x ".venv/bin/python" ]; then
   # shellcheck disable=SC1091
   source ".venv/bin/activate"

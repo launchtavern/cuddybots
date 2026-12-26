@@ -31,9 +31,15 @@ fi
 
 echo " Installing requirements..."
 ".venv/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
-if ! ".venv/bin/python" -m pip install -r requirements.txt; then
+".venv/bin/python" -m pip install -r requirements.txt || true
+if ! ".venv/bin/python" -c 'import pypdf' >/dev/null 2>&1; then
+  echo " Retrying the PDF reader install..."
+  ".venv/bin/python" -m pip install 'pypdf>=4.0.0' || true
+fi
+if ! ".venv/bin/python" -c 'import pypdf' >/dev/null 2>&1; then
   echo
-  echo " Optional extras could not be installed. Local Bot Studio still runs without them."
+  echo " The PDF reader pypdf could not be installed. Local Bot Studio still runs,"
+  echo " but PDFs may not index until you run: .venv/bin/python -m pip install pypdf"
 fi
 
 chmod +x start.sh "Local-Bot-Studio.command" 2>/dev/null || true

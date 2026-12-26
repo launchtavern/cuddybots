@@ -13,6 +13,10 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 
+rem Make sure the PDF reader is present in an older .venv created before pypdf was included.
+".venv\Scripts\python.exe" -c "import pypdf" >nul 2>nul
+if errorlevel 1 ".venv\Scripts\python.exe" -m pip install -r requirements.txt >nul 2>nul
+
 call ".venv\Scripts\activate.bat"
 if not defined BOT_STUDIO_PORT set "BOT_STUDIO_PORT=8765"
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local Bot Studio v1.5 — Pure Python 3 stdlib backend.
+Local Bot Studio v1.5: Pure Python 3 stdlib backend.
 Serves the single-page UI + REST API + SSE streaming chat + safe local tools + routines + tasks.
 """
 import html
@@ -24,13 +24,16 @@ from pathlib import Path
 import db
 import browser_tools
 import staging_tools
+import mcp_client
+import store_catalog
+import knowledge_base
 
 # Windows: never let child console programs (nvidia-smi, netstat, tasklist, taskkill,
 # llama-server, tool commands) pop up or flash a console window.
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST = os.environ.get("BOT_STUDIO_HOST", "127.0.0.1")
@@ -946,7 +949,7 @@ def check_writing_quality(text: str) -> dict:
     raw = (text or "").strip()
     issues = []
 
-    em_cnt = raw.count("—")
+    em_cnt = raw.count("\u2014")
     if em_cnt:
         issues.append(f"Contains {em_cnt} em dash character(s). Replace with commas, periods, or parentheses.")
 
@@ -1098,6 +1101,62 @@ def compact_tool_output(text: str, limit: int = 1100) -> str:
         size += len(line) + 1
     return "\n".join(out) + "\n... [truncated for context]"
 
+def get_browser_settings() -> dict:
+    raw = db.get_setting("browser_settings", None)
+    if not isinstance(raw, dict):
+        return {"enabled": True, "mode": "headless"}
+    mode = str(raw.get("mode") or "headless").strip().lower()
+    if mode not in ("headless", "visible"):
+        mode = "headless"
+    return {"enabled": bool(raw.get("enabled", True)), "mode": mode}
+
+
+def save_browser_settings(body: dict) -> dict:
+    cur = get_browser_settings()
+    if "enabled" in body:
+        cur["enabled"] = bool(body.get("enabled"))
+    if "mode" in body:
+        m = str(body.get("mode") or "headless").strip().lower()
+        if m in ("headless", "visible"):
+            cur["mode"] = m
+    db.set_setting("browser_settings", cur)
+    return cur
+
+
+def get_enabled_mcp_tools(conn):
+    """Return (tool_map, openai_schemas) for all enabled MCP servers with cached tools."""
+    tool_map = {}
+    openai_schemas = []
+    try:
+        rows = conn.execute("SELECT * FROM mcp_servers WHERE enabled = 1 ORDER BY name ASC").fetchall()
+    except Exception:
+        return tool_map, openai_schemas
+    for r in rows:
+        srv = dict(r)
+        try:
+            tools = json.loads(srv.get("tools_cache_json") or "[]")
+            if not isinstance(tools, list):
+                tools = []
+        except Exception:
+            tools = []
+        for t in tools:
+            if not isinstance(t, dict) or not t.get("name"):
+                continue
+            qname = mcp_client.make_qualified_tool_name(srv["slug"], t["name"])
+            schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {"type": "object", "properties": {}}
+            desc = (t.get("description") or f"MCP tool {t['name']} from {srv['name']}").strip()
+            tool_map[qname] = {"server": srv, "tool": t, "raw_name": t["name"]}
+            openai_schemas.append({
+                "type": "function",
+                "function": {
+                    "name": qname,
+                    "description": f"[MCP: {srv['name']}] {desc}"[:500],
+                    "parameters": schema,
+                },
+            })
+    return tool_map, openai_schemas
+
+
 def execute_readonly_tool(tool_name: str, args: dict) -> str:
     if tool_name == "read_file":
         p = str(args.get("path", "")).strip()
@@ -1145,6 +1204,9 @@ def execute_readonly_tool(tool_name: str, args: dict) -> str:
         )
 
     if tool_name == "browser_open":
+        bcfg = get_browser_settings()
+        if not bcfg.get("enabled", True):
+            return "Error: Browser tools are currently disabled in Settings. Enable Browser Tools in Settings or Store to use browser_open."
         return browser_tools.browser_open(
             str(args.get("url", "")),
             wait_ms=int(args.get("wait_ms") or 3000),
@@ -1192,6 +1254,13 @@ def execute_readonly_tool(tool_name: str, args: dict) -> str:
 
     if tool_name == "csv_summary":
         return staging_tools.csv_summary(str(args.get("rel_path") or args.get("path") or ""))
+
+    if tool_name == "search_knowledge_base":
+        try:
+            limit = int(args.get("limit") or 5)
+        except Exception:
+            limit = 5
+        return knowledge_base.search_tool(str(args.get("query") or args.get("q") or ""), limit)
 
     if tool_name == "list_workspace_files":
         return staging_tools.list_workspace_files(str(args.get("subdir") or args.get("path") or ""))
@@ -1285,6 +1354,20 @@ def execute_approved_tool(tool_name: str, args: dict):
 
     if tool_name == "hostinger_upload_staging":
         return staging_tools.hostinger_upload_staging(args)
+
+    if tool_name.startswith("mcp__"):
+        slug, raw_tool = mcp_client.parse_qualified_tool_name(tool_name)
+        if not slug or not raw_tool:
+            return False, f"Invalid MCP tool name: {tool_name}"
+        conn = db.get_conn()
+        try:
+            row = conn.execute("SELECT * FROM mcp_servers WHERE slug = ? AND enabled = 1", (slug,)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return False, f"MCP server '{slug}' is not installed or is disabled."
+        res = mcp_client.call_tool(dict(row), raw_tool, args if isinstance(args, dict) else {})
+        return bool(res.get("ok")), str(res.get("text") or res.get("error") or "")
 
     return False, f"Unsupported approval tool: {tool_name}"
 
@@ -1980,12 +2063,15 @@ WEB_TOOLS_PROMPT = (
     "[TOOL:audit_url]{\"url\":\"https://example.com/\"}[/TOOL]\n"
     "[TOOL:list_workspace_files]{\"subdir\":\"\"}[/TOOL]\n"
     "[TOOL:read_workspace_file]{\"rel_path\":\"uploads/data.xlsx\"}[/TOOL]\n"
+    "[TOOL:read_file]{\"path\":\"C:\\\\Data\\\\sample.csv\"}[/TOOL]\n"
+    "[TOOL:list_dir]{\"path\":\"C:\\\\Data\"}[/TOOL]\n"
     "[TOOL:write_workspace_file]{\"rel_path\":\"report.md\",\"content\":\"...\"}[/TOOL]\n"
     "[TOOL:append_workspace_file]{\"rel_path\":\"notes.md\",\"content\":\"...\"}[/TOOL]\n"
     "[TOOL:create_csv]{\"rel_path\":\"products.csv\",\"headers\":[\"Name\",\"Price\",\"URL\"],\"rows\":[[\"Item\",\"$99\",\"https://...\"]]}[/TOOL]\n"
     "[TOOL:create_zip]{\"rel_path\":\"export-bundle.zip\",\"source_paths\":[\"products.csv\",\"report.md\"]}[/TOOL]\n"
     "[TOOL:copy_to_desktop]{\"rel_path\":\"products.csv\"}[/TOOL]\n"
     "[TOOL:csv_summary]{\"rel_path\":\"data.csv\"}[/TOOL]\n"
+    "[TOOL:search_knowledge_base]{\"query\":\"warranty period\",\"limit\":5}[/TOOL]\n"
     "[TOOL:write_staging_file]{\"project\":\"my-site\",\"rel_path\":\"index.html\",\"content\":\"<!doctype html>...\"}[/TOOL]\n"
     "[TOOL:package_staging_zip]{\"project\":\"my-site\"}[/TOOL]\n"
     "[TOOL:hostinger_list_staging]{}[/TOOL]\n"
@@ -1996,6 +2082,8 @@ WEB_TOOLS_PROMPT = (
     "- browser_open: read-only headless Edge/Chrome browser for JavaScript-heavy pages (modes: text, links, tables, html). Use this when a page needs JS rendering or web_fetch looks incomplete.\n"
     "- audit_url: read-only SEO/AEO & WooCommerce page auditor.\n"
     "- list_workspace_files / read_workspace_file / write_workspace_file / append_workspace_file: sandboxed workspace file tools (read_workspace_file automatically extracts text & tables from uploaded .xlsx and .pdf files).\n"
+    "- read_file / list_dir: read-only access to a local file or folder by its full path on this computer (for example C:\\Data\\sample.csv). When the user names a local file or folder, use read_file or list_dir, never a web search.\n"
+    "- search_knowledge_base: search the Local Knowledge Base of indexed PDFs and documents. Cite sources exactly as returned, like [filename, p. N].\n"
     "- create_csv / create_zip / copy_to_desktop: build clean CSVs or ZIPs in workspace/ and copy finished files to your Desktop\\LocalBot-Exports\\ folder.\n"
     "- write_staging_file / package_staging_zip: build website files in staging/<project>/ with clickable local preview http://localhost:8765/preview/<project>/ and package clean ZIPs.\n"
     "- hostinger_list_staging / hostinger_upload_staging: staging-only Hostinger MCP (uploads pause for your Approve/Deny card; live domains and deletes are hard-blocked).\n"
@@ -2023,7 +2111,54 @@ WEB_REQUEST_RE = re.compile(
     re.I,
 )
 
+LOCAL_FILE_TOOLS = (
+    "read_file", "list_dir", "read_workspace_file", "list_workspace_files", "csv_summary",
+    "write_workspace_file", "append_workspace_file", "create_csv", "create_zip",
+)
+
+LOCAL_FILE_REQUEST_RE = re.compile(
+    r"(?:^|[\s\"'(\[])[A-Za-z]:[\\/]"
+    r"|(?:^|[\s\"'(\[])(?:/(?:home|users|mnt|media|tmp|opt|srv|data|workspace)/|~/)"
+    r"|\.(?:csv|tsv|txt|json|py|md|xlsx|pdf|log|yaml|yml)\b"
+    r"|\bread(?:ing)?\s+(?:the\s+|my\s+|this\s+|a\s+)?(?:local\s+)?file\b"
+    r"|\bworkspace\b|\bfolders?\b|\bdirectory\b|\bdirectories\b",
+    re.I,
+)
+_URL_IN_TEXT_RE = re.compile(r"https?://|\bwww\.", re.I)
+
+
+def is_local_file_request(user_text: str, tool_names_ran=None) -> bool:
+    """True when the turn is about a local file or folder, so web fallbacks must never run."""
+    if tool_names_ran and any(n in LOCAL_FILE_TOOLS for n in tool_names_ran):
+        return True
+    text = user_text or ""
+    if _URL_IN_TEXT_RE.search(text) and not re.search(r"(?:^|[\s\"'(\[])[A-Za-z]:[\\/]", text):
+        return False
+    return bool(LOCAL_FILE_REQUEST_RE.search(text))
+
+
+WEB_CONTENT_REQUEST_RE = re.compile(
+    r"https?://|\bwww\."
+    r"|\b[a-z0-9-]+\.(?:com|org|net|io|ai|dev|app|co|edu|gov|info|biz|me|us|uk|ca|de)\b"
+    r"|\b(?:search|look(?:\s+up)?|check|find|browse)\b[^.?!]{0,40}\b(?:web|online|internet)\b"
+    r"|\b(?:web|online|internet)\s+(?:search|results)\b"
+    r"|\b(?:check|visit|open|go\s+to|see)\s+(?:the\s+|their\s+|our\s+|that\s+|this\s+)?(?:website|web\s*site|site|web\s*page|webpage)\b"
+    r"|\b(?:website|web\s*page|webpage)\b"
+    r"|\bwhat(?:'|\u2019)?s\s+on\s+(?:the\s+)?\S+"
+    r"|\b(?:fetch|browse)\b"
+    r"|\blatest\s+news\b|\bcurrent\s+prices?\b|\btoday(?:'|\u2019)?s\s+weather\b"
+    r"|\blive\s+(?:prices?|news|scores?)\b",
+    re.I,
+)
+
+
+def allow_web_fallback(user_text: str, tool_names_ran=None) -> bool:
+    """Web fallbacks only run when the user actually asked for web content."""
+    return bool(WEB_CONTENT_REQUEST_RE.search(user_text or "")) and not is_local_file_request(user_text, tool_names_ran)
+
+
 KNOWN_TOOLS = (
+    "search_knowledge_base",
     "read_file", "list_dir", "web_fetch", "web_search", "browser_open", "audit_url",
     "write_staging_file", "package_staging_zip",
     "list_workspace_files", "read_workspace_file", "write_workspace_file", "append_workspace_file",
@@ -2032,6 +2167,7 @@ KNOWN_TOOLS = (
     "write_file", "run_command",
 )
 AUTO_TOOLS_ALWAYS = (
+    "search_knowledge_base",
     "web_fetch", "web_search", "browser_open", "audit_url",
     "write_staging_file", "package_staging_zip",
     "list_workspace_files", "read_workspace_file", "write_workspace_file", "append_workspace_file",
@@ -2071,13 +2207,17 @@ def _parse_args_obj(s: str) -> dict:
     return out
 
 
-def find_tool_calls(text: str):
+def find_tool_calls(text: str, extra_known=None):
     """Return list of {tool, args} found in model text (tag protocol, fenced JSON, or tool_call XML)."""
+    known = set(KNOWN_TOOLS)
+    if extra_known:
+        known.update(extra_known)
     calls = []
     text = text or ""
-    for m in re.finditer(r"\[TOOL:\s*([a-z_]+)\s*\](.*?)(?:\[/TOOL\]|$)", text, re.S | re.I):
-        name = m.group(1).lower()
-        if name in KNOWN_TOOLS:
+    for m in re.finditer(r"\[TOOL:\s*([a-zA-Z0-9_-]+)\s*\](.*?)(?:\[/TOOL\]|$)", text, re.S | re.I):
+        raw_name = m.group(1).strip()
+        name = raw_name if raw_name in known else raw_name.lower()
+        if name in known:
             calls.append({"tool": name, "args": _parse_args_obj(m.group(2))})
     if calls:
         return calls
@@ -2092,7 +2232,7 @@ def find_tool_calls(text: str):
             args = obj.get("args") if isinstance(obj.get("args"), dict) else obj.get("arguments")
             if isinstance(args, str):
                 args = _parse_args_obj(args)
-            if isinstance(name, str) and name in KNOWN_TOOLS:
+            if isinstance(name, str) and name in known:
                 calls.append({"tool": name, "args": args if isinstance(args, dict) else {}})
     if calls:
         return calls
@@ -2105,21 +2245,24 @@ def find_tool_calls(text: str):
         args = obj.get("arguments") if "arguments" in obj else obj.get("args")
         if isinstance(args, str):
             args = _parse_args_obj(args)
-        if isinstance(name, str) and name in KNOWN_TOOLS:
+        if isinstance(name, str) and name in known:
             calls.append({"tool": name, "args": args if isinstance(args, dict) else {}})
     return calls
 
 
-def strip_tool_markup(text: str) -> str:
+def strip_tool_markup(text: str, extra_known=None) -> str:
+    known = set(KNOWN_TOOLS)
+    if extra_known:
+        known.update(extra_known)
     text = text or ""
-    text = re.sub(r"\[TOOL:\s*[a-z_]+\s*\].*?(?:\[/TOOL\]|$)", "", text, flags=re.S | re.I)
+    text = re.sub(r"\[TOOL:\s*[a-zA-Z0-9_-]+\s*\].*?(?:\[/TOOL\]|$)", "", text, flags=re.S | re.I)
     text = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.S)
     fence_re = re.escape(FENCE) + r"(?:tool|json)?\s*(\{[\s\S]*?\})\s*" + re.escape(FENCE)
 
     def _drop_fence(m):
         try:
             obj = json.loads(m.group(1))
-            if isinstance(obj, dict) and (obj.get("tool") or obj.get("name")) in KNOWN_TOOLS:
+            if isinstance(obj, dict) and (obj.get("tool") or obj.get("name")) in known:
                 return ""
         except Exception:
             pass
@@ -2131,6 +2274,8 @@ def strip_tool_markup(text: str) -> str:
 def tool_detail(name: str, args: dict) -> str:
     if name == "web_fetch":
         return ("Fetching " + str(args.get("url", ""))).strip()
+    if name == "search_knowledge_base":
+        return ("Searching Local Knowledge Base: " + str(args.get("query") or args.get("q") or "")).strip()
     if name == "web_search":
         return ("Searching web: " + str(args.get("query") or args.get("q") or "")).strip()
     if name == "browser_open":
@@ -2169,6 +2314,9 @@ def tool_detail(name: str, args: dict) -> str:
         return f"{name}: {args.get('path', '')}"
     if name == "run_command":
         return "run_command: " + str(args.get("command", ""))[:80]
+    if name.startswith("mcp__"):
+        slug, raw_t = mcp_client.parse_qualified_tool_name(name)
+        return f"MCP {slug}: {raw_t}"
     return name
 
 
@@ -2202,6 +2350,13 @@ def build_system_prompt(conn, bot_row, tools_enabled: bool) -> str:
     parts.append(WEB_TOOLS_PROMPT)
     if tools_enabled:
         parts.append(TOOLS_PROMPT_ADDON)
+        mcp_map, _ = get_enabled_mcp_tools(conn)
+        if mcp_map:
+            mcp_lines = ["=== CONNECTED MCP TOOLS ===", "You can call these connected MCP tools using [TOOL:tool_name]{...}[/TOOL] or native tool_calls:"]
+            for qname, info in list(mcp_map.items())[:40]:
+                desc = (info["tool"].get("description") or "").strip()[:180]
+                mcp_lines.append(f"- {qname}: {desc}")
+            parts.append("\n".join(mcp_lines))
 
     return "\n\n".join(parts)
 
@@ -2312,15 +2467,57 @@ LOCAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "web_fetch", "description": "Fetch a public http(s) page and return readable text, products, and prices.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
     {"type": "function", "function": {"name": "browser_open", "description": "Open a public page in a headless browser when web_fetch is incomplete.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "mode": {"type": "string"}}, "required": ["url"]}}},
     {"type": "function", "function": {"name": "read_workspace_file", "description": "Read a file from the workspace, including uploaded files.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
+    {"type": "function", "function": {"name": "read_file", "description": "Read a local text file (CSV, TXT, JSON, MD, PY, and similar) by its full path, for example C:\\Data\\sample.csv or /home/user/sample.csv, or a workspace-relative path. Read-only.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Full or relative path of the local file to read."}}, "required": ["path"]}}},
+    {"type": "function", "function": {"name": "list_dir", "description": "List the files and folders inside a local folder by its full path, for example C:\\Data or /home/user/data. Read-only.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Full or relative path of the local folder to list."}}, "required": ["path"]}}},
     {"type": "function", "function": {"name": "write_workspace_file", "description": "Write a text, CSV, or HTML file into the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["rel_path", "content"]}}},
     {"type": "function", "function": {"name": "create_csv", "description": "Create a CSV file in the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "headers": {"type": "array"}, "rows": {"type": "array"}}, "required": ["rel_path", "rows"]}}},
     {"type": "function", "function": {"name": "list_workspace_files", "description": "List files in the workspace.", "parameters": {"type": "object", "properties": {"subdir": {"type": "string"}}}}},
     {"type": "function", "function": {"name": "write_staging_file", "description": "Write a staging website file.", "parameters": {"type": "object", "properties": {"project": {"type": "string"}, "rel_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["project", "rel_path", "content"]}}},
     {"type": "function", "function": {"name": "hostinger_list_staging", "description": "List Hostinger staging sites. Read-only.", "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {"name": "csv_summary", "description": "Summarize a CSV in the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
+    {"type": "function", "function": {"name": "search_knowledge_base", "description": "Search the user's Local Knowledge Base (indexed PDFs, Markdown, CSV, text, and HTML documents) and return the best matching passages with citations like [filename, p. N]. Use this when the user asks about their documents, manuals, PDFs, notes, or uploaded knowledge files.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}}},
 ]
 
-def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=None, stream_state=None):
+def _openai_to_anthropic_tools(schemas: list) -> list:
+    out = []
+    for item in schemas or []:
+        fn = item.get("function") if isinstance(item, dict) else None
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}}
+        out.append({
+            "name": fn["name"],
+            "description": (fn.get("description") or "")[:500],
+            "input_schema": params,
+        })
+    return out
+
+
+def _note_hidden_piece(stream_state, text) -> None:
+    """Timestamp reasoning / tool-call pieces that are not yielded as visible content."""
+    if stream_state is None:
+        return
+    text = str(text or "")
+    if not text:
+        return
+    now = time.time()
+    if stream_state.get("first_token_at") is None:
+        stream_state["first_token_at"] = now
+    n = max(1, int(round(len(text) / 4.0))) if text.strip() else 0
+    stream_state.setdefault("hidden_samples", []).append((now, n))
+
+
+def _reasoning_piece(obj) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        val = obj.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=None, stream_state=None, extra_tools=None, tools_enabled: bool = True):
     provider = model_row["provider"]
     base_url = model_row["base_url"].rstrip("/")
     api_key = model_row["api_key"] or ""
@@ -2338,14 +2535,34 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
             "messages": [{"role": m["role"], "content": m["content"]} for m in history_msgs if m["role"] in ("user", "assistant")],
             "stream": True,
         }
+        if tools_enabled:
+            anth_tools = _openai_to_anthropic_tools(list(LOCAL_TOOL_SCHEMAS) + list(extra_tools or []))
+            if anth_tools:
+                payload["tools"] = anth_tools
         headers = {
             "Content-Type": "application/json",
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
-            "User-Agent": "LocalBotStudio/1.0",
+            "User-Agent": "LocalBotStudio/1.8",
         }
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=180) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw_body = resp.read().decode("utf-8", errors="replace").strip()
+                if raw_body and raw_body.startswith("{"):
+                    full = json.loads(raw_body)
+                    if stream_state is not None:
+                        _capture_usage(stream_state, full)
+                        stream_state["non_streaming"] = True
+                    for block in full.get("content") or []:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get("type") == "text" and block.get("text"):
+                            yield block["text"]
+                        elif block.get("type") == "tool_use" and native_calls is not None:
+                            native_calls.append({"_idx": len(native_calls), "name": block.get("name") or "", "arguments": json.dumps(block.get("input") or {})})
+                    return
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
@@ -2367,6 +2584,10 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                         _capture_usage(stream_state, ev)
                     if ev.get("type") == "content_block_delta":
                         delta = ev.get("delta", {})
+                        if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                            _note_hidden_piece(stream_state, delta.get("thinking"))
+                        elif delta.get("type") == "input_json_delta" and delta.get("partial_json"):
+                            _note_hidden_piece(stream_state, delta.get("partial_json"))
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             yield delta["text"]
                 except Exception:
@@ -2388,9 +2609,11 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         is_local = bool(model_row["is_local"])
     except Exception:
         is_local = False
-    if is_local:
-        payload["tools"] = LOCAL_TOOL_SCHEMAS
-        payload["tool_choice"] = "auto"
+    if tools_enabled:
+        all_tools = list(LOCAL_TOOL_SCHEMAS) + list(extra_tools or [])
+        if all_tools:
+            payload["tools"] = all_tools
+            payload["tool_choice"] = "auto"
     headers = {"Content-Type": "application/json", "User-Agent": "LocalBotStudio/1.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -2417,8 +2640,8 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                                     if isinstance(tc, dict):
                                         fn = tc.get("function") or {}
                                         native_calls.append({"_idx": len(native_calls), "name": fn.get("name") or "", "arguments": fn.get("arguments") or ""})
-                            if stream_state is not None and msg.get("reasoning_content"):
-                                stream_state["reasoning"] = stream_state.get("reasoning", "") + str(msg.get("reasoning_content"))
+                            if stream_state is not None and _reasoning_piece(msg):
+                                stream_state["reasoning"] = stream_state.get("reasoning", "") + _reasoning_piece(msg)
                             if msg.get("content"):
                                 yield msg["content"]
                         return
@@ -2459,8 +2682,15 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                                     slot["name"] = fn.get("name")
                                 if fn.get("arguments"):
                                     slot["arguments"] += fn.get("arguments")
-                        if stream_state is not None and delta.get("reasoning_content"):
-                            stream_state["reasoning"] = stream_state.get("reasoning", "") + delta.get("reasoning_content")
+                        rpiece = _reasoning_piece(delta) or _reasoning_piece(choice0.get("message") or {})
+                        if stream_state is not None and rpiece:
+                            stream_state["reasoning"] = stream_state.get("reasoning", "") + rpiece
+                            _note_hidden_piece(stream_state, rpiece)
+                        if stream_state is not None:
+                            for tc in (delta.get("tool_calls") or []):
+                                if isinstance(tc, dict):
+                                    fn = tc.get("function") or {}
+                                    _note_hidden_piece(stream_state, (fn.get("name") or "") + (fn.get("arguments") or "") or " ")
                         txt = delta.get("content")
                         if txt:
                             yield txt
@@ -2487,8 +2717,8 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
 CLOUD_INPUT_USD_PER_M = 3.0
 CLOUD_OUTPUT_USD_PER_M = 15.0
 _usage_lock = threading.Lock()
-_session_usage = {"input_tokens": 0, "output_tokens": 0, "gen_seconds": 0.0, "generations": 0, "last_tok_s": None, "last_at": None}
-_USAGE_KEYS = ("input_tokens", "output_tokens", "gen_seconds", "generations")
+_session_usage = {"input_tokens": 0, "output_tokens": 0, "cloud_input_tokens": 0, "cloud_output_tokens": 0, "cloud_generations": 0, "gen_seconds": 0.0, "generations": 0, "last_tok_s": None, "last_at": None}
+_USAGE_KEYS = ("input_tokens", "output_tokens", "cloud_input_tokens", "cloud_output_tokens", "cloud_generations", "gen_seconds", "generations")
 
 
 def _capture_usage(stream_state: dict, ev) -> None:
@@ -2531,27 +2761,33 @@ def _new_gen_state() -> dict:
     return {"reasoning": "", "t_start": time.time(), "first_token_at": None, "samples": []}
 
 
-def tracked_stream(model_row, system_prompt, history_msgs, native_calls=None, stream_state=None):
+def tracked_stream(model_row, system_prompt, history_msgs, native_calls=None, stream_state=None, extra_tools=None, tools_enabled: bool = True):
     """Wrap stream_llm and record timing of every generated piece (content, reasoning, tool calls)."""
     st = stream_state if stream_state is not None else {}
     st.setdefault("t_start", time.time())
     st.setdefault("samples", [])
     seen_native = 0
     seen_reason = len(st.get("reasoning") or "")
-    for delta in stream_llm(model_row, system_prompt, history_msgs, native_calls=native_calls, stream_state=st):
+    for delta in stream_llm(model_row, system_prompt, history_msgs, native_calls=native_calls, stream_state=st, extra_tools=extra_tools, tools_enabled=tools_enabled):
         now = time.time()
         if st.get("first_token_at") is None:
             st["first_token_at"] = now
         st["samples"].append((now, estimate_tokens(delta)))
         yield delta
-    # Count reasoning / tool-call output that is not yielded as content.
+    # Reasoning / tool-call pieces that were timestamped as they streamed in.
+    hidden = st.pop("hidden_samples", []) or []
+    if hidden:
+        st["samples"].extend(hidden)
+        st["samples"].sort(key=lambda x: x[0])
+    # Count reasoning / tool-call output that is not yielded as content and was not timestamped.
     extra = 0
-    reasoning_now = len(st.get("reasoning") or "")
-    if reasoning_now > seen_reason:
-        extra += estimate_tokens((st.get("reasoning") or "")[seen_reason:])
-    if native_calls:
-        for nc in native_calls[seen_native:]:
-            extra += estimate_tokens((nc.get("name") or "") + (nc.get("arguments") or ""))
+    if not hidden:
+        reasoning_now = len(st.get("reasoning") or "")
+        if reasoning_now > seen_reason:
+            extra += estimate_tokens((st.get("reasoning") or "")[seen_reason:])
+        if native_calls:
+            for nc in native_calls[seen_native:]:
+                extra += estimate_tokens((nc.get("name") or "") + (nc.get("arguments") or ""))
     if extra:
         if st.get("first_token_at") is None:
             st["first_token_at"] = time.time()
@@ -2573,14 +2809,31 @@ def summarize_generation(st: dict, prompt_text: str = "") -> dict:
     in_tokens = st.get("usage_prompt")
     if not isinstance(in_tokens, int) or in_tokens < 0:
         in_tokens = estimate_tokens(prompt_text)
-    gen_seconds = t_end - (first or t_start)
-    if st.get("non_streaming") or gen_seconds < 0.05:
-        # Non-streaming replies (and tool-call-only turns) arrive all at once, so measure the whole request.
-        gen_seconds = t_end - t_start
+    # Decode speed: measure from the first generated token (content, reasoning, or tool call)
+    # to completion, so cold model-load / time-to-first-token never drags tok/s down.
+    decode_s = (t_end - first) if first else 0.0
+    server_rate = st.get("server_tok_s")
+    have_server_rate = isinstance(server_rate, float) and server_rate > 0
+    if st.get("non_streaming") or not first or out_tokens <= 1 or decode_s < 0.05:
+        # Streaming was not used, or the output arrived in one burst: use the server's own
+        # decode timing when reported, otherwise fall back to the whole request.
+        gen_seconds = (out_tokens / server_rate) if (have_server_rate and out_tokens) else (t_end - t_start)
+    else:
+        gen_seconds = decode_s
     gen_seconds = max(0.001, gen_seconds)
+    speed_reliable = gen_seconds >= 0.05 or have_server_rate
+    if not speed_reliable:
+        # Output arrived in a burst too short to time (for example a tool-call-only turn from a fast
+        # server). Keep the last reliable decode speed instead of showing an impossible spike.
+        prev = _session_usage.get("last_tok_s")
+        if isinstance(prev, (int, float)) and prev > 0:
+            gen_seconds = out_tokens / float(prev) if out_tokens else gen_seconds
+        else:
+            gen_seconds = max(gen_seconds, (t_end - t_start))
+        gen_seconds = max(0.001, gen_seconds)
     tok_s = out_tokens / gen_seconds if out_tokens else 0.0
-    if st.get("non_streaming") and isinstance(st.get("server_tok_s"), float):
-        tok_s = st["server_tok_s"]
+    if have_server_rate and (st.get("non_streaming") or not first or out_tokens <= 1 or decode_s < 0.05):
+        tok_s = server_rate
     # Peak tok/s: highest rate across ~1 second windows of streamed pieces.
     peak = tok_s
     if len(samples) > 1 and not st.get("non_streaming"):
@@ -2612,23 +2865,33 @@ def _load_all_time_usage() -> dict:
     return {k: data.get(k, 0) or 0 for k in _USAGE_KEYS}
 
 
-def record_generation(summary: dict) -> None:
+def record_generation(summary: dict, is_local: bool = True) -> None:
     if not summary or not summary.get("output_tokens"):
         return
+    summary["is_local"] = bool(is_local)
     with _usage_lock:
-        for store in (_session_usage,):
-            store["input_tokens"] += summary["input_tokens"]
-            store["output_tokens"] += summary["output_tokens"]
-            store["gen_seconds"] += summary["gen_seconds"]
-            store["generations"] += 1
+        if is_local:
+            _session_usage["input_tokens"] += summary["input_tokens"]
+            _session_usage["output_tokens"] += summary["output_tokens"]
+            _session_usage["gen_seconds"] += summary["gen_seconds"]
+            _session_usage["generations"] += 1
+        else:
+            _session_usage["cloud_input_tokens"] += summary["input_tokens"]
+            _session_usage["cloud_output_tokens"] += summary["output_tokens"]
+            _session_usage["cloud_generations"] += 1
         _session_usage["last_tok_s"] = summary["tok_s"]
         _session_usage["last_at"] = db.utc_now()
         try:
             total = _load_all_time_usage()
-            total["input_tokens"] += summary["input_tokens"]
-            total["output_tokens"] += summary["output_tokens"]
-            total["gen_seconds"] = round(float(total["gen_seconds"]) + summary["gen_seconds"], 3)
-            total["generations"] += 1
+            if is_local:
+                total["input_tokens"] += summary["input_tokens"]
+                total["output_tokens"] += summary["output_tokens"]
+                total["gen_seconds"] = round(float(total["gen_seconds"]) + summary["gen_seconds"], 3)
+                total["generations"] += 1
+            else:
+                total["cloud_input_tokens"] += summary["input_tokens"]
+                total["cloud_output_tokens"] += summary["output_tokens"]
+                total["cloud_generations"] += 1
             db.set_setting("usage_totals", total)
         except Exception:
             pass
@@ -2661,14 +2924,24 @@ def get_usage_stats_with_last(summary: dict) -> dict:
     return data
 
 
+def _cloud_usage_view(d: dict) -> dict:
+    inp = int(d.get("cloud_input_tokens") or 0)
+    out = int(d.get("cloud_output_tokens") or 0)
+    gens = int(d.get("cloud_generations") or 0)
+    return {"input_tokens": inp, "output_tokens": out, "total_tokens": inp + out, "generations": gens}
+
+
 def get_usage_stats() -> dict:
     with _usage_lock:
         sess = dict(_session_usage)
+    all_t = _load_all_time_usage()
     return {
         "ok": True,
         "last_tok_s": sess.get("last_tok_s"),
         "session": _usage_view(sess),
-        "all_time": _usage_view(_load_all_time_usage()),
+        "all_time": _usage_view(all_t),
+        "cloud_session": _cloud_usage_view(sess),
+        "cloud_all_time": _cloud_usage_view(all_t),
         "rates": {"input_usd_per_m": CLOUD_INPUT_USD_PER_M, "output_usd_per_m": CLOUD_OUTPUT_USD_PER_M},
     }
 
@@ -2987,6 +3260,33 @@ def export_to_desktop(content, title, fmt):
     return {"ok": True, "filename": target.name, "path": str(target), "size_bytes": target.stat().st_size}, 200
 
 
+def parse_multipart_files(body: bytes, content_type: str) -> list:
+    """Return [(filename, data)] for every file part in a multipart/form-data body."""
+    m = re.search(r'boundary="?([^";]+)"?', content_type or "")
+    if not m:
+        return []
+    boundary = ("--" + m.group(1)).encode("utf-8")
+    out = []
+    for part in body.split(boundary):
+        if not part or part in (b"--", b"--\r\n"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        head, sep, payload = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        headers = head.decode("utf-8", errors="replace")
+        fm = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]*)"?', headers, re.I)
+        if fm and "filename" in headers.lower():
+            fname = fm.group(1)
+            if "filename*" in headers.lower():
+                fname = urllib.parse.unquote(fname)
+            out.append((Path(fname).name, payload))
+    return out
+
+
 def parse_multipart_file(body: bytes, content_type: str):
     """Minimal multipart/form-data parser. Returns (filename, data) for the first file part."""
     m = re.search(r'boundary="?([^";]+)"?', content_type or "")
@@ -3055,6 +3355,49 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             data = body
         res, code = save_upload(filename, data or b"")
         return self.send_json(res, code)
+
+    def handle_kb_upload(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return self.send_json({"ok": False, "error": "Empty upload."}, 400)
+        if length > 300 * 1024 * 1024:
+            return self.send_json({"ok": False, "error": "Upload is larger than the 300 MB limit."}, 413)
+        body = self.rfile.read(length)
+        ctype = self.headers.get("Content-Type", "") or ""
+        items = []
+        if ctype.lower().startswith("multipart/form-data"):
+            items = parse_multipart_files(body, ctype)
+        else:
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                payload = {}
+            files = payload.get("files") if isinstance(payload, dict) else None
+            if not files and isinstance(payload, dict) and (payload.get("content_base64") or payload.get("data_base64")):
+                files = [payload]
+            for f in files or []:
+                if isinstance(f, dict):
+                    try:
+                        items.append(knowledge_base.decode_upload_item(f))
+                    except Exception:
+                        items.append((str(f.get("filename") or "document"), b""))
+        if not items:
+            return self.send_json({"ok": False, "error": "No files found in upload."}, 400)
+        results = []
+        for fname, data in items:
+            try:
+                results.append(knowledge_base.index_bytes(fname, data or b"", source_path=""))
+            except Exception as e:
+                results.append({"ok": False, "filename": fname, "error": str(e)})
+        indexed = sum(1 for r in results if r.get("ok"))
+        unreadable_pdf = indexed == 0 and any("without pypdf" in str(r.get("error") or "") for r in results)
+        payload = {"ok": indexed > 0, "indexed": indexed, "failed": len(results) - indexed, "results": results, "library": knowledge_base.list_documents()}
+        if unreadable_pdf:
+            payload["error"] = next(r.get("error") for r in results if "without pypdf" in str(r.get("error") or ""))
+        return self.send_json(payload, 422 if unreadable_pdf else 200)
 
     def serve_preview(self, req_path: str):
         # /preview/<project> -> redirect to /preview/<project>/
@@ -3255,6 +3598,9 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 rows = conn.execute("SELECT * FROM knowledge ORDER BY category, title").fetchall()
                 return self.send_json({"items": [dict(r) for r in rows]})
 
+            if path == "/api/kb/documents":
+                return self.send_json(knowledge_base.list_documents())
+
             if path == "/api/memories":
                 scope = (qs.get("scope") or [""])[0]
                 bot_id = (qs.get("bot_id") or [""])[0]
@@ -3341,6 +3687,52 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 rows = conn.execute(sql, params).fetchall()
                 return self.send_json({"tasks": [dict(r) for r in rows]})
 
+            if path == "/api/models/presets":
+                return self.send_json({"presets": store_catalog.MODEL_PRESETS})
+
+            if path == "/api/browser/status":
+                return self.send_json({"ok": True, "browser": browser_tools.get_browser_status(get_browser_settings())})
+
+            if path == "/api/browser/test-page":
+                html_doc = (
+                    "<!doctype html><html><head><meta charset='utf-8'><title>Local Bot Studio Browser Test</title></head>"
+                    "<body><h1>Local Bot Studio Browser Test</h1><p id='status'>Browser engine is working properly.</p>"
+                    "<table><tr><th>Item</th><th>Value</th></tr><tr><td>Engine</td><td>Ready</td></tr></table></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_doc)))
+                self.end_headers()
+                self.wfile.write(html_doc)
+                return
+
+            if path == "/api/mcp/servers":
+                rows = conn.execute("SELECT * FROM mcp_servers ORDER BY created_at ASC").fetchall()
+                return self.send_json({"servers": [db.serialize_mcp_server(r) for r in rows]})
+
+            if path == "/api/store/catalog":
+                bot_ids = {r["id"] for r in conn.execute("SELECT id FROM bots").fetchall()}
+                skill_ids = {r["id"] for r in conn.execute("SELECT id FROM knowledge").fetchall()}
+                mcp_rows = conn.execute("SELECT * FROM mcp_servers ORDER BY created_at ASC").fetchall()
+                mcp_by_slug = {r["slug"]: db.serialize_mcp_server(r) for r in mcp_rows}
+                connectors = []
+                for c in store_catalog.CURATED_MCP_CONNECTORS:
+                    item = dict(c)
+                    inst = mcp_by_slug.get(c["slug"])
+                    item["installed"] = bool(inst)
+                    item["server"] = inst
+                    connectors.append(item)
+                starter_bots = [dict(b, installed=(b["id"] in bot_ids)) for b in store_catalog.STARTER_BOTS]
+                skills = [dict(sk, installed=(sk["id"] in skill_ids)) for sk in store_catalog.SKILL_PACKS]
+                return self.send_json({
+                    "ok": True,
+                    "mcp_connectors": connectors,
+                    "installed_mcp_servers": [db.serialize_mcp_server(r) for r in mcp_rows],
+                    "starter_bots": starter_bots,
+                    "skills": skills,
+                    "browser": browser_tools.get_browser_status(get_browser_settings()),
+                })
+
             return self.send_json({"error": "Unknown endpoint"}, 404)
         finally:
             conn.close()
@@ -3379,6 +3771,9 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
         if path == "/api/upload":
             return self.handle_upload()
+
+        if path == "/api/kb/upload":
+            return self.handle_kb_upload()
         if path == "/api/workspace/copy-desktop":
             body = self.read_json()
             rel = str(body.get("rel_path") or body.get("path") or "").strip()
@@ -3607,8 +4002,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 bot_id = (body.get("bot_id") or "").strip()
                 tool_name = (body.get("tool_name") or "").strip()
                 args = body.get("args") or {}
-                if tool_name not in ("write_file", "run_command", "hostinger_upload_staging"):
-                    return self.send_json({"error": "Only write_file, run_command, and hostinger_upload_staging use approvals"}, 400)
+                if tool_name not in ("write_file", "run_command", "hostinger_upload_staging") and not tool_name.startswith("mcp__"):
+                    return self.send_json({"error": "Unsupported approval tool"}, 400)
                 if tool_name == "run_command":
                     blocked = is_dangerous_command(str(args.get("command", "")))
                     if blocked:
@@ -3690,6 +4085,210 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 conn.commit()
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
                 return self.send_json({"task": dict(row)}, 201)
+
+            if path == "/api/store/install-bot":
+                bid = (body.get("id") or "").strip()
+                tpl = next((b for b in store_catalog.STARTER_BOTS if b["id"] == bid), None)
+                if not tpl:
+                    return self.send_json({"error": "Starter bot not found"}, 404)
+                model_id = (body.get("default_model_id") or "local-llama").strip()
+                conn.execute(
+                    """
+                    INSERT INTO bots (id, name, role, emoji, color, system_prompt, default_model_id, sort_order, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 50, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET name=excluded.name, role=excluded.role, emoji=excluded.emoji,
+                        color=excluded.color, system_prompt=excluded.system_prompt, updated_at=excluded.updated_at
+                    """,
+                    (tpl["id"], tpl["name"], tpl["role"], tpl["emoji"], tpl["color"], tpl["system_prompt"], model_id, now, now),
+                )
+                cid = f"chat-{tpl['id']}-main"
+                conn.execute(
+                    "INSERT OR IGNORE INTO chats (id, bot_id, title, model_id, tools_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+                    (cid, tpl["id"], f"{tpl['name']} · Main", model_id, now, now),
+                )
+                conn.commit()
+                db.sync_chat_json(conn, cid)
+                row = conn.execute("SELECT * FROM bots WHERE id = ?", (tpl["id"],)).fetchone()
+                return self.send_json({"ok": True, "bot": dict(row)}, 201)
+
+            if path == "/api/store/install-skill":
+                sid = (body.get("id") or "").strip()
+                sk = next((x for x in store_catalog.SKILL_PACKS if x["id"] == sid), None)
+                if not sk:
+                    return self.send_json({"error": "Skill pack not found"}, 404)
+                conn.execute(
+                    """
+                    INSERT INTO knowledge (id, category, title, content, enabled, updated_at)
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(id) DO UPDATE SET category=excluded.category, title=excluded.title,
+                        content=excluded.content, enabled=1, updated_at=excluded.updated_at
+                    """,
+                    (sk["id"], sk["category"], sk["title"], sk["content"], now),
+                )
+                conn.commit()
+                sync_knowledge_json()
+                row = conn.execute("SELECT * FROM knowledge WHERE id = ?", (sk["id"],)).fetchone()
+                return self.send_json({"ok": True, "skill": dict(row)}, 201)
+
+            if path == "/api/mcp/servers":
+                name = (body.get("name") or "").strip()
+                transport = (body.get("transport") or "stdio").strip().lower()
+                if transport not in ("stdio", "http"):
+                    return self.send_json({"error": "transport must be 'stdio' or 'http'"}, 400)
+                if not name:
+                    return self.send_json({"error": "Server name is required"}, 400)
+                slug = mcp_client.slugify_mcp_name(body.get("slug") or name)
+                command = (body.get("command") or "").strip()
+                args = body.get("args") if isinstance(body.get("args"), list) else []
+                url = (body.get("url") or "").strip()
+                headers = body.get("headers") if isinstance(body.get("headers"), dict) else {}
+                env = body.get("env") if isinstance(body.get("env"), dict) else {}
+                if transport == "stdio" and not command:
+                    return self.send_json({"error": "command is required for stdio MCP servers"}, 400)
+                if transport == "http" and not url:
+                    return self.send_json({"error": "url is required for HTTP MCP servers"}, 400)
+                enabled = 1 if body.get("enabled", True) else 0
+                auto_reads = 1 if body.get("auto_approve_reads", True) else 0
+                existing = conn.execute("SELECT id, env_json, headers_json FROM mcp_servers WHERE slug = ?", (slug,)).fetchone()
+                if existing:
+                    prev_env = json.loads(existing["env_json"] or "{}")
+                    for k, v in env.items():
+                        if str(v or "").strip():
+                            prev_env[str(k)] = str(v)
+                    prev_hdr = json.loads(existing["headers_json"] or "{}")
+                    for k, v in headers.items():
+                        if str(v or "").strip():
+                            prev_hdr[str(k)] = str(v)
+                    conn.execute(
+                        """
+                        UPDATE mcp_servers SET name=?, transport=?, command=?, args_json=?, url=?,
+                            headers_json=?, env_json=?, enabled=?, auto_approve_reads=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (name, transport, command, json.dumps([str(a) for a in args]), url,
+                         json.dumps(prev_hdr), json.dumps(prev_env), enabled, auto_reads, now, existing["id"]),
+                    )
+                    sid = existing["id"]
+                else:
+                    sid = db.new_id("mcp")
+                    conn.execute(
+                        """
+                        INSERT INTO mcp_servers (id, name, slug, transport, command, args_json, url, headers_json, env_json,
+                            enabled, auto_approve_reads, tools_cache_json, status, last_error, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'untested', '', ?, ?)
+                        """,
+                        (sid, name, slug, transport, command, json.dumps([str(a) for a in args]), url,
+                         json.dumps({str(k): str(v) for k, v in headers.items()}),
+                         json.dumps({str(k): str(v) for k, v in env.items()}),
+                         enabled, auto_reads, now, now),
+                    )
+                conn.commit()
+                row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+                return self.send_json({"ok": True, "server": db.serialize_mcp_server(row)}, 201)
+
+            if path == "/api/mcp/import":
+                raw_json = body.get("json_text")
+                if raw_json is None and isinstance(body.get("mcpServers"), dict):
+                    raw_json = json.dumps(body)
+                try:
+                    entries = mcp_client.parse_mcp_json_import(str(raw_json or ""))
+                except Exception as e:
+                    return self.send_json({"error": str(e)}, 400)
+                imported = []
+                for ent in entries:
+                    existing = conn.execute("SELECT id FROM mcp_servers WHERE slug = ?", (ent["slug"],)).fetchone()
+                    if existing:
+                        sid = existing["id"]
+                        conn.execute(
+                            """
+                            UPDATE mcp_servers SET name=?, transport=?, command=?, args_json=?, url=?,
+                                headers_json=?, env_json=?, enabled=1, updated_at=?
+                            WHERE id=?
+                            """,
+                            (ent["name"], ent["transport"], ent["command"], json.dumps(ent["args"]), ent["url"],
+                             json.dumps(ent["headers"]), json.dumps(ent["env"]), now, sid),
+                        )
+                    else:
+                        sid = db.new_id("mcp")
+                        conn.execute(
+                            """
+                            INSERT INTO mcp_servers (id, name, slug, transport, command, args_json, url, headers_json, env_json,
+                                enabled, auto_approve_reads, tools_cache_json, status, last_error, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, '[]', 'untested', '', ?, ?)
+                            """,
+                            (sid, ent["name"], ent["slug"], ent["transport"], ent["command"], json.dumps(ent["args"]),
+                             ent["url"], json.dumps(ent["headers"]), json.dumps(ent["env"]), now, now),
+                        )
+                    row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+                    imported.append(db.serialize_mcp_server(row))
+                conn.commit()
+                return self.send_json({"ok": True, "imported": imported, "count": len(imported)}, 201)
+
+            m = re.match(r"^/api/mcp/servers/([^/]+)/test$", path)
+            if m:
+                sid = m.group(1)
+                row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "MCP server not found"}, 404)
+                res = mcp_client.discover_tools(dict(row), timeout=25)
+                if res["ok"]:
+                    conn.execute(
+                        "UPDATE mcp_servers SET tools_cache_json=?, status='connected', last_error='', updated_at=? WHERE id=?",
+                        (json.dumps(res["tools"]), now, sid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE mcp_servers SET status='error', last_error=?, updated_at=? WHERE id=?",
+                        (res["error"][:500], now, sid),
+                    )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+                return self.send_json({
+                    "ok": res["ok"],
+                    "tools": res["tools"],
+                    "error": res["error"],
+                    "server": db.serialize_mcp_server(updated),
+                })
+
+            if path == "/api/kb/index-folder":
+                res = knowledge_base.index_folder(str(body.get("path") or body.get("folder") or ""), recursive=bool(body.get("recursive", True)))
+                return self.send_json(res, 200 if res.get("ok") else 400)
+
+            if path == "/api/kb/search":
+                try:
+                    limit = int(body.get("limit") or 6)
+                except Exception:
+                    limit = 6
+                res = knowledge_base.search(str(body.get("query") or ""), limit)
+                return self.send_json(res, 200 if res.get("ok") else 400)
+
+            if path == "/api/kb/settings":
+                if "embeddings_enabled" in body:
+                    db.set_setting("kb_embeddings_enabled", bool(body.get("embeddings_enabled")))
+                if body.get("embedding_model"):
+                    db.set_setting("kb_embedding_model", str(body.get("embedding_model")).strip())
+                return self.send_json({"ok": True, "embeddings_enabled": knowledge_base.embeddings_enabled()})
+
+            if path == "/api/browser/settings":
+                cfg = save_browser_settings(body)
+                return self.send_json({"ok": True, "browser": browser_tools.get_browser_status(cfg)})
+
+            if path == "/api/browser/install":
+                res = browser_tools.install_playwright_browser()
+                res["browser"] = browser_tools.get_browser_status(get_browser_settings())
+                return self.send_json(res, 200 if res.get("ok") else 500)
+
+            if path == "/api/browser/test":
+                bcfg = get_browser_settings()
+                req_url = (body.get("url") or "").strip()
+                if req_url:
+                    res = browser_tools.test_browser_live(req_url, mode=bcfg["mode"], check_public_url_fn=check_public_url)
+                else:
+                    host_hdr = self.headers.get("Host") or f"127.0.0.1:{PORT}"
+                    local_test_url = f"http://{host_hdr}/api/browser/test-page"
+                    res = browser_tools.test_browser_live(local_test_url, mode=bcfg["mode"], check_public_url_fn=None)
+                res["browser"] = browser_tools.get_browser_status(bcfg)
+                return self.send_json(res)
 
             return self.send_json({"error": "Unknown endpoint"}, 404)
         finally:
@@ -3863,6 +4462,47 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
                 return self.send_json({"task": dict(updated)})
 
+            m = re.match(r"^/api/mcp/servers/([^/]+)$", path)
+            if m:
+                sid = m.group(1)
+                row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "MCP server not found"}, 404)
+                prev_env = json.loads(row["env_json"] or "{}")
+                if isinstance(body.get("env"), dict):
+                    for k, v in body["env"].items():
+                        if str(v or "").strip():
+                            prev_env[str(k)] = str(v)
+                prev_hdr = json.loads(row["headers_json"] or "{}")
+                if isinstance(body.get("headers"), dict):
+                    for k, v in body["headers"].items():
+                        if str(v or "").strip():
+                            prev_hdr[str(k)] = str(v)
+                new_args = json.dumps([str(a) for a in body["args"]]) if isinstance(body.get("args"), list) else row["args_json"]
+                conn.execute(
+                    """
+                    UPDATE mcp_servers SET name=?, transport=?, command=?, args_json=?, url=?,
+                        headers_json=?, env_json=?, enabled=?, auto_approve_reads=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        (body.get("name") or row["name"]).strip(),
+                        body.get("transport") if body.get("transport") in ("stdio", "http") else row["transport"],
+                        (body.get("command") if body.get("command") is not None else row["command"]).strip(),
+                        new_args,
+                        (body.get("url") if body.get("url") is not None else row["url"]).strip(),
+                        json.dumps(prev_hdr),
+                        json.dumps(prev_env),
+                        1 if body.get("enabled", bool(row["enabled"])) else 0,
+                        1 if body.get("auto_approve_reads", bool(row["auto_approve_reads"])) else 0,
+                        now,
+                        sid,
+                    ),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+                return self.send_json({"ok": True, "server": db.serialize_mcp_server(updated)})
+
             return self.send_json({"error": "Unknown endpoint"}, 404)
         finally:
             conn.close()
@@ -3870,6 +4510,10 @@ class BotStudioHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        m_kb = re.match(r"^/api/kb/documents/([^/]+)$", path)
+        if m_kb:
+            res = knowledge_base.delete_document(m_kb.group(1))
+            return self.send_json(res, 200 if res.get("ok") else 404)
         conn = db.get_conn()
         try:
             for pattern, table in [
@@ -3893,6 +4537,22 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     if table == "knowledge":
                         sync_knowledge_json()
                     return self.send_json({"ok": True})
+            m = re.match(r"^/api/mcp/servers/([^/]+)$", path)
+            if m:
+                conn.execute("DELETE FROM mcp_servers WHERE id = ?", (m.group(1),))
+                conn.commit()
+                return self.send_json({"ok": True})
+            m = re.match(r"^/api/store/uninstall-bot/([^/]+)$", path)
+            if m:
+                conn.execute("DELETE FROM bots WHERE id = ?", (m.group(1),))
+                conn.commit()
+                return self.send_json({"ok": True})
+            m = re.match(r"^/api/store/uninstall-skill/([^/]+)$", path)
+            if m:
+                conn.execute("DELETE FROM knowledge WHERE id = ?", (m.group(1),))
+                conn.commit()
+                sync_knowledge_json()
+                return self.send_json({"ok": True})
             return self.send_json({"error": "Unknown endpoint"}, 404)
         finally:
             conn.close()
@@ -3971,6 +4631,9 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 cleaned.append(item)
             history = cleaned
         system_prompt = build_system_prompt(conn, active_bot, tools_enabled=tools_enabled)
+        mcp_tool_map, mcp_openai_schemas = get_enabled_mcp_tools(conn) if tools_enabled else ({}, [])
+        mcp_known_names = set(mcp_tool_map.keys())
+        model_is_local = bool(model["is_local"])
         if handoff_bot:
             system_prompt += (
                 f"\n\n[TEAM HANDOFF] The user tagged you (@{handoff_bot['name']}) inside {primary_bot['name']}'s chat. "
@@ -4014,32 +4677,33 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 stream_state = _new_gen_state()
                 set_activity(bot_id, "thinking", "Generating reply..." if steps == 0 else f"Reading tool results and continuing (step {steps})...", chat_id=chat_id)
                 self.send_sse("status", {"status": "thinking", "detail": "Generating reply..." if steps == 0 else "Reading tool results..."})
-                for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state):
+                for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state, extra_tools=mcp_openai_schemas, tools_enabled=tools_enabled):
                     chunks.append(delta)
                     # Stream text live, but hold back tool markup so the user never sees raw tool tags.
                     self.send_sse("delta", {"text": delta})
                 gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
-                record_generation(gen_summary)
+                record_generation(gen_summary, is_local=model_is_local)
                 self.send_sse("stats", get_usage_stats_with_last(gen_summary))
                 reply = "".join(chunks).strip()
 
                 calls = []
                 for nc in native:
                     nm = (nc.get("name") or "").strip()
-                    if nm in KNOWN_TOOLS:
+                    if nm in KNOWN_TOOLS or nm in mcp_known_names:
                         calls.append({"tool": nm, "args": _parse_args_obj(nc.get("arguments") or "")})
                 if not calls:
-                    calls = find_tool_calls(reply)
+                    calls = find_tool_calls(reply, extra_known=mcp_known_names)
                 if not calls:
-                    calls = find_tool_calls(stream_state.get("reasoning") or "")
+                    calls = find_tool_calls(stream_state.get("reasoning") or "", extra_known=mcp_known_names)
 
-                visible = strip_tool_markup(reply)
+                visible = strip_tool_markup(reply, extra_known=mcp_known_names)
 
                 if not calls:
                     # Stall guard: the bot promised to go look something up but never called a tool.
                     stall_promise = bool(STALL_RE.search(visible or "")) or bool(re.search(r"\b(?:pulling|fetching|checking)\b", visible or "", re.I))
                     already_answered = bool(re.search(r"\$\s*\d", visible or ""))
-                    if (not nudged and steps < 4 and WEB_REQUEST_RE.search(user_text)
+                    local_file_turn = is_local_file_request(user_text, tool_names_ran)
+                    if (not nudged and steps < 4 and allow_web_fallback(user_text, tool_names_ran)
                             and not already_answered
                             and (stall_promise or not (visible or "").strip() or len(visible) < 700)
                             and tools_ran == 0):
@@ -4057,7 +4721,25 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         ]
                         self.send_sse("tool_status", {"tool": "nudge", "status": "running", "detail": "Asking the bot to actually fetch the page..."})
                         continue
-                    if nudged and tools_ran == 0 and WEB_REQUEST_RE.search(user_text) and not already_answered:
+                    if (not nudged and steps < 4 and local_file_turn and tools_enabled
+                            and not already_answered
+                            and (stall_promise or not (visible or "").strip())):
+                        nudged = True
+                        if visible:
+                            transcript.append(visible)
+                        work_hist = work_hist + [
+                            {"role": "assistant", "content": visible or "(no tool call)"},
+                            {"role": "user", "content": (
+                                "You ended your turn without calling a tool, so no local file was read. "
+                                "Do not search the web for a local file. Call the local file tool now, for example:\n"
+                                "[TOOL:read_file]{\"path\":\"C:\\folder\\file.csv\"}[/TOOL]\n"
+                                "or [TOOL:list_dir]{\"path\":\"C:\\folder\"}[/TOOL]\n"
+                                "or [TOOL:read_workspace_file]{\"rel_path\":\"uploads/file.csv\"}[/TOOL]"
+                            )},
+                        ]
+                        self.send_sse("tool_status", {"tool": "nudge", "status": "running", "detail": "Asking the bot to actually read the local file..."})
+                        continue
+                    if nudged and tools_ran == 0 and allow_web_fallback(user_text, tool_names_ran) and not already_answered:
                         url_m = re.search(r"https?://[^\s<>\"]+", user_text)
                         if not url_m:
                             url_m = re.search(r"\bwww\.[^\s<>\"]+", user_text)
@@ -4089,11 +4771,11 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         native = []
                         chunks = []
                         stream_state = _new_gen_state()
-                        for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state):
+                        for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state, extra_tools=mcp_openai_schemas, tools_enabled=tools_enabled):
                             chunks.append(delta)
                             self.send_sse("delta", {"text": delta})
                         gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
-                        record_generation(gen_summary)
+                        record_generation(gen_summary, is_local=model_is_local)
                         self.send_sse("stats", get_usage_stats_with_last(gen_summary))
                         final_text = strip_tool_markup("".join(chunks).strip())
                         break
@@ -4167,6 +4849,43 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         set_activity(bot_id, "waiting_approval", f"Waiting for approval: {tname}", chat_id=chat_id)
                         stop_for_approval = True
                         break
+                    elif tname in mcp_tool_map:
+                        if not tools_enabled:
+                            pending_results.append(f"{tname} was not run because tools are turned off for this chat.")
+                            continue
+                        minfo = mcp_tool_map[tname]
+                        msrv = minfo["server"]
+                        mtool = minfo["tool"]
+                        auto_ok = bool(msrv.get("auto_approve_reads", 1)) and mcp_client.is_read_only_tool(mtool)
+                        if auto_ok:
+                            steps += 1
+                            detail = tool_detail(tname, targs)
+                            set_activity(bot_id, "tool", detail, chat_id=chat_id)
+                            self.send_sse("tool_status", {"tool": tname, "status": "running", "detail": detail, "step": steps})
+                            mres = mcp_client.call_tool(msrv, minfo["raw_name"], targs)
+                            tool_out = str(mres.get("text") or mres.get("error") or "")
+                            tool_outputs.append(tool_out)
+                            tool_names_ran.append(tname)
+                            tools_ran += 1
+                            ok = bool(mres.get("ok"))
+                            self.send_sse("tool_status", {"tool": tname, "status": "done" if ok else "error", "detail": detail, "step": steps})
+                            tool_notes.append(f"{tname}: {detail}")
+                            set_activity(bot_id, "thinking", f"Finished: {detail}", chat_id=chat_id, last_action=f"{detail} ({'ok' if ok else 'failed'})")
+                            pending_results.append(f"Result of {tname} ({detail}):\n<<<\n{compact_tool_output(tool_out)}\n>>>")
+                        else:
+                            aid = db.new_id("apr")
+                            c2 = db.get_conn()
+                            c2.execute(
+                                "INSERT INTO tool_approvals (id, chat_id, bot_id, tool_name, args_json, status, result_text, created_at) VALUES (?, ?, ?, ?, ?, 'pending', '', ?)",
+                                (aid, chat_id, bot_id, tname, json.dumps(targs), db.utc_now()),
+                            )
+                            c2.commit()
+                            approval_obj = dict(c2.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone())
+                            c2.close()
+                            self.send_sse("approval_required", {"approval": approval_obj})
+                            set_activity(bot_id, "waiting_approval", f"Waiting for approval: {tool_detail(tname, targs)}", chat_id=chat_id)
+                            stop_for_approval = True
+                            break
                     else:
                         pending_results.append(f"{tname} is not available in this chat.")
 
@@ -4213,7 +4932,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             # promise ("Pulling/Fetching/Checking... now.") without real data. A real,
             # complete model answer is never overwritten.
             stall_src = (final_text or assistant_text or "").strip()
-            if (not approval_obj and WEB_REQUEST_RE.search(user_text)
+            if (not approval_obj and allow_web_fallback(user_text, tool_names_ran)
                     and looks_like_stall(stall_src) and not answer_has_real_data(assistant_text)
                     and len(stall_src) < 700):
                 if "web_search" not in tool_names_ran:
@@ -4259,7 +4978,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             # general web request, run one search built only from the user's own words.
             recovered = ""
             try:
-                if not tool_outputs and WEB_REQUEST_RE.search(user_text or "") and "web_search" not in tool_names_ran:
+                if not tool_outputs and allow_web_fallback(user_text or "", tool_names_ran) and "web_search" not in tool_names_ran:
                     q = recovery_search_query(user_text)
                     if q:
                         blob = web_search(q, max_results=12)

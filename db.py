@@ -294,6 +294,25 @@ def init_db() -> None:
             value_json TEXT NOT NULL DEFAULT '{}',
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS mcp_servers (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL UNIQUE,
+            transport TEXT NOT NULL DEFAULT 'stdio',
+            command TEXT NOT NULL DEFAULT '',
+            args_json TEXT NOT NULL DEFAULT '[]',
+            url TEXT NOT NULL DEFAULT '',
+            headers_json TEXT NOT NULL DEFAULT '{}',
+            env_json TEXT NOT NULL DEFAULT '{}',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            auto_approve_reads INTEGER NOT NULL DEFAULT 1,
+            tools_cache_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'untested',
+            last_error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
         """
     )
 
@@ -362,6 +381,53 @@ def mask_key(key: str) -> str:
     if len(key) <= 8:
         return "•" * len(key)
     return f"{key[:4]}•••{key[-4:]}"
+
+
+def _mask_kv_map(raw_json: str) -> dict:
+    try:
+        data = json.loads(raw_json or "{}")
+        if not isinstance(data, dict):
+            return {}
+    except Exception:
+        return {}
+    out = {}
+    for k, v in data.items():
+        s = str(v or "")
+        out[str(k)] = mask_key(s) if s else ""
+    return out
+
+
+def serialize_mcp_server(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    try:
+        args = json.loads(d.get("args_json") or "[]")
+        if not isinstance(args, list):
+            args = []
+    except Exception:
+        args = []
+    try:
+        tools = json.loads(d.get("tools_cache_json") or "[]")
+        if not isinstance(tools, list):
+            tools = []
+    except Exception:
+        tools = []
+    raw_env = d.get("env_json") or "{}"
+    raw_headers = d.get("headers_json") or "{}"
+    masked_env = _mask_kv_map(raw_env)
+    masked_headers = _mask_kv_map(raw_headers)
+    # Remove raw secrets from API response
+    d.pop("env_json", None)
+    d.pop("headers_json", None)
+    d["args"] = args
+    d["tools"] = tools
+    d["tool_count"] = len(tools)
+    d["env_masked"] = masked_env
+    d["headers_masked"] = masked_headers
+    d["env_keys"] = list(masked_env.keys())
+    d["header_keys"] = list(masked_headers.keys())
+    d["enabled"] = bool(d.get("enabled", 1))
+    d["auto_approve_reads"] = bool(d.get("auto_approve_reads", 1))
+    return d
 
 
 def serialize_model(row: sqlite3.Row) -> dict:

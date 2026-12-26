@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local Bot Studio v1.6 — Headless Browser (Edge/Chrome), HTML Table/Product Extractor,
+Local Bot Studio v1.6: Headless Browser (Edge/Chrome), HTML Table/Product Extractor,
 and Pure-Python Rich File Extractors (.xlsx, .pdf, .csv/.tsv, images).
 Pure Python 3 stdlib (zero external dependencies; uses optional pypdf/fitz if present).
 Security invariants:
@@ -705,3 +705,197 @@ def extract_file_text(filename: str, data: bytes, max_chars: int = 20000) -> str
     if len(text) > max_chars:
         return text[:max_chars] + f"\n... [truncated, total {len(text):,} chars]"
     return text
+
+
+def _check_playwright_status() -> dict:
+    """Check whether Python Playwright and its Chromium binary are installed."""
+    import importlib.util
+    pw_spec = importlib.util.find_spec("playwright")
+    pw_installed = pw_spec is not None
+    pw_chromium_path = ""
+    if pw_installed:
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                exe = p.chromium.executable_path
+                if exe and Path(exe).is_file():
+                    pw_chromium_path = str(exe)
+        except Exception:
+            pw_chromium_path = ""
+    return {
+        "playwright_installed": pw_installed,
+        "playwright_chromium_installed": bool(pw_chromium_path),
+        "playwright_chromium_path": pw_chromium_path,
+    }
+
+
+def get_browser_status(settings: dict = None) -> dict:
+    """Return live browser readiness, system Chrome/Edge + Playwright Chromium status, and saved settings."""
+    cfg = settings if isinstance(settings, dict) else {}
+    enabled = bool(cfg.get("enabled", True))
+    mode = str(cfg.get("mode") or "headless").strip().lower()
+    if mode not in ("headless", "visible"):
+        mode = "headless"
+
+    sys_exe = find_browser_exe()
+    pw = _check_playwright_status()
+    ready = bool(pw["playwright_chromium_installed"] or sys_exe)
+    if pw["playwright_chromium_installed"]:
+        engine = "Playwright Chromium"
+    elif sys_exe:
+        engine = f"System Browser ({Path(sys_exe).name})"
+    else:
+        engine = "Not installed"
+
+    if not enabled:
+        msg = "Browser tools are paused in Settings. Toggle them on to let bots open live web pages."
+    elif ready:
+        msg = f"Ready ({engine}, {mode} mode)."
+    else:
+        msg = "No Chromium or Chrome/Edge browser found yet. Click Install / Repair Browser."
+
+    return {
+        "ready": ready,
+        "enabled": enabled,
+        "mode": mode,
+        "engine": engine,
+        "playwright_installed": pw["playwright_installed"],
+        "playwright_chromium_installed": pw["playwright_chromium_installed"],
+        "system_browser_exe": sys_exe,
+        "system_browser_name": Path(sys_exe).name if sys_exe else "",
+        "message": msg,
+    }
+
+
+def install_playwright_browser() -> dict:
+    """Install or repair Playwright Chromium via 'python -m playwright install chromium'."""
+    import importlib.util
+    import sys
+
+    logs = []
+    if importlib.util.find_spec("playwright") is None:
+        try:
+            pip_res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "playwright"],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                creationflags=NO_WINDOW_FLAGS,
+            )
+            logs.append((pip_res.stdout or "")[-600:])
+            if pip_res.returncode != 0:
+                err = (pip_res.stderr or pip_res.stdout or "").strip()[-600:]
+                return {
+                    "ok": False,
+                    "message": f"Could not install the playwright Python package: {err}",
+                    "log": "\n".join(logs),
+                    "status": get_browser_status(),
+                }
+        except Exception as e:
+            return {
+                "ok": False,
+                "message": f"Failed to run pip install playwright: {e}",
+                "log": "\n".join(logs),
+                "status": get_browser_status(),
+            }
+
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            creationflags=NO_WINDOW_FLAGS,
+        )
+        out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        logs.append(out[-1200:])
+        st = get_browser_status()
+        if res.returncode == 0 and st["ready"]:
+            return {
+                "ok": True,
+                "message": f"Browser installed and ready ({st['engine']}).",
+                "log": "\n".join(logs).strip(),
+                "status": st,
+            }
+        return {
+            "ok": False,
+            "message": f"Playwright install finished with exit code {res.returncode}.",
+            "log": "\n".join(logs).strip(),
+            "status": st,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "message": "Browser install timed out after 5 minutes. Try again on a faster connection.",
+            "log": "\n".join(logs).strip(),
+            "status": get_browser_status(),
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "message": f"Browser install error: {e}",
+            "log": "\n".join(logs).strip(),
+            "status": get_browser_status(),
+        }
+
+
+def test_browser_live(test_url: str, mode: str = "headless", check_public_url_fn=None) -> dict:
+    """Open a test page in a real browser and confirm live DOM text extraction."""
+    import time as _time
+    t0 = _time.time()
+    url = (test_url or "").strip()
+    if not url:
+        return {"ok": False, "error": "Missing test URL", "elapsed_ms": 0}
+    if check_public_url_fn:
+        err = check_public_url_fn(url)
+        if err:
+            return {"ok": False, "error": err, "elapsed_ms": 0}
+
+    pw = _check_playwright_status()
+    if pw["playwright_chromium_installed"]:
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=(mode != "visible"))
+                try:
+                    page = browser.new_page(viewport={"width": 1280, "height": 800})
+                    page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                    title = page.title() or ""
+                    body_text = (page.inner_text("body") or "").strip()
+                    elapsed_ms = int((_time.time() - t0) * 1000)
+                    return {
+                        "ok": True,
+                        "engine": "Playwright Chromium",
+                        "mode": mode,
+                        "url": url,
+                        "title": title,
+                        "excerpt": body_text[:300],
+                        "chars": len(body_text),
+                        "elapsed_ms": elapsed_ms,
+                    }
+                finally:
+                    browser.close()
+        except Exception as e:
+            # Fall through to system Chrome/Edge if Playwright launch fails
+            pw_err = str(e)
+    else:
+        pw_err = ""
+
+    out = browser_open(url, wait_ms=2000, mode="text", max_chars=2000, check_public_url_fn=None)
+    elapsed_ms = int((_time.time() - t0) * 1000)
+    if out.startswith("Error:"):
+        return {
+            "ok": False,
+            "error": out + (f" (Playwright: {pw_err})" if pw_err else ""),
+            "elapsed_ms": elapsed_ms,
+        }
+    return {
+        "ok": True,
+        "engine": f"System Browser ({Path(find_browser_exe()).name})" if find_browser_exe() else "Headless Browser",
+        "mode": "headless",
+        "url": url,
+        "title": "Live Browser Test",
+        "excerpt": out[:300],
+        "chars": len(out),
+        "elapsed_ms": elapsed_ms,
+    }

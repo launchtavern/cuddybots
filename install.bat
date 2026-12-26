@@ -43,9 +43,16 @@ if not exist ".venv\Scripts\python.exe" (
 echo  Installing requirements...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>nul
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+".venv\Scripts\python.exe" -c "import pypdf" >nul 2>nul
+if errorlevel 1 (
+  echo  Retrying the PDF reader install...
+  ".venv\Scripts\python.exe" -m pip install "pypdf>=4.0.0"
+)
+".venv\Scripts\python.exe" -c "import pypdf" >nul 2>nul
 if errorlevel 1 (
   echo.
-  echo  Optional extras could not be installed. Local Bot Studio still runs without them.
+  echo  The PDF reader pypdf could not be installed. Local Bot Studio still runs,
+  echo  but PDFs may not index until you run: .venv\Scripts\python.exe -m pip install pypdf
 )
 
 echo.
