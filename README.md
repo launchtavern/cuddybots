@@ -183,6 +183,6 @@ Built by [Launch Tavern](https://launchtavern.com/local-bot-studio).
 
 ## Support Local Bot Studio
 
-Free and MIT open source. If Local Bot Studio saved you a cloud AI bill this week, toss a few bucks in the tip jar to help Launch Tavern fund new updates (optional support, not tax-deductible).
+Free and MIT open source. If Local Bot Studio saved you a cloud AI bill this week, toss a few bucks in the tip jar to help Launch Tavern fund new updates (optional support).
 
 - [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
