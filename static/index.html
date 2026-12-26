@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Bot Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand-row">
+        <div class="brand">
+          <span class="brand-icon">⚡</span>
+          <div>
+            <div class="brand-title">Local Bot Studio</div>
+            <div class="brand-sub">by Launch Tavern · v1.7.0</div>
+          </div>
+        </div>
+        <button class="btn btn-sm btn-ghost" id="btn-new-bot" title="Create New Bot">+ Bot</button>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Workspace sections">
+        <button class="nav-btn active" data-tab="chat">💬 Chat</button>
+        <button class="nav-btn" data-tab="tasks">✅ Tasks <span class="badge" id="nav-tasks-badge">0</span></button>
+        <button class="nav-btn" data-tab="knowledge">📚 Knowledge</button>
+        <button class="nav-btn" data-tab="routines">⏱️ Routines</button>
+        <button class="nav-btn" data-tab="models">⚙️ Settings</button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="section-label">YOUR BOT TEAM</div>
+        <div class="bot-list" id="bot-list"></div>
+      </div>
+
+      <div class="sidebar-section chats-section">
+        <div class="section-label-row">
+          <span class="section-label">CHATS</span>
+          <button class="btn btn-xs btn-primary" id="btn-new-chat" title="Start a new saved chat">+ New Chat</button>
+        </div>
+        <div class="chat-search-wrap">
+          <input type="search" id="chat-search-input" class="chat-search-input" placeholder="Search chats..." aria-label="Search saved chats" />
+        </div>
+        <div class="chat-list" id="chat-list"></div>
+        <div class="archived-toggle-wrap">
+          <button type="button" class="btn btn-xs btn-ghost archived-toggle-btn hidden" id="btn-toggle-archived">🗄 Archived (0)</button>
+        </div>
+      </div>
+      <div class="sidebar-credit">Built by <a href="https://launchtavern.com/local-bot-studio" target="_blank" rel="noopener">Launch Tavern</a></div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn btn-sm btn-ghost sidebar-toggle-btn" id="btn-mobile-menu" title="Collapse or expand sidebar">☰</button>
+          <div class="topbar-title-wrap">
+            <h1 class="topbar-title" id="topbar-title">General Assistant</h1>
+            <span class="topbar-sub" id="topbar-sub">CEO &amp; Operations</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="gpu-pill" id="gpu-pill" title="Live GPU / CPU temperature, VRAM and load"><span class="gpu-icon">🖥️</span><span id="gpu-label">GPU</span></div>
+          <div class="usage-wrap" id="usage-wrap">
+            <button type="button" class="usage-pill" id="usage-pill" title="Live generation speed and estimated cloud API dollars saved" aria-haspopup="true" aria-expanded="false"><span class="usage-icon">⚡</span><span id="usage-label">-- tok/s · Saved $0.00</span></button>
+            <div class="usage-popover hidden" id="usage-popover" role="dialog" aria-label="Token speed and savings">
+              <div class="usage-pop-title">Speed &amp; Cloud Savings</div>
+              <div class="usage-pop-grid">
+                <span>Last generation</span><strong id="usage-last">--</strong>
+                <span>Session tokens</span><strong id="usage-session-tokens">0</strong>
+                <span>Session avg tok/s</span><strong id="usage-session-avg">0</strong>
+                <span>Session saved</span><strong id="usage-session-saved">$0.00</strong>
+                <span>All-time tokens</span><strong id="usage-all-tokens">0</strong>
+                <span>All-time avg tok/s</span><strong id="usage-all-avg">0</strong>
+                <span>All-time saved</span><strong id="usage-all-saved">$0.00</strong>
+              </div>
+              <div class="usage-pop-note" id="usage-rates">Estimate vs $3 / 1M input + $15 / 1M output cloud rates.</div>
+              <button type="button" class="btn btn-xs btn-secondary" id="btn-usage-reset">Reset counters</button>
+            </div>
+          </div>
+          <button type="button" class="btn btn-sm btn-secondary bench-btn" id="btn-benchmark" title="Run a 3-prompt benchmark and make a shareable Rig Score Card">🏁 Benchmark Rig</button>
+          <div class="header-model-wrap" title="Switch between local and cloud models">
+            <select id="header-model-select" class="select-input header-model-select" aria-label="Model Switcher"></select>
+            <button class="btn btn-xs btn-ghost" id="btn-model-settings" title="Model & Cloud Settings">⚙️</button>
+          </div>
+          <div class="header-thinking-wrap" title="Thinking effort for local models (Medium, High, Extra High)">
+            <select id="header-thinking-select" class="select-input header-thinking-select" aria-label="Thinking mode">
+              <option value="medium" selected>Thinking: Medium</option>
+              <option value="high">Thinking: High</option>
+              <option value="xhigh">Thinking: Extra High</option>
+            </select>
+          </div>
+          <div class="local_srv-pill" id="local_srv-pill" title="Local model server status (llama-server or Magnitude)">
+            <span class="status-dot offline" id="local_srv-dot"></span>
+            <span id="local_srv-label">Checking...</span>
+            <button class="btn btn-xs btn-secondary" id="btn-local_srv-toggle">Start</button>
+          </div>
+          <button class="btn btn-sm btn-ghost" id="btn-files-toggle" title="Open Workspace Files drawer (download or copy to Desktop)" aria-pressed="false">📁 Files</button>
+          <button class="btn btn-sm btn-ghost" id="btn-activity-toggle" title="Show or hide the Live Activity panel" aria-pressed="true">📡 Activity</button>
+          <button class="btn btn-sm btn-ghost" id="btn-theme" title="Toggle Dark/Light Theme">🌙</button>
+        </div>
+      </header>
+
+      <div class="thermal-banner hidden" id="thermal-banner"><span>⚠️</span><span id="thermal-banner-text"></span><button class="btn btn-xs btn-ghost" id="btn-dismiss-thermal">✕</button></div>
+
+      <!-- TAB: CHAT -->
+      <section class="tab-panel active" id="panel-chat">
+        <div class="drop-overlay hidden" id="drop-overlay"><div class="drop-overlay-card">📂 Drop files here to attach them to your message</div></div>
+        <div class="chat-toolbar">
+          <div class="toolbar-group">
+            <label for="chat-model-select" class="toolbar-label">Model:</label>
+            <select id="chat-model-select" class="select-input"></select>
+          </div>
+          <div class="toolbar-group">
+            <label class="toggle-wrap" title="Allow bot to use read_file, list_dir, web_fetch, and approval-gated write_file / run_command">
+              <input type="checkbox" id="chat-tools-toggle" />
+              <span>Enable Local Tools</span>
+            </label>
+          </div>
+          <div class="toolbar-group">
+            <label class="toggle-wrap" title="Automatically read bot replies aloud">
+              <input type="checkbox" id="chat-tts-toggle" />
+              <span>🔊 Read Aloud</span>
+            </label>
+          </div>
+          <div class="toolbar-group">
+            <label for="handoff-select" class="toolbar-label">Ask Teammate:</label>
+            <select id="handoff-select" class="select-input select-sm">
+              <option value="">None (active bot)</option>
+            </select>
+          </div>
+          <div class="toolbar-group toolbar-export">
+            <button type="button" class="btn btn-xs btn-secondary" id="btn-export-md" title="Download chat as Markdown">⬇ Export .md</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="btn-export-print" title="Print or Save as PDF">🖨 Print / PDF</button>
+          </div>
+        </div>
+
+        <div class="messages-wrap" id="messages-wrap">
+          <div class="empty-chat" id="empty-chat">
+            <div class="empty-emoji" id="empty-emoji">🧭</div>
+            <h2 id="empty-title">Start a conversation</h2>
+            <p id="empty-desc">Pick an assistant and start chatting. Type <code>@Web</code> or <code>@Data</code> anytime to hand off to another assistant. Attach files, drop in a CSV, or ask it to browse a website.</p>
+          </div>
+          <div id="messages-list"></div>
+          <div id="approvals-list"></div>
+        </div>
+
+        <!-- v1.5 Single-Row Quick Prompt Presets (zero clutter) -->
+        <div class="quick-actions-bar presets-bar" id="quick-actions-bar" aria-label="Quick prompt presets">
+          <span class="qa-label">Presets:</span>
+          <button type="button" class="qa-chip preset-chip" data-preset="rewrite">✍️ Rewrite Naturally</button>
+          <button type="button" class="qa-chip preset-chip" data-preset="summarize">📋 Summarize &amp; Action Items</button>
+          <button type="button" class="qa-chip preset-chip" data-preset="email">✉️ Draft Email</button>
+          <button type="button" class="qa-chip preset-chip" data-preset="seo_outline">📈 SEO / AEO Outline</button>
+          <button type="button" class="qa-chip preset-chip" data-preset="guide">🪜 Step-by-Step Guide</button>
+          <button type="button" class="qa-chip preset-chip" data-preset="pull_product">🛒 Pull Product Data</button>
+          <button type="button" class="qa-chip preset-chip" data-preset="build_stage">🏗️ Build &amp; Stage Page</button>
+          <select id="more-templates-select" class="select-input select-xs more-templates-select" aria-label="More site templates">
+            <option value="">More templates ▾</option>
+            <option value="build">🏗️ Build Website</option>
+            <option value="staging">🚀 Upload to Staging</option>
+            <option value="seo">📈 SEO Audit</option>
+            <option value="post">✍️ Write Post</option>
+            <option value="competitor">🔍 Check Competitor</option>
+            <option value="csv">📊 Analyze CSV</option>
+          </select>
+        </div>
+
+        <div class="attach-chip-row hidden" id="attach-chip-row"></div>
+        <input type="file" id="attach-file-input" class="hidden" multiple accept=".csv,.tsv,.txt,.md,.html,.htm,.css,.js,.json,.xml,.yaml,.yml,.sql,.py,.ps1,.log,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif" />
+
+        <form class="composer" id="chat-form">
+          <textarea
+            id="chat-input"
+            rows="2"
+            placeholder="Message your bot... (Use @BotName to ask a teammate, Enter to send, Shift+Enter for new line)"
+          ></textarea>
+          <div class="composer-actions">
+            <div class="composer-left-controls">
+              <span class="composer-hint" id="composer-hint">Default: Local llama-server (127.0.0.1:8080)</span>
+              <span class="mic-status hidden" id="mic-status">● Listening…</span>
+              <label class="toggle-wrap mic-autosend-wrap" title="Automatically send message after you pause speaking">
+                <input type="checkbox" id="mic-autosend-toggle" />
+                <span>Auto-send after pause</span>
+              </label>
+            </div>
+            <div class="composer-right-controls">
+              <button type="button" class="btn btn-secondary btn-attach" id="btn-attach" title="Attach a file (or drag and drop files onto the chat)">📎</button>
+              <button type="button" class="btn btn-secondary btn-mic" id="btn-mic" title="Click to dictate with your microphone">🎤 Speak</button>
+              <button type="submit" class="btn btn-primary" id="btn-send">Send</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- TAB: TASKS -->
+      <section class="tab-panel" id="panel-tasks">
+        <div class="panel-header">
+          <div>
+            <h2>Team Tasks</h2>
+            <p class="muted">Track open and completed tasks per bot. Click "Work on this" to jump straight into chat.</p>
+          </div>
+          <div class="panel-actions">
+            <select id="tasks-filter-bot" class="select-input select-sm"><option value="">All Bots</option></select>
+            <select id="tasks-filter-status" class="select-input select-sm">
+              <option value="">All Status</option>
+              <option value="open" selected>Open</option>
+              <option value="done">Done</option>
+            </select>
+          </div>
+        </div>
+
+        <form class="card form-inline" id="task-create-form">
+          <input type="text" id="task-title" class="text-input" placeholder="New task title..." required />
+          <select id="task-bot" class="select-input select-sm"></select>
+          <select id="task-priority" class="select-input select-sm">
+            <option value="normal">Normal</option>
+            <option value="high">High Priority</option>
+          </select>
+          <button type="submit" class="btn btn-primary">Add Task</button>
+        </form>
+
+        <div class="cards-stack" id="tasks-list"></div>
+      </section>
+
+      <!-- TAB: KNOWLEDGE & MEMORY -->
+      <section class="tab-panel" id="panel-knowledge">
+        <div class="panel-header">
+          <div>
+            <h2>Knowledge &amp; Memory</h2>
+            <p class="muted">Automatically injected into your bots' context. Secret-free and stored locally in SQLite.</p>
+          </div>
+          <div class="subtabs">
+            <button class="subtab-btn active" data-subtab="kb">Business Knowledge</button>
+            <button class="subtab-btn" data-subtab="shared-mem">Shared Memory</button>
+            <button class="subtab-btn" data-subtab="bot-mem">Per-Bot Memory</button>
+          </div>
+        </div>
+
+        <!-- Subtab: Business Knowledge -->
+        <div class="subtab-panel active" id="subpanel-kb">
+          <div class="subpanel-bar">
+            <button class="btn btn-primary btn-sm" id="btn-add-knowledge">+ Add Knowledge Block</button>
+          </div>
+          <div class="cards-stack" id="knowledge-list"></div>
+        </div>
+
+        <!-- Subtab: Shared Memory -->
+        <div class="subtab-panel" id="subpanel-shared-mem">
+          <form class="card form-inline" id="shared-mem-form">
+            <input type="text" id="shared-mem-input" class="text-input" placeholder="Add a durable fact all bots should remember..." required />
+            <button type="submit" class="btn btn-primary">Save Memory</button>
+          </form>
+          <div class="cards-stack" id="shared-mem-list"></div>
+        </div>
+
+        <!-- Subtab: Per-Bot Memory -->
+        <div class="subtab-panel" id="subpanel-bot-mem">
+          <form class="card form-inline" id="bot-mem-form">
+            <select id="bot-mem-select" class="select-input select-sm"></select>
+            <input type="text" id="bot-mem-input" class="text-input" placeholder="Add a memory just for this bot..." required />
+            <button type="submit" class="btn btn-primary">Save Bot Memory</button>
+          </form>
+          <div class="cards-stack" id="bot-mem-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB: ROUTINES -->
+      <section class="tab-panel" id="panel-routines">
+        <div class="panel-header">
+          <div>
+            <h2>Scheduled Routines</h2>
+            <p class="muted">Run recurring prompts automatically on any bot + model, or click "Run Now" anytime.</p>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btn-new-routine">+ New Routine</button>
+        </div>
+        <div class="cards-stack" id="routines-list"></div>
+      </section>
+
+      <!-- TAB: MODELS & SETTINGS -->
+      <section class="tab-panel" id="panel-models">
+        <div class="panel-header">
+          <div>
+            <h2>Models &amp; Connections</h2>
+            <p class="muted">Switch seamlessly between local models (llama-server, Magnitude, or another computer on your network) and your own cloud API keys.</p>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button>
+        </div>
+        <!-- v1.5 Local GGUF & Optional Cloud Model Card -->
+        <div class="card cloud-config-card" id="cloud-config-card" style="margin-bottom:16px">
+          <div class="integration-head" style="margin-bottom:10px">
+            <div>
+              <h3>☁️ Optional Cloud Model (OpenAI-Compatible)</h3>
+              <div class="muted" style="font-size:12px">Optional. Local models work with zero API keys. Saved locally in <code>data/user_config.json</code>.</div>
+            </div>
+            <label class="toggle-wrap">
+              <input type="checkbox" id="cloud-cfg-enabled" />
+              <span>Enable</span>
+            </label>
+          </div>
+          <form id="cloud-config-form" class="cloud-config-grid">
+            <input type="text" id="cloud-cfg-name" class="text-input" placeholder="Display Name (e.g. Cloud Fast Model)" />
+            <input type="url" id="cloud-cfg-url" class="text-input" placeholder="Endpoint URL (e.g. https://api.openai.com/v1)" />
+            <input type="text" id="cloud-cfg-model" class="text-input" placeholder="Model Name (e.g. gpt-4o-mini)" />
+            <input type="password" id="cloud-cfg-key" class="text-input" placeholder="API Key (leave blank to keep saved)" autocomplete="off" />
+            <div style="display:flex;align-items:center;gap:8px;grid-column:1/-1">
+              <button type="submit" class="btn btn-primary btn-sm">Save Cloud Config</button>
+              <span class="muted" id="cloud-cfg-hint" style="font-size:12px"></span>
+            </div>
+          </form>
+        </div>
+        <div class="cards-grid" id="models-list"></div>
+
+        <div class="integrations-section" id="integrations-section">
+          <div class="panel-header" style="margin-top:24px">
+            <div>
+              <h2>Staging &amp; Integrations</h2>
+              <p class="muted">Staging-only connections. Live production domains, deletes, and WordPress Replace are hard-blocked.</p>
+            </div>
+            <button class="btn btn-sm btn-ghost" id="btn-refresh-integrations">↻ Refresh</button>
+          </div>
+          <div class="cards-grid integrations-grid">
+            <!-- Hostinger Staging MCP Card -->
+            <div class="card integration-card" id="hostinger-card">
+              <div class="integration-head">
+                <div>
+                  <h3>🚀 Hostinger Staging MCP</h3>
+                  <div class="muted" style="font-size:12px">Staging-only wrapper (live &amp; deletes hard-blocked)</div>
+                </div>
+                <span class="status-badge offline" id="hostinger-status-badge">Checking…</span>
+              </div>
+              <div class="integration-meta" id="hostinger-meta">Loading wrapper status…</div>
+              <div class="integration-actions">
+                <button class="btn btn-sm btn-primary" id="btn-test-hostinger">Test Staging Connection</button>
+              </div>
+              <div class="muted" id="hostinger-test-output" style="font-size:12px;margin-top:8px"></div>
+            </div>
+
+            <!-- WordPress Staging Card -->
+            <div class="card integration-card" id="wpstaging-card">
+              <div class="integration-head">
+                <div>
+                  <h3>🌐 WordPress Staging</h3>
+                  <div class="muted" style="font-size:12px">Optional staging slot (Replace &amp; live URLs hard-blocked)</div>
+                </div>
+                <span class="status-badge offline" id="wpstaging-status-badge">Not Configured</span>
+              </div>
+              <form id="wpstaging-form" class="integration-form">
+                <label class="field-label">Staging URL (staging.* / *.stackstaging.com / *.temp-dns.com)</label>
+                <input type="url" id="wpstaging-url" class="text-input" placeholder="https://staging.example.com" />
+                <label class="field-label">Staging Username</label>
+                <input type="text" id="wpstaging-user" class="text-input" placeholder="staging-bot" autocomplete="off" />
+                <label class="field-label">Application Password <span class="muted" id="wpstaging-pwd-hint"></span></label>
+                <input type="password" id="wpstaging-pwd" class="text-input" placeholder="Leave blank to keep existing" autocomplete="new-password" />
+                <div class="integration-actions">
+                  <button type="submit" class="btn btn-sm btn-primary">Save Staging Config</button>
+                  <button type="button" class="btn btn-sm btn-secondary" id="btn-test-wpstaging">Test Connection</button>
+                </div>
+              </form>
+              <div class="muted" id="wpstaging-test-output" style="font-size:12px;margin-top:8px"></div>
+            </div>
+
+            <!-- Local Live Preview Projects Card -->
+            <div class="card integration-card" id="staging-projects-card">
+              <div class="integration-head">
+                <div>
+                  <h3>👁️ Local Live Previews</h3>
+                  <div class="muted" style="font-size:12px">Preview bot-built sites in Chrome before uploading</div>
+                </div>
+                <span class="status-badge ready" id="staging-projects-count">0 projects</span>
+              </div>
+              <div class="staging-preview-list" id="staging-projects-list"><div class="muted">No staging projects yet.</div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- v1.6 Workspace Files side drawer -->
+    <aside class="files-drawer hidden" id="files-drawer" aria-label="Workspace files">
+      <div class="activity-header">
+        <div>
+          <div class="activity-title">📁 Workspace Files</div>
+          <div class="activity-sub" id="files-drawer-sub">Bot-created &amp; uploaded files</div>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button class="btn btn-xs btn-ghost" id="btn-files-refresh" title="Refresh file list">🔄</button>
+          <button class="btn btn-xs btn-ghost" id="btn-files-close" title="Close Files drawer">✕</button>
+        </div>
+      </div>
+      <div class="files-drawer-list" id="files-drawer-list"><div class="muted">Loading files…</div></div>
+    </aside>
+
+    <!-- v1.2 Live Activity side panel -->
+    <aside class="activity-panel" id="activity-panel" aria-label="Live bot activity">
+      <div class="activity-header">
+        <div>
+          <div class="activity-title">📡 Live Activity</div>
+          <div class="activity-sub" id="activity-sub">Watching your bot team</div>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btn-activity-close" title="Hide Live Activity">✕</button>
+      </div>
+      <div class="activity-list" id="activity-list"><div class="muted">Loading activity…</div></div>
+    </aside>
+  </div>
+
+  <!-- Generic Modal -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal-card" id="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Edit</h3>
+        <button class="btn btn-xs btn-ghost" id="modal-close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- v1.7.0 Benchmark My Rig modal -->
+  <div class="modal-backdrop hidden" id="bench-backdrop">
+    <div class="modal-card bench-modal" id="bench-modal" role="dialog" aria-label="Benchmark My Rig">
+      <div class="modal-header">
+        <h3>🏁 Benchmark My Rig</h3>
+        <button class="btn btn-xs btn-ghost" id="bench-close" title="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="bench-intro">
+          <span class="muted">Model: <strong id="bench-model-name">--</strong></span>
+          <button type="button" class="btn btn-sm btn-primary" id="bench-run">▶ Run 3-Prompt Benchmark</button>
+        </div>
+        <ol class="bench-steps" id="bench-steps">
+          <li data-step="quick_chat"><span class="bench-step-name">1. Quick Chat</span><span class="bench-step-result muted">Waiting</span></li>
+          <li data-step="reasoning"><span class="bench-step-name">2. Reasoning</span><span class="bench-step-result muted">Waiting</span></li>
+          <li data-step="code"><span class="bench-step-name">3. Structured Output</span><span class="bench-step-result muted">Waiting</span></li>
+        </ol>
+        <div class="bench-error hidden" id="bench-error"></div>
+        <div class="rig-card hidden" id="rig-card">
+          <canvas id="rig-canvas" width="1200" height="675" aria-label="Rig Score Card"></canvas>
+        </div>
+        <div class="bench-actions hidden" id="bench-actions">
+          <button type="button" class="btn btn-sm btn-primary" id="bench-download">⬇ Download PNG</button>
+          <button type="button" class="btn btn-sm btn-secondary" id="bench-copy">📋 Copy Stats</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-wrap" id="toast-wrap"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
