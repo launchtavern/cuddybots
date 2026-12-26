@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import concurrent.futures
 import threading
 import time
 import urllib.error
@@ -33,7 +34,7 @@ import knowledge_base
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST = os.environ.get("BOT_STUDIO_HOST", "127.0.0.1")
@@ -589,6 +590,8 @@ def _run_quiet(cmd, timeout=3.0) -> str:
 def _num(value):
     try:
         v = float(str(value).strip())
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
         return v
     except Exception:
         return None
@@ -597,7 +600,7 @@ def _num(value):
 def _read_nvidia() -> dict:
     out = _run_quiet([
         "nvidia-smi",
-        "--query-gpu=name,temperature.gpu,memory.used,memory.total,utilization.gpu",
+        "--query-gpu=name,temperature.gpu,memory.used,memory.total,utilization.gpu,power.draw",
         "--format=csv,noheader,nounits",
     ], timeout=2.5)
     if not out:
@@ -610,7 +613,8 @@ def _read_nvidia() -> dict:
     used = _num(parts[2])
     total = _num(parts[3])
     util = _num(parts[4])
-    m = re.search(r"((?:RTX|GTX)\s*\d{4}(?:\s*Ti)?)", name, re.I)
+    power = _num(parts[5]) if len(parts) >= 6 else None
+    m = re.search(r"((?:RTX|GTX)\s*\d{4}(?:\s*Ti| SUPER)?)", name, re.I)
     short = m.group(1) if m else name.replace("NVIDIA ", "").replace("GeForce ", "")[:18]
     return {
         "vendor": "nvidia",
@@ -620,6 +624,7 @@ def _read_nvidia() -> dict:
         "vram_used_mb": int(used) if used is not None else None,
         "vram_total_mb": int(total) if total is not None else None,
         "util_pct": int(util) if util is not None else None,
+        "power_w": round(power, 1) if power is not None and power >= 0 else None,
     }
 
 
@@ -634,14 +639,20 @@ def _read_amd_linux() -> dict:
             if vendor != "0x1002":
                 continue
             info = {"vendor": "amd", "name": "AMD GPU", "short_name": "AMD GPU", "temp_c": None,
-                    "vram_used_mb": None, "vram_total_mb": None, "util_pct": None}
+                    "vram_used_mb": None, "vram_total_mb": None, "util_pct": None, "power_w": None}
             for hw in sorted((dev / "hwmon").glob("hwmon*")) if (dev / "hwmon").exists() else []:
                 t = hw / "temp1_input"
-                if t.exists():
+                if t.exists() and info["temp_c"] is None:
                     v = _num(t.read_text())
                     if v is not None:
                         info["temp_c"] = int(v / 1000.0)
-                        break
+                for pf in ("power1_average", "power1_input"):
+                    p = hw / pf
+                    if p.exists() and info["power_w"] is None:
+                        pv = _num(p.read_text())
+                        if pv is not None and pv >= 0:
+                            info["power_w"] = round(pv / 1_000_000.0, 1)
+                            break
             for key, field in (("mem_info_vram_used", "vram_used_mb"), ("mem_info_vram_total", "vram_total_mb")):
                 f = dev / key
                 if f.exists():
@@ -663,7 +674,7 @@ def _read_amd_rocm() -> dict:
     exe = shutil.which("rocm-smi")
     if not exe:
         return {}
-    out = _run_quiet([exe, "--showtemp", "--showmeminfo", "vram", "--showuse", "--json"], timeout=4.0)
+    out = _run_quiet([exe, "--showtemp", "--showmeminfo", "vram", "--showuse", "--showpower", "--json"], timeout=4.0)
     try:
         data = json.loads(out) if out else {}
     except Exception:
@@ -672,7 +683,7 @@ def _read_amd_rocm() -> dict:
         if not isinstance(card, dict) or not str(key).lower().startswith("card"):
             continue
         info = {"vendor": "amd", "name": "AMD GPU", "short_name": "AMD GPU", "temp_c": None,
-                "vram_used_mb": None, "vram_total_mb": None, "util_pct": None}
+                "vram_used_mb": None, "vram_total_mb": None, "util_pct": None, "power_w": None}
         for k, v in card.items():
             kl = k.lower()
             n = _num(v)
@@ -686,8 +697,38 @@ def _read_amd_rocm() -> dict:
                 info["vram_used_mb"] = int(n / (1024 * 1024))
             elif "gpu use" in kl:
                 info["util_pct"] = int(n)
+            elif "power" in kl and n >= 0 and info["power_w"] is None:
+                info["power_w"] = round(n, 1)
         return info
     return {}
+
+
+def _read_apple_silicon() -> dict:
+    """Detect Apple Silicon unified memory on macOS via sysctl."""
+    if sys.platform != "darwin":
+        return {}
+    brand = _run_quiet(["sysctl", "-n", "machdep.cpu.brand_string"], timeout=2.0)
+    if not brand or "apple" not in brand.lower():
+        return {}
+    mem_bytes = _num(_run_quiet(["sysctl", "-n", "hw.memsize"], timeout=2.0))
+    if not mem_bytes or mem_bytes <= 0:
+        return {}
+    # macOS allows ~75% of unified memory to be wired for Metal GPU workloads
+    vram_total_mb = int((mem_bytes * 0.75) / (1024 * 1024))
+    short = brand.replace("Apple ", "M-Series ").strip()[:18]
+    m = re.search(r"(Apples+Md+(?:s+(?:Pro|Max|Ultra))?)", brand, re.I)
+    if m:
+        short = m.group(1)
+    return {
+        "vendor": "apple",
+        "name": f"{brand} (Unified Memory)",
+        "short_name": short,
+        "temp_c": None,
+        "vram_used_mb": None,
+        "vram_total_mb": vram_total_mb,
+        "util_pct": None,
+        "power_w": None,
+    }
 
 
 def _read_cpu_temp_linux():
@@ -804,6 +845,7 @@ def _read_ram() -> dict:
         import psutil  # type: ignore
         vm = psutil.virtual_memory()
         return {"ram_used_gb": round((vm.total - vm.available) / 1024 ** 3, 1),
+                "ram_available_gb": round(vm.available / 1024 ** 3, 1),
                 "ram_total_gb": round(vm.total / 1024 ** 3, 1),
                 "ram_pct": round(float(vm.percent), 1)}
     except Exception:
@@ -823,6 +865,7 @@ def _read_ram() -> dict:
             st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
                 return {"ram_used_gb": round((st.ullTotalPhys - st.ullAvailPhys) / 1024 ** 3, 1),
+                        "ram_available_gb": round(st.ullAvailPhys / 1024 ** 3, 1),
                         "ram_total_gb": round(st.ullTotalPhys / 1024 ** 3, 1),
                         "ram_pct": float(st.dwMemoryLoad)}
         elif Path("/proc/meminfo").exists():
@@ -834,11 +877,17 @@ def _read_ram() -> dict:
             avail = vals.get("MemAvailable", 0) * 1024
             if total:
                 return {"ram_used_gb": round((total - avail) / 1024 ** 3, 1),
+                        "ram_available_gb": round(avail / 1024 ** 3, 1),
                         "ram_total_gb": round(total / 1024 ** 3, 1),
                         "ram_pct": round((total - avail) / total * 100.0, 1)}
+        elif sys.platform == "darwin":
+            mem_bytes = _num(_run_quiet(["sysctl", "-n", "hw.memsize"], timeout=2.0))
+            if mem_bytes and mem_bytes > 0:
+                total_gb = round(mem_bytes / 1024 ** 3, 1)
+                return {"ram_used_gb": None, "ram_available_gb": None, "ram_total_gb": total_gb, "ram_pct": None}
     except Exception:
         pass
-    return {"ram_used_gb": None, "ram_total_gb": None, "ram_pct": None}
+    return {"ram_used_gb": None, "ram_available_gb": None, "ram_total_gb": None, "ram_pct": None}
 
 
 def _thermal_level(temp, warm, hot):
@@ -851,14 +900,15 @@ def _thermal_level(temp, warm, hot):
     return "ok"
 
 
-def get_hardware_status() -> dict:
-    """Zero-crash hardware snapshot, cached for 3 seconds."""
-    with _hw_lock:
-        if _hw_cache["data"] is not None and time.time() - _hw_cache["at"] < 3.0:
-            return _hw_cache["data"]
+def get_hardware_status(force_fresh: bool = False) -> dict:
+    """Zero-crash hardware snapshot, cached for 3 seconds unless force_fresh is True."""
+    if not force_fresh:
+        with _hw_lock:
+            if _hw_cache["data"] is not None and time.time() - _hw_cache["at"] < 3.0:
+                return _hw_cache["data"]
     gpu = {}
     try:
-        gpu = _read_nvidia() or _read_amd_linux() or _read_amd_rocm()
+        gpu = _read_nvidia() or _read_amd_linux() or _read_amd_rocm() or _read_apple_silicon()
     except Exception:
         gpu = {}
     try:
@@ -906,7 +956,9 @@ def get_hardware_status() -> dict:
             "vram_total_mb": total_mb,
             "vram_used_gb": round(used_mb / 1024.0, 1) if used_mb is not None else None,
             "vram_total_gb": round(total_mb / 1024.0, 1) if total_mb is not None else None,
+            "vram_pct": round((used_mb / total_mb) * 100.0, 1) if (used_mb is not None and total_mb and total_mb > 0) else None,
             "util_pct": gpu.get("util_pct"),
+            "power_w": gpu.get("power_w"),
             "thermal": gpu_level,
         },
         "cpu": {
@@ -924,6 +976,419 @@ def get_hardware_status() -> dict:
         _hw_cache["at"] = time.time()
         _hw_cache["data"] = data
     return data
+
+
+# ---------------- v1.9.0 "What Fits My GPU?" Auto Model Recommender ----------------
+
+COMPATIBLE_LOCAL_ENGINES = [
+    "Ollama",
+    "LM Studio",
+    "llama.cpp",
+    "Magnitude",
+    "vLLM",
+    "KoboldCpp",
+    "LocalAI",
+    "Any OpenAI-compatible local server",
+]
+
+GPU_TIER_CATALOG = [
+    {
+        "id": "cpu",
+        "label": "CPU-only / <=4 GB",
+        "short_label": "CPU-only",
+        "sample_vram_gb": 0,
+        "summary": "Fast compact models tuned for CPU inference or <=4 GB VRAM laptops.",
+        "models": [
+            {
+                "name": "Qwen 2.5 3B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 2.2,
+                "speed_note": "20-40 tok/s on modern CPU",
+                "best_for": "Everyday chat & summaries",
+                "commands": {
+                    "ollama": "ollama run qwen2.5:3b",
+                    "lm_studio": "lms get qwen2.5-3b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-3B-Instruct-GGUF:Q4_K_M --port 8080",
+                },
+            },
+            {
+                "name": "Llama 3.2 3B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 2.3,
+                "speed_note": "18-35 tok/s on modern CPU",
+                "best_for": "Fast writing & email drafts",
+                "commands": {
+                    "ollama": "ollama run llama3.2:3b",
+                    "lm_studio": "lms get llama-3.2-3b-instruct",
+                    "llama_cpp": "llama-server -hf bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M --port 8080",
+                },
+            },
+            {
+                "name": "Phi-3.5 Mini 3.8B",
+                "quant": "Q4_K_M",
+                "vram_gb": 2.6,
+                "speed_note": "15-30 tok/s on modern CPU",
+                "best_for": "Lightweight reasoning & code",
+                "commands": {
+                    "ollama": "ollama run phi3.5:3.8b",
+                    "lm_studio": "lms get phi-3.5-mini-instruct",
+                    "llama_cpp": "llama-server -hf bartowski/Phi-3.5-mini-instruct-GGUF:Q4_K_M --port 8080",
+                },
+            },
+        ],
+    },
+    {
+        "id": "6gb",
+        "label": "6 GB VRAM",
+        "short_label": "6 GB",
+        "sample_vram_gb": 6,
+        "summary": "Snappy 3B-7B quantized models that fit comfortably in 6 GB GPUs (RTX 2060/3060 Laptop).",
+        "models": [
+            {
+                "name": "Qwen 2.5 7B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 4.9,
+                "speed_note": "45-70 tok/s",
+                "best_for": "All-around assistant & tools",
+                "commands": {
+                    "ollama": "ollama run qwen2.5:7b",
+                    "lm_studio": "lms get qwen2.5-7b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-7B-Instruct-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Gemma 3 4B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 3.4,
+                "speed_note": "65-95 tok/s",
+                "best_for": "Ultra-fast writing & Q&A",
+                "commands": {
+                    "ollama": "ollama run gemma3:4b",
+                    "lm_studio": "lms get gemma-3-4b-it",
+                    "llama_cpp": "llama-server -hf bartowski/google_gemma-3-4b-it-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Qwen 2.5 Coder 7B",
+                "quant": "Q4_K_M",
+                "vram_gb": 4.9,
+                "speed_note": "45-68 tok/s",
+                "best_for": "Coding & JSON structured tasks",
+                "commands": {
+                    "ollama": "ollama run qwen2.5-coder:7b",
+                    "lm_studio": "lms get qwen2.5-coder-7b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+        ],
+    },
+    {
+        "id": "8gb",
+        "label": "8 GB VRAM",
+        "short_label": "8 GB",
+        "sample_vram_gb": 8,
+        "summary": "Sweet spot for 7B-8B models with generous context on RTX 3070/4060/RX 6600 class GPUs.",
+        "models": [
+            {
+                "name": "Llama 3.1 8B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 5.6,
+                "speed_note": "60-95 tok/s",
+                "best_for": "Fast general chat & tool calling",
+                "commands": {
+                    "ollama": "ollama run llama3.1:8b",
+                    "lm_studio": "lms get meta-llama-3.1-8b-instruct",
+                    "llama_cpp": "llama-server -hf bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Qwen 2.5 7B Instruct",
+                "quant": "Q5_K_M",
+                "vram_gb": 6.1,
+                "speed_note": "55-85 tok/s",
+                "best_for": "High-accuracy writing & analysis",
+                "commands": {
+                    "ollama": "ollama run qwen2.5:7b-instruct-q5_K_M",
+                    "lm_studio": "lms get qwen2.5-7b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-7B-Instruct-GGUF:Q5_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "DeepSeek-R1 Distill Qwen 7B",
+                "quant": "Q4_K_M",
+                "vram_gb": 5.4,
+                "speed_note": "55-85 tok/s",
+                "best_for": "Step-by-step reasoning",
+                "commands": {
+                    "ollama": "ollama run deepseek-r1:7b",
+                    "lm_studio": "lms get deepseek-r1-distill-qwen-7b",
+                    "llama_cpp": "llama-server -hf bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+        ],
+    },
+    {
+        "id": "12gb",
+        "label": "12 GB VRAM",
+        "short_label": "12 GB",
+        "sample_vram_gb": 12,
+        "summary": "Unlocks crisp 12B-14B models at full GPU speed on RTX 3060 12G / 4070 / RX 6700 XT.",
+        "models": [
+            {
+                "name": "Qwen 2.5 14B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 9.4,
+                "speed_note": "40-65 tok/s",
+                "best_for": "Best all-around 12 GB workhorse",
+                "commands": {
+                    "ollama": "ollama run qwen2.5:14b",
+                    "lm_studio": "lms get qwen2.5-14b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-14B-Instruct-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Gemma 3 12B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 8.4,
+                "speed_note": "48-75 tok/s",
+                "best_for": "Natural prose & long context",
+                "commands": {
+                    "ollama": "ollama run gemma3:12b",
+                    "lm_studio": "lms get gemma-3-12b-it",
+                    "llama_cpp": "llama-server -hf bartowski/google_gemma-3-12b-it-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Qwen 2.5 Coder 14B",
+                "quant": "Q4_K_M",
+                "vram_gb": 9.4,
+                "speed_note": "40-65 tok/s",
+                "best_for": "Full-stack coding & debugging",
+                "commands": {
+                    "ollama": "ollama run qwen2.5-coder:14b",
+                    "lm_studio": "lms get qwen2.5-coder-14b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-Coder-14B-Instruct-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+        ],
+    },
+    {
+        "id": "16gb",
+        "label": "16 GB VRAM",
+        "short_label": "16 GB",
+        "sample_vram_gb": 16,
+        "summary": "Runs 14B-24B models with big context on RTX 4060 Ti 16G / 4080 / RX 6900 XT / 7800 XT.",
+        "models": [
+            {
+                "name": "Mistral Small 3.1 24B",
+                "quant": "Q4_K_M",
+                "vram_gb": 14.3,
+                "speed_note": "32-55 tok/s",
+                "best_for": "Strongest 16 GB general + tool model",
+                "commands": {
+                    "ollama": "ollama run mistral-small3.1:24b",
+                    "lm_studio": "lms get mistral-small-3.1-24b-instruct",
+                    "llama_cpp": "llama-server -hf bartowski/mistralai_Mistral-Small-3.1-24B-Instruct-2503-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Qwen 2.5 14B Instruct",
+                "quant": "Q6_K",
+                "vram_gb": 12.6,
+                "speed_note": "45-70 tok/s",
+                "best_for": "Near-lossless quality & big context",
+                "commands": {
+                    "ollama": "ollama run qwen2.5:14b-instruct-q6_K",
+                    "lm_studio": "lms get qwen2.5-14b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-14B-Instruct-GGUF:Q6_K -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "DeepSeek-R1 Distill Qwen 14B",
+                "quant": "Q4_K_M",
+                "vram_gb": 9.8,
+                "speed_note": "50-75 tok/s",
+                "best_for": "Deep reasoning & math",
+                "commands": {
+                    "ollama": "ollama run deepseek-r1:14b",
+                    "lm_studio": "lms get deepseek-r1-distill-qwen-14b",
+                    "llama_cpp": "llama-server -hf bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+        ],
+    },
+    {
+        "id": "24gb",
+        "label": "24 GB VRAM",
+        "short_label": "24 GB",
+        "sample_vram_gb": 24,
+        "summary": "Flagship single-GPU tier (RTX 3090 / 4090 / RX 7900 XTX) for fast 27B-32B models.",
+        "models": [
+            {
+                "name": "Qwen 2.5 32B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 20.4,
+                "speed_note": "35-58 tok/s",
+                "best_for": "Cloud-rivaling writing & reasoning",
+                "commands": {
+                    "ollama": "ollama run qwen2.5:32b",
+                    "lm_studio": "lms get qwen2.5-32b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-32B-Instruct-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Qwen 2.5 Coder 32B",
+                "quant": "Q4_K_M",
+                "vram_gb": 20.4,
+                "speed_note": "35-58 tok/s",
+                "best_for": "Top local coding model",
+                "commands": {
+                    "ollama": "ollama run qwen2.5-coder:32b",
+                    "lm_studio": "lms get qwen2.5-coder-32b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-Coder-32B-Instruct-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Gemma 3 27B Instruct",
+                "quant": "Q4_K_M",
+                "vram_gb": 17.8,
+                "speed_note": "40-65 tok/s",
+                "best_for": "Natural tone & long documents",
+                "commands": {
+                    "ollama": "ollama run gemma3:27b",
+                    "lm_studio": "lms get gemma-3-27b-it",
+                    "llama_cpp": "llama-server -hf bartowski/google_gemma-3-27b-it-GGUF:Q4_K_M -ngl 99 --port 8080",
+                },
+            },
+        ],
+    },
+    {
+        "id": "32gb",
+        "label": "32 GB+ VRAM",
+        "short_label": "32 GB+",
+        "sample_vram_gb": 32,
+        "summary": "Workstation tier (RTX 5090 / dual GPUs / Apple M-Max 64GB+) for 32B high-quant & 70B models.",
+        "models": [
+            {
+                "name": "Qwen 2.5 32B Instruct",
+                "quant": "Q6_K",
+                "vram_gb": 27.2,
+                "speed_note": "42-70 tok/s",
+                "best_for": "Near-lossless daily driver",
+                "commands": {
+                    "ollama": "ollama run qwen2.5:32b-instruct-q6_K",
+                    "lm_studio": "lms get qwen2.5-32b-instruct",
+                    "llama_cpp": "llama-server -hf Qwen/Qwen2.5-32B-Instruct-GGUF:Q6_K -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "Llama 3.3 70B Instruct",
+                "quant": "Q3_K_M",
+                "vram_gb": 31.0,
+                "speed_note": "18-32 tok/s",
+                "best_for": "Frontier-class local reasoning",
+                "commands": {
+                    "ollama": "ollama run llama3.3:70b",
+                    "lm_studio": "lms get llama-3.3-70b-instruct",
+                    "llama_cpp": "llama-server -hf bartowski/Llama-3.3-70B-Instruct-GGUF:Q3_K_M -ngl 99 --port 8080",
+                },
+            },
+            {
+                "name": "DeepSeek-R1 Distill Qwen 32B",
+                "quant": "Q5_K_M",
+                "vram_gb": 24.5,
+                "speed_note": "38-60 tok/s",
+                "best_for": "Complex multi-step problem solving",
+                "commands": {
+                    "ollama": "ollama run deepseek-r1:32b",
+                    "lm_studio": "lms get deepseek-r1-distill-qwen-32b",
+                    "llama_cpp": "llama-server -hf bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF:Q5_K_M -ngl 99 --port 8080",
+                },
+            },
+        ],
+    },
+]
+
+
+def _classify_gpu_tier(vram_gb) -> dict:
+    v = float(vram_gb) if isinstance(vram_gb, (int, float)) and vram_gb > 0 else 0.0
+    if v <= 4.0:
+        tier_id = "cpu"
+    elif v <= 7.0:
+        tier_id = "6gb"
+    elif v <= 10.0:
+        tier_id = "8gb"
+    elif v <= 14.0:
+        tier_id = "12gb"
+    elif v <= 20.0:
+        tier_id = "16gb"
+    elif v <= 28.0:
+        tier_id = "24gb"
+    else:
+        tier_id = "32gb"
+    return next(t for t in GPU_TIER_CATALOG if t["id"] == tier_id)
+
+
+def get_hardware_recommendations(vram_override=None, ram_override=None) -> dict:
+    hw = get_hardware_status()
+    g = hw.get("gpu") or {}
+    r = hw.get("ram") or {}
+    det_vram = g.get("vram_total_gb") if g.get("available") else 0.0
+    det_ram = r.get("ram_total_gb")
+    simulated = False
+    eff_vram = det_vram if det_vram is not None else 0.0
+    eff_ram = det_ram
+
+    if vram_override is not None and str(vram_override).strip() != "":
+        raw = str(vram_override).strip().lower()
+        if raw in ("cpu", "none", "0"):
+            eff_vram = 0.0
+            simulated = True
+        else:
+            parsed = _num(raw)
+            if parsed is not None and parsed >= 0:
+                eff_vram = round(parsed, 1)
+                simulated = True
+    if ram_override is not None and str(ram_override).strip() != "":
+        parsed_r = _num(ram_override)
+        if parsed_r is not None and parsed_r >= 0:
+            eff_ram = round(parsed_r, 1)
+            simulated = True
+
+    tier = _classify_gpu_tier(eff_vram)
+    return {
+        "ok": True,
+        "detected": {
+            "gpu_available": bool(g.get("available")),
+            "gpu_name": g.get("name") or "CPU-only (no GPU sensor detected)",
+            "gpu_short_name": g.get("short_name") or "CPU-only",
+            "vendor": g.get("vendor"),
+            "vram_used_gb": g.get("vram_used_gb"),
+            "vram_total_gb": g.get("vram_total_gb"),
+            "power_w": g.get("power_w"),
+            "ram_used_gb": r.get("ram_used_gb"),
+            "ram_available_gb": r.get("ram_available_gb"),
+            "ram_total_gb": det_ram,
+        },
+        "effective": {
+            "vram_gb": eff_vram,
+            "ram_gb": eff_ram,
+            "simulated": simulated,
+        },
+        "tier": {
+            "id": tier["id"],
+            "label": tier["label"],
+            "short_label": tier["short_label"],
+            "summary": tier["summary"],
+        },
+        "tiers": [
+            {"id": t["id"], "label": t["label"], "short_label": t["short_label"], "sample_vram_gb": t["sample_vram_gb"]}
+            for t in GPU_TIER_CATALOG
+        ],
+        "models": tier["models"],
+        "compatible_engines": COMPATIBLE_LOCAL_ENGINES,
+        "compatibility_note": "Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.",
+    }
 
 
 
@@ -3039,6 +3504,194 @@ def run_benchmark_prompt(model_row, prompt_id: str) -> dict:
     }
 
 
+# ---------------- v1.9.0 Side-by-Side Model Arena + Live GPU Power Cost ----------------
+
+def _run_arena_slot(slot_key: str, model_row, prompt_text: str, system_prompt: str, rate_kwh: float) -> dict:
+    if not model_row:
+        return {
+            "ok": False,
+            "slot": slot_key,
+            "model_id": "",
+            "model_name": "Not selected",
+            "is_local": True,
+            "error": "Model not found in Settings.",
+        }
+    is_local = bool(model_row["is_local"]) if "is_local" in model_row else (str(model_row.get("provider") or "local").lower() == "local")
+    st = _new_gen_state()
+    peaks = {"gpu_temp_c": None, "cpu_temp_c": None, "vram_used_gb": None, "gpu_util_pct": None}
+    watts_samples = []
+
+    def sample_once():
+        try:
+            h = get_hardware_status(force_fresh=True)
+            g = h.get("gpu") or {}
+            c = h.get("cpu") or {}
+            for k, val in (("gpu_temp_c", g.get("temp_c")), ("cpu_temp_c", c.get("temp_c")),
+                           ("vram_used_gb", g.get("vram_used_gb")), ("gpu_util_pct", g.get("util_pct"))):
+                if isinstance(val, (int, float)):
+                    peaks[k] = val if peaks.get(k) is None else max(peaks[k], val)
+            pw = g.get("power_w")
+            if isinstance(pw, (int, float)) and pw >= 0:
+                watts_samples.append(float(pw))
+        except Exception:
+            pass
+
+    sample_once()
+    stop = threading.Event()
+
+    def sampler():
+        while not stop.wait(0.4):
+            sample_once()
+
+    th = threading.Thread(target=sampler, daemon=True)
+    th.start()
+    chunks = []
+    native = []
+    error = None
+    t0 = time.monotonic()
+    try:
+        for delta in tracked_stream(
+            model_row,
+            system_prompt,
+            [{"role": "user", "content": prompt_text}],
+            native_calls=native,
+            stream_state=st,
+            tools_enabled=False,
+        ):
+            chunks.append(delta)
+    except Exception as e:
+        error = str(e)
+    finally:
+        stop.set()
+        th.join(timeout=2)
+    sample_once()
+    elapsed_s = max(0.001, round(time.monotonic() - t0, 3))
+    summary = summarize_generation(st, prompt_text)
+    text = "".join(chunks).strip()
+    if not error and summary["output_tokens"] > 0:
+        record_generation(summary, is_local=is_local)
+
+    avg_watts = round(sum(watts_samples) / len(watts_samples), 1) if watts_samples else None
+    peak_watts = round(max(watts_samples), 1) if watts_samples else None
+    gen_s = summary["gen_seconds"] if summary["gen_seconds"] and summary["gen_seconds"] > 0 else elapsed_s
+    energy_wh = round(avg_watts * (gen_s / 3600.0), 5) if (is_local and avg_watts is not None) else 0.0
+    power_cost_usd = round((energy_wh / 1000.0) * rate_kwh, 6) if is_local else 0.0
+    inp_toks = int(summary["input_tokens"] or 0)
+    out_toks = int(summary["output_tokens"] or 0)
+    cloud_cost_usd = round(
+        inp_toks / 1_000_000.0 * CLOUD_INPUT_USD_PER_M + out_toks / 1_000_000.0 * CLOUD_OUTPUT_USD_PER_M,
+        6,
+    )
+    effective_cost_usd = power_cost_usd if is_local else cloud_cost_usd
+    saved_vs_cloud_usd = round(max(0.0, cloud_cost_usd - power_cost_usd), 6) if is_local else 0.0
+
+    ok_flag = error is None and out_toks > 0
+    return {
+        "ok": ok_flag,
+        "slot": slot_key,
+        "model_id": model_row["id"],
+        "model_name": model_row["name"],
+        "provider": model_row["provider"] or "local",
+        "is_local": is_local,
+        "error": error if error else (None if out_toks > 0 else "The model returned no output."),
+        "response": text,
+        "ttft_ms": summary["ttft_ms"],
+        "elapsed_s": round(gen_s, 2),
+        "tok_s": summary["tok_s"],
+        "peak_tok_s": summary["peak_tok_s"],
+        "input_tokens": inp_toks,
+        "output_tokens": out_toks,
+        "peak_gpu_temp_c": peaks.get("gpu_temp_c"),
+        "peak_cpu_temp_c": peaks.get("cpu_temp_c"),
+        "avg_watts": avg_watts,
+        "peak_watts": peak_watts,
+        "power_measured": avg_watts is not None,
+        "energy_wh": energy_wh,
+        "power_cost_usd": power_cost_usd,
+        "cloud_cost_usd": cloud_cost_usd,
+        "effective_cost_usd": effective_cost_usd,
+        "saved_vs_cloud_usd": saved_vs_cloud_usd,
+    }
+
+
+def run_arena(prompt_text: str, model_a_id: str, model_b_id: str, system_prompt: str = "", rate_kwh: float = 0.16) -> dict:
+    prompt_clean = str(prompt_text or "").strip()
+    if not prompt_clean:
+        return {"ok": False, "error": "Please enter a prompt to run in the Arena."}
+    sys_p = str(system_prompt or "").strip() or "You are a helpful, concise assistant. Answer directly and clearly."
+    try:
+        rate = float(rate_kwh)
+        if rate != rate or rate < 0 or rate > 10:
+            rate = 0.16
+    except Exception:
+        rate = 0.16
+
+    conn = db.get_conn()
+    try:
+        row_a = conn.execute("SELECT * FROM models WHERE id = ?", (str(model_a_id or "").strip(),)).fetchone()
+        row_b = conn.execute("SELECT * FROM models WHERE id = ?", (str(model_b_id or "").strip(),)).fetchone()
+        # Convert sqlite3.Row to plain dicts so worker threads never share sqlite objects
+        ma = dict(row_a) if row_a else None
+        mb = dict(row_b) if row_b else None
+    finally:
+        conn.close()
+
+    same_endpoint = False
+    if ma and mb:
+        url_a = str(ma.get("base_url") or "").strip().rstrip("/")
+        url_b = str(mb.get("base_url") or "").strip().rstrip("/")
+        if ma["id"] == mb["id"] or (url_a and url_a == url_b):
+            same_endpoint = True
+
+    if same_endpoint:
+        res_a = _run_arena_slot("a", ma, prompt_clean, sys_p, rate)
+        res_b = _run_arena_slot("b", mb, prompt_clean, sys_p, rate)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fa = pool.submit(_run_arena_slot, "a", ma, prompt_clean, sys_p, rate)
+            fb = pool.submit(_run_arena_slot, "b", mb, prompt_clean, sys_p, rate)
+            res_a = fa.result()
+            res_b = fb.result()
+
+    fastest = None
+    lowest_cost = None
+    if res_a["ok"] and res_b["ok"]:
+        if (res_a.get("tok_s") or 0) > (res_b.get("tok_s") or 0):
+            fastest = "a"
+        elif (res_b.get("tok_s") or 0) > (res_a.get("tok_s") or 0):
+            fastest = "b"
+        if (res_a.get("effective_cost_usd") or 0) < (res_b.get("effective_cost_usd") or 0):
+            lowest_cost = "a"
+        elif (res_b.get("effective_cost_usd") or 0) < (res_a.get("effective_cost_usd") or 0):
+            lowest_cost = "b"
+    elif res_a["ok"]:
+        fastest = "a"
+        lowest_cost = "a"
+    elif res_b["ok"]:
+        fastest = "b"
+        lowest_cost = "b"
+
+    hw = get_hardware_status()
+    g = hw.get("gpu") or {}
+    r = hw.get("ram") or {}
+    return {
+        "ok": bool(res_a["ok"] or res_b["ok"]),
+        "prompt": prompt_clean,
+        "electricity_rate_kwh": rate,
+        "execution_mode": "sequential" if same_endpoint else "parallel",
+        "model_a": res_a,
+        "model_b": res_b,
+        "winners": {"fastest": fastest, "lowest_cost": lowest_cost},
+        "hardware": {
+            "gpu_name": g.get("name") if g.get("available") else "CPU-only",
+            "gpu_short_name": g.get("short_name") if g.get("available") else "CPU-only",
+            "vram_total_gb": g.get("vram_total_gb"),
+            "ram_total_gb": r.get("ram_total_gb"),
+        },
+        "rates": {"input_usd_per_m": CLOUD_INPUT_USD_PER_M, "output_usd_per_m": CLOUD_OUTPUT_USD_PER_M},
+    }
+
+
 def call_llm_sync(model_row, system_prompt: str, prompt_text: str) -> str:
     chunks = []
     for ch in stream_llm(model_row, system_prompt, [{"role": "user", "content": prompt_text}]):
@@ -3553,8 +4206,13 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/gpu":
                 return self.send_json(get_gpu_status())
 
-            if path == "/api/hardware":
+            if path in ("/api/hardware", "/api/system/hardware", "/api/system/temps"):
                 return self.send_json(get_hardware_status())
+
+            if path == "/api/hardware/recommendations":
+                vram_q = qs.get("vram_gb", [None])[0]
+                ram_q = qs.get("ram_gb", [None])[0]
+                return self.send_json(get_hardware_recommendations(vram_override=vram_q, ram_override=ram_q))
 
             if path == "/api/usage":
                 return self.send_json(get_usage_stats())
@@ -3768,6 +4426,23 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             if not model:
                 return self.send_json({"ok": False, "error": "No model configured."})
             return self.send_json(run_benchmark_prompt(model, str(body.get("prompt_id") or "")))
+
+        if path == "/api/arena/run":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            try:
+                result = run_arena(
+                    prompt_text=str(body.get("prompt") or ""),
+                    model_a_id=str(body.get("model_a") or ""),
+                    model_b_id=str(body.get("model_b") or ""),
+                    system_prompt=str(body.get("system_prompt") or ""),
+                    rate_kwh=body.get("electricity_rate_kwh", 0.16),
+                )
+                return self.send_json(result, 200)
+            except Exception as e:
+                return self.send_json({"ok": False, "error": str(e)}, 200)
 
         if path == "/api/upload":
             return self.handle_upload()

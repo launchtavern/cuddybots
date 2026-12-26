@@ -1,4 +1,4 @@
-# Local Bot Studio by Launch Tavern (v1.8.0)
+# Local Bot Studio by Launch Tavern (v1.9.0)
 
 **Local Bot Studio** is a free, private chat app for AI models that run on your own computer. Your chats, files, and settings stay on your computer. No account, no subscription, and no cloud required.
 
@@ -6,7 +6,13 @@ It works with any local server that speaks the OpenAI-compatible API, including 
 
 ---
 
-## What's New in v1.8.0
+## What's New in v1.9.0
+
+- **"What Fits My GPU?" Auto Model Recommender + Live VRAM Gauge:** Auto-detects your GPU VRAM, live GPU power draw (Watts), and system RAM on launch (including NVIDIA, AMD, Apple Silicon unified memory, and CPU-only rigs). Pick any of 7 hardware tiers (`CPU-only / <=4 GB` through `32 GB+ VRAM`) to get the top 3 fast recommended models with 1-click copy-paste commands for **Ollama**, **LM Studio**, and **llama.cpp**.
+- **Side-by-Side Model Arena + Live GPU Watts & Power Cost Share Card:** Run one prompt against two models side by side (Local vs Local or Local vs BYOK Cloud), compare `Speed (tok/s)`, TTFT, `Peak Temp (°C)`, `Live Draw (W)`, and `Power Cost vs Cloud`, and export a crisp 1200x675 shareable PNG card branded **Local Bot Studio by Launch Tavern**.
+- **Works with 8+ local engines:** Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.
+
+## Previously in v1.8.0
 
 - **Built-in Store Tab:** Browse and install curated MCP connectors, one-click Starter Bots, and reusable Skill packs right inside the app, with category filters and live search. Built a useful MCP connector, starter bot, or skill? Use **Submit to Store** in the Store tab to open a community Store submission on GitHub for review.
 - **Full MCP Connector Manager (stdio + HTTP/SSE):** Add any local stdio or remote Streamable HTTP/SSE MCP server, paste standard Cursor / Claude Desktop `mcpServers` JSON configs, click **Test & Discover Tools** to verify and cache tools, and let bots call MCP tools in live chat with automatic read-only approval or explicit Approve/Deny cards.
@@ -183,6 +189,6 @@ Built by [Launch Tavern](https://launchtavern.com/local-bot-studio).
 
 ## Support Local Bot Studio
 
-Free and MIT open source. If Local Bot Studio saved you a cloud AI bill this week, toss a few bucks in the tip jar to help Launch Tavern fund new updates (optional support).
+Local Bot Studio is free and MIT open source. If it saved you money on cloud AI, an optional tip helps Launch Tavern fund ongoing updates and local AI tools.
 
 - [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
