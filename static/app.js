@@ -261,7 +261,7 @@ function updateTopbar() {
     $("#topbar-title").textContent = b ? (b.emoji + " " + b.name) : "Chat";
     $("#topbar-sub").textContent = b ? b.role : "";
   } else {
-    const titles = { store: ["🛍️ Store & MCP Connectors", "One-click MCP servers, browser setup, starter bots & skills"], tasks: ["✅ Team Tasks", "Open & done tasks per bot"], knowledge: ["📚 Knowledge & Memory", "Business rules + team memory"], routines: ["⏱️ Scheduled Routines", "Automated recurring runs"], models: ["⚙️ Settings & Integrations", "Local & BYOK Cloud Models, Browser Setup & Staging"] };
+    const titles = { arena: ["⚔️ Side-by-Side Model Arena", "Head-to-head speed, live GPU watts & real power cost vs cloud"], store: ["🛍️ Store & MCP Connectors", "One-click MCP servers, browser setup, starter bots & skills"], tasks: ["✅ Team Tasks", "Open & done tasks per bot"], knowledge: ["📚 Knowledge & Memory", "Business rules + team memory"], routines: ["⏱️ Scheduled Routines", "Automated recurring runs"], models: ["⚙️ Settings & Integrations", "Local & BYOK Cloud Models, Browser Setup & Staging"] };
     const [t, s] = titles[state.activeTab] || ["Local Bot Studio", ""];
     $("#topbar-title").textContent = t;
     $("#topbar-sub").textContent = s;
@@ -311,6 +311,7 @@ function populateModelSelects() {
   }).join("");
   populateHeaderModelSelect();
   updateChatModelBadge(sel.value);
+  if (typeof populateArenaModelSelects === "function") populateArenaModelSelects();
 }
 
 function populateHeaderModelSelect() {
@@ -1038,6 +1039,7 @@ async function refreshGpuStatus() {
     if (h.ram && h.ram.ram_total_gb) tip.push("RAM: " + h.ram.ram_used_gb + "/" + h.ram.ram_total_gb + " GB");
     tip.push("Thermal: " + (h.thermal === "unknown" ? "N/A" : h.thermal));
     pill.title = tip.join(" | ");
+    if (typeof updateVramPill === "function") updateVramPill(h);
     if (h.warning) {
       $("#thermal-banner-text").textContent = h.warning;
       $("#thermal-banner").classList.remove("hidden");
@@ -2198,8 +2200,8 @@ function renderUsage(data) {
   set("#usage-cloud-all", fmtInt(ca.total_tokens) + (ca.total_tokens ? (" (" + fmtInt(ca.input_tokens) + " in / " + fmtInt(ca.output_tokens) + " out)") : ""));
   if (data.rates) set("#usage-rates", "Estimate vs $" + data.rates.input_usd_per_m + " / 1M input + $" + data.rates.output_usd_per_m + " / 1M output cloud rates.");
   const tipCopy = saved > 0
-    ? ("You just kept " + fmtUsd(saved) + " out of a cloud API bill. Local Bot Studio stays free, so if it saved you real money, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support).")
-    : "Local Bot Studio stays free with no token fees. If it saves you real money on cloud AI, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support).";
+    ? ("You kept " + fmtUsd(saved) + " out of a cloud API bill. Local Bot Studio stays free, so if it saved you real money, toss an optional tip in the jar to help Launch Tavern fund ongoing updates and local AI tools.")
+    : "Local Bot Studio stays free with no token fees. Optional tips help Launch Tavern fund ongoing updates and local AI tools.";
   set("#usage-tip-text", tipCopy);
 }
 
@@ -2211,12 +2213,44 @@ function initUsageTicker() {
   const pill = $("#usage-pill");
   const pop = $("#usage-popover");
   if (!pill || !pop) return;
+  // v1.9.0: on wide layouts the header wraps, so the pill can sit near the left edge of the
+  // main area and the right-anchored popover would slide under the sidebar (clipped by
+  // .main-area overflow). Shift it right just enough to stay fully visible.
+  const placeUsagePopover = () => {
+    pop.style.position = "";
+    pop.style.left = "";
+    pop.style.right = "";
+    pop.style.top = "";
+    pop.style.width = "";
+    if (pop.classList.contains("hidden")) return;
+    if (window.innerWidth <= 900) return; // CSS pins it inside the viewport at <= 900px
+    const rect = pop.getBoundingClientRect();
+    const sidebar = $("#sidebar");
+    let minLeft = 12;
+    if (sidebar) {
+      const sb = sidebar.getBoundingClientRect();
+      if (sb.width > 0 && sb.right > 0 && getComputedStyle(sidebar).position !== "fixed") {
+        minLeft = Math.max(minLeft, sb.right + 12);
+      }
+    }
+    const maxRight = window.innerWidth - 12;
+    let shift = 0;
+    if (rect.left < minLeft) shift = minLeft - rect.left;
+    if (rect.right + shift > maxRight) shift = maxRight - rect.right;
+    if (Math.abs(shift) < 0.5) return;
+    pop.style.position = "fixed";
+    pop.style.left = Math.round(rect.left + shift) + "px";
+    pop.style.top = Math.round(rect.top) + "px";
+    pop.style.right = "auto";
+    pop.style.width = Math.round(rect.width) + "px";
+  };
   pill.onclick = (e) => {
     e.stopPropagation();
     const open = pop.classList.toggle("hidden") === false;
     pill.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) refreshUsage();
+    if (open) { placeUsagePopover(); refreshUsage(); }
   };
+  window.addEventListener("resize", () => { if (!pop.classList.contains("hidden")) placeUsagePopover(); });
   pop.onclick = (e) => e.stopPropagation();
   document.addEventListener("click", () => { pop.classList.add("hidden"); pill.setAttribute("aria-expanded", "false"); });
   const reset = $("#btn-usage-reset");
@@ -3122,3 +3156,567 @@ function initKbDocs() {
 }
 
 document.addEventListener("DOMContentLoaded", () => { initKbDocs(); });
+
+
+// ---------------- v1.9.0 Live VRAM Gauge + "What Fits My GPU?" Auto Model Recommender ----------------
+const gpuRecState = {
+  data: null,
+  engine: "ollama",
+  selectedVram: null,
+};
+
+function updateVramPill(hw) {
+  const pill = $("#vram-pill");
+  const fill = $("#vram-bar-fill");
+  const lbl = $("#vram-label");
+  if (!pill || !fill || !lbl) return;
+  const g = (hw && hw.gpu) || {};
+  const r = (hw && hw.ram) || {};
+  let pct = 0;
+  let txt = "";
+  if (g.available && g.vram_total_gb) {
+    const used = g.vram_used_gb !== null && g.vram_used_gb !== undefined ? g.vram_used_gb : 0;
+    pct = g.vram_pct !== null && g.vram_pct !== undefined
+      ? Math.min(100, Math.max(0, g.vram_pct))
+      : Math.min(100, Math.round((used / g.vram_total_gb) * 100));
+    txt = "VRAM " + used + "/" + g.vram_total_gb + " GB";
+    if (g.power_w !== null && g.power_w !== undefined) {
+      txt += " · " + Math.round(g.power_w) + "W";
+    }
+  } else if (r.ram_total_gb) {
+    const used = r.ram_used_gb !== null && r.ram_used_gb !== undefined ? r.ram_used_gb : 0;
+    pct = r.ram_pct !== null && r.ram_pct !== undefined
+      ? Math.min(100, Math.max(0, r.ram_pct))
+      : Math.min(100, Math.round((used / r.ram_total_gb) * 100));
+    txt = "RAM " + used + "/" + r.ram_total_gb + " GB";
+  } else {
+    txt = "VRAM N/A";
+  }
+  lbl.textContent = txt;
+  fill.style.width = pct + "%";
+  fill.classList.remove("warn", "hot");
+  if (pct >= 90) fill.classList.add("hot");
+  else if (pct >= 75) fill.classList.add("warn");
+
+  const bSub = $("#gpu-rec-banner-sub");
+  if (bSub) {
+    if (g.available && g.vram_total_gb) {
+      bSub.textContent = "Detected " + (g.short_name || g.name || "GPU") + " (" + g.vram_total_gb + " GB VRAM" + (r.ram_total_gb ? (", " + r.ram_total_gb + " GB RAM") : "") + "). See the top 3 fast models for your rig.";
+    } else if (r.ram_total_gb) {
+      bSub.textContent = "Detected CPU-only rig with " + r.ram_total_gb + " GB RAM. See the top 3 fast compact models for your machine.";
+    }
+  }
+}
+
+async function copyTextReliable(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function renderGpuRecModal() {
+  const d = gpuRecState.data;
+  if (!d) return;
+  const det = d.detected || {};
+  const eff = d.effective || {};
+  const tier = d.tier || {};
+
+  const chips = [];
+  chips.push('<span class="gpu-rec-chip">🖥️ ' + escHtml(det.gpu_available ? (det.gpu_name || "GPU") : "CPU-only") + "</span>");
+  if (det.vram_total_gb) {
+    const vUsed = det.vram_used_gb !== null && det.vram_used_gb !== undefined ? (det.vram_used_gb + "/") : "";
+    chips.push('<span class="gpu-rec-chip">💾 VRAM: ' + escHtml(vUsed + det.vram_total_gb + " GB") + "</span>");
+  }
+  if (det.ram_total_gb) {
+    chips.push('<span class="gpu-rec-chip">🧠 RAM: ' + escHtml(String(det.ram_total_gb) + " GB") + "</span>");
+  }
+  if (det.power_w !== null && det.power_w !== undefined) {
+    chips.push('<span class="gpu-rec-chip">⚡ Live Draw: ' + escHtml(String(det.power_w) + " W") + "</span>");
+  }
+  if (eff.simulated) {
+    chips.push('<span class="gpu-rec-chip" style="border-color:var(--accent);color:var(--accent)">Simulating: ' + escHtml(tier.label || "") + "</span>");
+  }
+  const detEl = $("#gpu-rec-detected");
+  if (detEl) detEl.innerHTML = chips.join("");
+
+  const tiersEl = $("#gpu-rec-tiers");
+  if (tiersEl) {
+    tiersEl.innerHTML = (d.tiers || []).map((t) => {
+      const active = t.id === tier.id ? " active" : "";
+      return '<button type="button" class="gpu-tier-pill' + active + '" data-vram-tier="' + escHtml(String(t.sample_vram_gb)) + '" data-tier-id="' + escHtml(t.id) + '">' + escHtml(t.short_label || t.label) + "</button>";
+    }).join("");
+  }
+
+  const sumEl = $("#gpu-rec-tier-summary");
+  if (sumEl) {
+    sumEl.textContent = (tier.label || "") + ": " + (tier.summary || "");
+  }
+
+  $$("#gpu-rec-engines [data-engine]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.engine === gpuRecState.engine);
+  });
+
+  const modelsEl = $("#gpu-rec-models");
+  if (modelsEl) {
+    modelsEl.innerHTML = (d.models || []).map((m, idx) => {
+      const cmd = (m.commands && m.commands[gpuRecState.engine]) || "";
+      return (
+        '<div class="gpu-rec-model-card">' +
+          '<div class="gpu-rec-model-head">' +
+            '<div class="gpu-rec-model-name">' + (idx + 1) + ". " + escHtml(m.name) + "</div>" +
+            '<span class="gpu-rec-quant">' + escHtml(m.quant) + "</span>" +
+          "</div>" +
+          '<div class="gpu-rec-meta">' +
+            "<span>Est. VRAM: <strong>" + escHtml(String(m.vram_gb)) + " GB</strong></span>" +
+            "<span>· " + escHtml(m.speed_note) + "</span>" +
+          "</div>" +
+          '<div class="gpu-rec-best">Best for: ' + escHtml(m.best_for) + "</div>" +
+          '<div class="gpu-rec-cmd-box">' + escHtml(cmd) + "</div>" +
+          '<button type="button" class="btn btn-xs btn-secondary gpu-rec-copy-btn" data-copy-cmd="' + escHtml(cmd) + '">📋 Copy Command</button>' +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  const compatEl = $("#gpu-rec-compat");
+  if (compatEl && d.compatibility_note) {
+    compatEl.textContent = d.compatibility_note;
+  }
+}
+
+async function loadGpuRecommendations(vramOverride) {
+  const qs = (vramOverride !== null && vramOverride !== undefined && vramOverride !== "")
+    ? ("?vram_gb=" + encodeURIComponent(String(vramOverride)))
+    : "";
+  gpuRecState.selectedVram = vramOverride !== undefined ? vramOverride : null;
+  const data = await api("/api/hardware/recommendations" + qs);
+  gpuRecState.data = data;
+  renderGpuRecModal();
+}
+
+async function openGpuRecModal() {
+  const bd = $("#gpu-rec-backdrop");
+  if (!bd) return;
+  bd.classList.remove("hidden");
+  try {
+    await loadGpuRecommendations(null);
+  } catch (e) {
+    toast("Could not load GPU recommendations: " + e.message);
+  }
+}
+
+function closeGpuRecModal() {
+  const bd = $("#gpu-rec-backdrop");
+  if (bd) bd.classList.add("hidden");
+}
+
+function initGpuRecommender() {
+  const btnTop = $("#btn-gpu-rec");
+  const btnSettings = $("#btn-settings-gpu-rec");
+  const vramPill = $("#vram-pill");
+  const closeBtn = $("#gpu-rec-close");
+  const bd = $("#gpu-rec-backdrop");
+
+  if (btnTop) btnTop.onclick = openGpuRecModal;
+  if (btnSettings) btnSettings.onclick = openGpuRecModal;
+  if (vramPill) vramPill.onclick = openGpuRecModal;
+  if (closeBtn) closeBtn.onclick = closeGpuRecModal;
+  if (bd) bd.onclick = (e) => { if (e.target.id === "gpu-rec-backdrop") closeGpuRecModal(); };
+
+  const tiersEl = $("#gpu-rec-tiers");
+  if (tiersEl) {
+    tiersEl.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-vram-tier]");
+      if (!btn) return;
+      try {
+        await loadGpuRecommendations(btn.dataset.vramTier);
+      } catch (err) {
+        toast("Tier switch failed: " + err.message);
+      }
+    });
+  }
+
+  const enginesEl = $("#gpu-rec-engines");
+  if (enginesEl) {
+    enginesEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-engine]");
+      if (!btn) return;
+      gpuRecState.engine = btn.dataset.engine;
+      renderGpuRecModal();
+    });
+  }
+
+  const modelsEl = $("#gpu-rec-models");
+  if (modelsEl) {
+    modelsEl.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-copy-cmd]");
+      if (!btn) return;
+      const cmd = btn.getAttribute("data-copy-cmd") || "";
+      await copyTextReliable(cmd);
+      const origTxt = btn.textContent;
+      btn.textContent = "✓ Copied!";
+      btn.classList.add("copied");
+      setTimeout(() => {
+        btn.textContent = origTxt;
+        btn.classList.remove("copied");
+      }, 1800);
+    });
+  }
+
+  // First-launch dismissible banner
+  const banner = $("#gpu-rec-banner");
+  const openBannerBtn = $("#btn-gpu-rec-banner-open");
+  const dismissBannerBtn = $("#btn-gpu-rec-banner-dismiss");
+  if (banner) {
+    let dismissed = false;
+    try { dismissed = localStorage.getItem("lbs_gpu_rec_dismissed_v190") === "1"; } catch (_) {}
+    if (!dismissed) banner.classList.remove("hidden");
+  }
+  if (openBannerBtn) openBannerBtn.onclick = openGpuRecModal;
+  if (dismissBannerBtn) {
+    dismissBannerBtn.onclick = () => {
+      if (banner) banner.classList.add("hidden");
+      try { localStorage.setItem("lbs_gpu_rec_dismissed_v190", "1"); } catch (_) {}
+    };
+  }
+}
+
+// ---------------- v1.9.0 Side-by-Side Model Arena + Power Cost Share Card ----------------
+const ARENA_PRESETS = {
+  reasoning: "A warehouse has 3 boxes. One has apples, one has oranges, and one has both. Every label is wrong. You can pull one fruit from one box without looking inside. Which box do you pick from and how do you fix all three labels? Keep it crisp.",
+  coding: "Write a clean Python function parse_duration(text) that converts strings like '1h 30m', '45m', or '2h 5m 10s' into total seconds. Include brief edge-case handling.",
+  writing: "Write a tight 4-sentence launch announcement for a free local AI workspace that runs offline with zero token fees. Keep it natural and concrete.",
+};
+
+const arenaState = {
+  running: false,
+  lastResult: null,
+};
+
+function populateArenaModelSelects() {
+  const selA = $("#arena-model-a");
+  const selB = $("#arena-model-b");
+  if (!selA || !selB) return;
+  const prevA = selA.value;
+  const prevB = selB.value;
+  const opts = (state.models || []).map((m) =>
+    '<option value="' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m)) + "</option>"
+  ).join("");
+  selA.innerHTML = opts;
+  selB.innerHTML = opts;
+  if (prevA && state.models.some((m) => m.id === prevA)) selA.value = prevA;
+  if (prevB && state.models.some((m) => m.id === prevB)) {
+    selB.value = prevB;
+  } else if (state.models.length > 1) {
+    selB.value = state.models[1].id;
+  }
+}
+
+function fmtTinyUsd(v) {
+  const n = Number(v || 0);
+  if (!isFinite(n) || n <= 0) return "$0.0000";
+  if (n < 0.01) return "$" + n.toFixed(4);
+  return "$" + n.toFixed(2);
+}
+
+function renderArenaSlot(slotKey, slot, winners) {
+  const nameEl = $("#arena-name-" + slotKey);
+  const winEl = $("#arena-winners-" + slotKey);
+  const metEl = $("#arena-metrics-" + slotKey);
+  const resEl = $("#arena-response-" + slotKey);
+  if (!nameEl || !winEl || !metEl || !resEl) return;
+
+  nameEl.textContent = (slot && slot.model_name) ? slot.model_name : "Model " + slotKey.toUpperCase();
+  const badges = [];
+  if (slot && slot.ok) {
+    if (winners && winners.fastest === slotKey) badges.push('<span class="arena-win-badge">⚡ Fastest</span>');
+    if (winners && winners.lowest_cost === slotKey) badges.push('<span class="arena-win-badge cost">💰 Lowest Cost</span>');
+  }
+  winEl.innerHTML = badges.join("");
+
+  const tempVal = slot && slot.peak_gpu_temp_c !== null && slot.peak_gpu_temp_c !== undefined
+    ? (slot.peak_gpu_temp_c + "°C")
+    : (slot && slot.peak_cpu_temp_c !== null && slot.peak_cpu_temp_c !== undefined ? (slot.peak_cpu_temp_c + "°C CPU") : "N/A");
+  const wattsVal = slot && slot.avg_watts !== null && slot.avg_watts !== undefined
+    ? (slot.avg_watts + "W" + (slot.peak_watts ? (" (pk " + slot.peak_watts + "W)") : ""))
+    : "N/A";
+  const costVal = slot && slot.is_local
+    ? (slot.power_measured ? fmtTinyUsd(slot.power_cost_usd) : "$0.0000 (est)")
+    : fmtTinyUsd(slot ? slot.cloud_cost_usd : 0);
+
+  const metrics = [
+    ["Speed (tok/s)", slot && slot.ok ? (Number(slot.tok_s || 0).toFixed(1) + " tok/s") : "--"],
+    ["TTFT", slot && slot.ok ? (slot.ttft_ms + " ms") : "--"],
+    ["Tokens", slot && slot.ok ? String(slot.output_tokens || 0) : "--"],
+    ["Peak Temp (°C)", slot && slot.ok ? tempVal : "--"],
+    ["Live Draw (W)", slot && slot.ok ? wattsVal : "--"],
+    ["Power Cost", slot && slot.ok ? costVal : "--"],
+    ["Saved vs Cloud", slot && slot.ok ? fmtTinyUsd(slot.saved_vs_cloud_usd) : "--"],
+  ];
+  metEl.innerHTML = metrics.map(([k, v]) =>
+    '<div class="arena-metric"><span>' + escHtml(k) + "</span><strong>" + escHtml(v) + "</strong></div>"
+  ).join("");
+
+  resEl.classList.remove("muted", "arena-error");
+  if (!slot || !slot.ok) {
+    resEl.classList.add("arena-error");
+    resEl.textContent = (slot && slot.error) ? ("Error: " + slot.error) : "Model did not return a response.";
+  } else {
+    resEl.textContent = slot.response || "(empty response)";
+  }
+}
+
+function drawArenaCard(result) {
+  const canvas = $("#arena-canvas");
+  if (!canvas || !result) return;
+  const ctx = canvas.getContext("2d");
+  const W = 1200, H = 675;
+  canvas.width = W;
+  canvas.height = H;
+
+  // Background gradient
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, "#0b1020");
+  grad.addColorStop(1, "#141d34");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle top accent bar
+  const bar = ctx.createLinearGradient(0, 0, W, 0);
+  bar.addColorStop(0, "#4f8cff");
+  bar.addColorStop(1, "#10b981");
+  ctx.fillStyle = bar;
+  ctx.fillRect(0, 0, W, 7);
+
+  // Header
+  ctx.fillStyle = "#4f8cff";
+  ctx.font = "800 18px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.fillText("LOCAL MODEL ARENA", 48, 56);
+
+  ctx.fillStyle = "#f8fafc";
+  ctx.font = "700 32px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.fillText("Head-to-head on local hardware", 48, 96);
+
+  // Hardware pill (strictly sanitized: GPU name + VRAM/RAM only, never IP/port/username/path)
+  const hw = result.hardware || {};
+  const hwParts = [hw.gpu_name || "CPU-only"];
+  if (hw.vram_total_gb) hwParts.push(hw.vram_total_gb + " GB VRAM");
+  if (hw.ram_total_gb) hwParts.push(hw.ram_total_gb + " GB RAM");
+  const hwText = hwParts.join("  |  ");
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "600 15px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.fillText(hwText.slice(0, 88), 48, 126);
+
+  // Prompt summary box
+  const promptShort = String(result.prompt || "").replace(/\s+/g, " ").trim();
+  const promptLine = "Prompt: " + (promptShort.length > 105 ? promptShort.slice(0, 102) + "..." : promptShort);
+  ctx.fillStyle = "rgba(255,255,255,0.05)";
+  ctx.strokeStyle = "rgba(148,163,184,0.22)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(48, 146, W - 96, 46, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = "#e2e8f0";
+  ctx.font = "500 15px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.fillText(promptLine, 64, 174);
+
+  // Two side-by-side slot cards
+  const slots = [
+    { key: "a", label: "MODEL A", data: result.model_a || {}, x: 48 },
+    { key: "b", label: "MODEL B", data: result.model_b || {}, x: 616 },
+  ];
+  const cardW = 536, cardH = 382, cardY = 212;
+  const winners = result.winners || {};
+
+  for (const s of slots) {
+    const d = s.data;
+    ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
+    ctx.strokeStyle = winners.fastest === s.key ? "#4f8cff" : "rgba(148,163,184,0.25)";
+    ctx.lineWidth = winners.fastest === s.key ? 2 : 1;
+    ctx.beginPath();
+    ctx.roundRect(s.x, cardY, cardW, cardH, 14);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#4f8cff";
+    ctx.font = "800 13px system-ui, -apple-system, Segoe UI, sans-serif";
+    ctx.fillText(s.label + (d.is_local ? " (LOCAL)" : " (CLOUD)"), s.x + 22, cardY + 32);
+
+    if (d.ok && winners.fastest === s.key) {
+      ctx.fillStyle = "rgba(16, 185, 129, 0.2)";
+      ctx.beginPath();
+      ctx.roundRect(s.x + cardW - 118, cardY + 14, 96, 26, 999);
+      ctx.fill();
+      ctx.fillStyle = "#4ade80";
+      ctx.font = "700 12px system-ui, -apple-system, Segoe UI, sans-serif";
+      ctx.fillText("FASTEST", s.x + cardW - 96, cardY + 31);
+    }
+
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = "700 22px system-ui, -apple-system, Segoe UI, sans-serif";
+    const mName = String(d.model_name || "Model").slice(0, 34);
+    ctx.fillText(mName, s.x + 22, cardY + 66);
+
+    const tempStr = d.peak_gpu_temp_c !== null && d.peak_gpu_temp_c !== undefined
+      ? (d.peak_gpu_temp_c + "°C")
+      : (d.peak_cpu_temp_c !== null && d.peak_cpu_temp_c !== undefined ? (d.peak_cpu_temp_c + "°C") : "N/A");
+    const wattsStr = d.avg_watts !== null && d.avg_watts !== undefined ? (d.avg_watts + " W") : "N/A";
+    const powerVsCloud = d.ok
+      ? (fmtTinyUsd(d.is_local ? d.power_cost_usd : d.cloud_cost_usd) + " vs " + fmtTinyUsd(d.cloud_cost_usd))
+      : "Offline";
+
+    const rows = [
+      ["Speed (tok/s)", d.ok ? (Number(d.tok_s || 0).toFixed(1) + " tok/s  (TTFT " + d.ttft_ms + " ms)") : "Offline / Error"],
+      ["Peak Temp (°C)", d.ok ? tempStr : "--"],
+      ["Live Draw (W)", d.ok ? wattsStr : "--"],
+      ["Power Cost vs Cloud", powerVsCloud],
+    ];
+
+    let ry = cardY + 98;
+    for (const [label, val] of rows) {
+      ctx.fillStyle = "rgba(255,255,255,0.04)";
+      ctx.beginPath();
+      ctx.roundRect(s.x + 20, ry, cardW - 40, 52, 8);
+      ctx.fill();
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "600 12px system-ui, -apple-system, Segoe UI, sans-serif";
+      ctx.fillText(label, s.x + 34, ry + 20);
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "700 17px system-ui, -apple-system, Segoe UI, sans-serif";
+      ctx.fillText(val, s.x + 34, ry + 42);
+      ry += 62;
+    }
+
+    // Bottom saved callout inside slot
+    ctx.fillStyle = d.ok && d.is_local ? "#4ade80" : "#94a3b8";
+    ctx.font = "700 14px system-ui, -apple-system, Segoe UI, sans-serif";
+    const savedTxt = d.ok
+      ? (d.is_local ? ("Saved vs Cloud: " + fmtTinyUsd(d.saved_vs_cloud_usd) + "  |  " + d.output_tokens + " tokens") : ("Cloud API run  |  " + d.output_tokens + " tokens"))
+      : String(d.error || "Slot offline").slice(0, 58);
+    ctx.fillText(savedTxt, s.x + 22, cardY + cardH - 18);
+  }
+
+  // Footer brand line (exact approved string)
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "600 15px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.fillText("Local Bot Studio by Launch Tavern | Free at launchtavern.com/local-bot-studio", 48, H - 28);
+
+  ctx.fillStyle = "#64748b";
+  ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText("v1.9.0  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.textAlign = "left";
+}
+
+function downloadArenaPng() {
+  if (!arenaState.lastResult) {
+    toast("Run an Arena comparison first.");
+    return;
+  }
+  drawArenaCard(arenaState.lastResult);
+  const wrap = $("#arena-card-preview-wrap");
+  if (wrap) wrap.classList.remove("hidden");
+  const canvas = $("#arena-canvas");
+  if (!canvas) return;
+  const a = document.createElement("a");
+  a.download = "local-bot-studio-arena-card.png";
+  a.href = canvas.toDataURL("image/png");
+  a.click();
+  toast("Downloaded local-bot-studio-arena-card.png");
+}
+
+async function runArenaComparison() {
+  if (arenaState.running) return;
+  const prompt = ($("#arena-prompt") && $("#arena-prompt").value || "").trim();
+  const modelA = $("#arena-model-a") ? $("#arena-model-a").value : "";
+  const modelB = $("#arena-model-b") ? $("#arena-model-b").value : "";
+  const rate = parseFloat($("#arena-rate-kwh") ? $("#arena-rate-kwh").value : "0.16");
+  if (!prompt) {
+    toast("Enter a prompt to run in the Arena.");
+    return;
+  }
+  arenaState.running = true;
+  const runBtn = $("#arena-run-btn");
+  const statusEl = $("#arena-status-text");
+  if (runBtn) { runBtn.disabled = true; runBtn.textContent = "⏳ Running Arena..."; }
+  if (statusEl) statusEl.textContent = "Running both models and sampling live GPU watts and temperature...";
+  $("#arena-response-a").textContent = "Generating response...";
+  $("#arena-response-b").textContent = "Generating response...";
+  $("#arena-response-a").classList.remove("arena-error");
+  $("#arena-response-b").classList.remove("arena-error");
+
+  try {
+    const res = await api("/api/arena/run", {
+      method: "POST",
+      body: JSON.stringify({
+        prompt,
+        model_a: modelA,
+        model_b: modelB,
+        electricity_rate_kwh: isFinite(rate) ? rate : 0.16,
+      }),
+    });
+    arenaState.lastResult = res;
+    renderArenaSlot("a", res.model_a, res.winners);
+    renderArenaSlot("b", res.model_b, res.winners);
+    drawArenaCard(res);
+    const wrap = $("#arena-card-preview-wrap");
+    if (wrap) wrap.classList.remove("hidden");
+    const expBtn = $("#arena-export-btn");
+    if (expBtn) expBtn.disabled = false;
+    if (statusEl) {
+      statusEl.textContent = "Arena complete (" + (res.execution_mode || "parallel") + "). Click Export Arena Card (PNG) to save.";
+    }
+    refreshUsage();
+  } catch (e) {
+    if (statusEl) statusEl.textContent = "Arena failed: " + e.message;
+    toast("Arena error: " + e.message);
+  } finally {
+    arenaState.running = false;
+    if (runBtn) { runBtn.disabled = false; runBtn.textContent = "⚔️ Run Arena"; }
+  }
+}
+
+function initArena() {
+  const runBtn = $("#arena-run-btn");
+  if (!runBtn) return;
+  runBtn.onclick = runArenaComparison;
+  const expBtn = $("#arena-export-btn");
+  if (expBtn) expBtn.onclick = downloadArenaPng;
+  const dlBtn = $("#arena-download-png");
+  if (dlBtn) dlBtn.onclick = downloadArenaPng;
+
+  $$("[data-arena-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const p = ARENA_PRESETS[btn.dataset.arenaPreset];
+      if (p && $("#arena-prompt")) {
+        $("#arena-prompt").value = p;
+        $("#arena-prompt").focus();
+      }
+    };
+  });
+  populateArenaModelSelects();
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initGpuRecommender();
+  initArena();
+});

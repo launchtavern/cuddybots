@@ -15,7 +15,7 @@
           <span class="brand-icon">⚡</span>
           <div>
             <div class="brand-title">Local Bot Studio</div>
-            <div class="brand-sub">by Launch Tavern · v1.8.0</div>
+            <div class="brand-sub">by Launch Tavern · v1.9.0</div>
           </div>
         </div>
         <button class="btn btn-sm btn-ghost" id="btn-new-bot" title="Create New Bot">+ Bot</button>
@@ -23,6 +23,7 @@
 
       <nav class="nav-tabs" aria-label="Workspace sections">
         <button class="nav-btn active" data-tab="chat">💬 Chat</button>
+        <button class="nav-btn" data-tab="arena">⚔️ Arena</button>
         <button class="nav-btn" data-tab="store">🛍️ Store</button>
         <button class="nav-btn" data-tab="tasks">✅ Tasks <span class="badge" id="nav-tasks-badge">0</span></button>
         <button class="nav-btn" data-tab="knowledge">📚 Knowledge</button>
@@ -63,6 +64,11 @@
         </div>
         <div class="topbar-right">
           <div class="gpu-pill" id="gpu-pill" title="Live GPU / CPU temperature, VRAM and load"><span class="gpu-icon">🖥️</span><span id="gpu-label">GPU</span></div>
+          <button type="button" class="vram-pill" id="vram-pill" title="Live VRAM / RAM usage and GPU power draw. Click to see what fits your GPU.">
+            <span class="vram-bar-wrap" aria-hidden="true"><span class="vram-bar-fill" id="vram-bar-fill" style="width:0%"></span></span>
+            <span id="vram-label">VRAM --</span>
+          </button>
+          <button type="button" class="btn btn-sm btn-secondary gpu-rec-btn" id="btn-gpu-rec" title="Auto-detect your VRAM and RAM and get top 3 fast model commands">🎮 What Fits My GPU?</button>
           <div class="usage-wrap" id="usage-wrap">
             <button type="button" class="usage-pill" id="usage-pill" title="Live generation speed and estimated cloud API dollars saved" aria-haspopup="true" aria-expanded="false"><span class="usage-icon">⚡</span><span id="usage-label">-- tok/s · Saved $0.00</span></button>
             <div class="usage-popover hidden" id="usage-popover" role="dialog" aria-label="Token speed and savings">
@@ -80,8 +86,8 @@
               </div>
               <div class="usage-pop-note" id="usage-rates">Estimate vs $3 / 1M input + $15 / 1M output cloud rates.</div>
               <div class="usage-tip-box" id="usage-tip-box">
-                <div class="usage-tip-text" id="usage-tip-text">Local Bot Studio stays free with no token fees. If it saves you real money on cloud AI, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support).</div>
-                <a href="https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e" target="_blank" rel="noopener noreferrer" class="btn btn-xs btn-primary usage-tip-btn" id="btn-tip-popover">☕ Tip the Tavern</a>
+                <div class="usage-tip-text" id="usage-tip-text">Local Bot Studio stays free with no token fees. Optional tips help Launch Tavern fund ongoing updates and local AI tools.</div>
+                <a href="https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e" target="_blank" rel="noopener noreferrer" class="btn btn-xs btn-primary usage-tip-btn" id="btn-tip-popover">Tip the Tavern</a>
               </div>
               <button type="button" class="btn btn-xs btn-secondary" id="btn-usage-reset">Reset counters</button>
             </div>
@@ -114,6 +120,19 @@
       <!-- TAB: CHAT -->
       <section class="tab-panel active" id="panel-chat">
         <div class="drop-overlay hidden" id="drop-overlay"><div class="drop-overlay-card">📂 Drop files here to attach them to your message</div></div>
+        <div class="gpu-rec-banner hidden" id="gpu-rec-banner" role="region" aria-label="GPU model recommendations">
+          <div class="gpu-rec-banner-main">
+            <span class="gpu-rec-banner-icon">🎮</span>
+            <div class="gpu-rec-banner-text">
+              <strong>What Fits My GPU?</strong>
+              <span id="gpu-rec-banner-sub">Detecting your VRAM and RAM to recommend the top 3 fast local models.</span>
+            </div>
+          </div>
+          <div class="gpu-rec-banner-actions">
+            <button type="button" class="btn btn-xs btn-primary" id="btn-gpu-rec-banner-open">See Top 3 Models</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-gpu-rec-banner-dismiss" title="Dismiss banner">✕</button>
+          </div>
+        </div>
         <div class="chat-toolbar">
           <div class="toolbar-group">
             <label for="chat-model-select" class="toolbar-label">Model:</label>
@@ -200,6 +219,103 @@
             </div>
           </div>
         </form>
+      </section>
+
+      <!-- TAB: ARENA (v1.9.0) -->
+      <section class="tab-panel" id="panel-arena">
+        <div class="panel-header">
+          <div>
+            <h2>⚔️ Side-by-Side Model Arena</h2>
+            <p class="muted">Run one prompt on two models side by side, track live GPU watts and real electricity cost vs cloud APIs, and export a shareable PNG card.</p>
+          </div>
+          <div class="panel-actions">
+            <button type="button" class="btn btn-sm btn-secondary" id="arena-export-btn" disabled>🖼️ Export Arena Card (PNG)</button>
+          </div>
+        </div>
+
+        <div class="card arena-controls-card">
+          <div class="arena-selectors-grid">
+            <div class="form-group">
+              <label for="arena-model-a">Model A</label>
+              <select id="arena-model-a" class="select-input"></select>
+            </div>
+            <div class="form-group">
+              <label for="arena-model-b">Model B</label>
+              <select id="arena-model-b" class="select-input"></select>
+            </div>
+            <div class="form-group arena-rate-group">
+              <label for="arena-rate-kwh">Electricity ($/kWh)</label>
+              <input type="number" id="arena-rate-kwh" class="text-input" value="0.16" min="0" max="5" step="0.01" />
+            </div>
+          </div>
+
+          <div class="arena-presets-row">
+            <span class="qa-label">Quick test prompts:</span>
+            <button type="button" class="qa-chip arena-preset-btn" data-arena-preset="reasoning">🧠 Reasoning</button>
+            <button type="button" class="qa-chip arena-preset-btn" data-arena-preset="coding">💻 Coding</button>
+            <button type="button" class="qa-chip arena-preset-btn" data-arena-preset="writing">✍️ Crisp Writing</button>
+          </div>
+
+          <div class="form-group" style="margin-bottom:10px">
+            <label for="arena-prompt">Prompt</label>
+            <textarea id="arena-prompt" class="textarea-input arena-prompt-input" rows="3" placeholder="Enter one prompt to compare both models side by side..."></textarea>
+          </div>
+
+          <div class="arena-run-bar">
+            <span class="muted" id="arena-status-text">Pick two models and click Run Arena. Works with local and BYOK cloud models.</span>
+            <button type="button" class="btn btn-primary" id="arena-run-btn">⚔️ Run Arena</button>
+          </div>
+        </div>
+
+        <div class="arena-grid" id="arena-results-grid">
+          <div class="card arena-slot-card" id="arena-card-a">
+            <div class="arena-slot-head">
+              <div>
+                <div class="arena-slot-label">MODEL A</div>
+                <div class="arena-slot-name" id="arena-name-a">Waiting for run...</div>
+              </div>
+              <div class="arena-badges-row" id="arena-winners-a"></div>
+            </div>
+            <div class="arena-metrics-grid" id="arena-metrics-a">
+              <div class="arena-metric"><span>Speed (tok/s)</span><strong>--</strong></div>
+              <div class="arena-metric"><span>TTFT</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Tokens</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Peak Temp (°C)</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Live Draw (W)</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Power Cost</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Saved vs Cloud</span><strong>--</strong></div>
+            </div>
+            <div class="arena-response-box muted" id="arena-response-a">Run a comparison to see Model A's response here.</div>
+          </div>
+
+          <div class="card arena-slot-card" id="arena-card-b">
+            <div class="arena-slot-head">
+              <div>
+                <div class="arena-slot-label">MODEL B</div>
+                <div class="arena-slot-name" id="arena-name-b">Waiting for run...</div>
+              </div>
+              <div class="arena-badges-row" id="arena-winners-b"></div>
+            </div>
+            <div class="arena-metrics-grid" id="arena-metrics-b">
+              <div class="arena-metric"><span>Speed (tok/s)</span><strong>--</strong></div>
+              <div class="arena-metric"><span>TTFT</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Tokens</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Peak Temp (°C)</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Live Draw (W)</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Power Cost</span><strong>--</strong></div>
+              <div class="arena-metric"><span>Saved vs Cloud</span><strong>--</strong></div>
+            </div>
+            <div class="arena-response-box muted" id="arena-response-b">Run a comparison to see Model B's response here.</div>
+          </div>
+        </div>
+
+        <div class="card arena-card-preview hidden" id="arena-card-preview-wrap">
+          <div class="card-top">
+            <div class="card-title">Shareable Arena + Power Cost Card</div>
+            <button type="button" class="btn btn-xs btn-primary" id="arena-download-png">⬇ Download PNG</button>
+          </div>
+          <canvas id="arena-canvas" width="1200" height="675" aria-label="Local Model Arena Share Card"></canvas>
+        </div>
       </section>
 
       <!-- TAB: STORE -->
@@ -376,9 +492,9 @@
         <div class="panel-header">
           <div>
             <h2>Models &amp; Connections</h2>
-            <p class="muted">Switch seamlessly between local models (llama-server, Magnitude, or another computer on your network) and your own cloud API keys.</p>
+            <p class="muted">Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server, plus optional BYOK cloud keys.</p>
           </div>
-          <button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button>
+          <div class="panel-actions"><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-gpu-rec">🎮 What Fits My GPU?</button><button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button></div>
         </div>
         <!-- v1.8.0 Appearance -->
         <div class="card" id="appearance-card" style="margin-bottom:16px">
@@ -578,6 +694,39 @@
         <div class="bench-actions hidden" id="bench-actions">
           <button type="button" class="btn btn-sm btn-primary" id="bench-download">⬇ Download PNG</button>
           <button type="button" class="btn btn-sm btn-secondary" id="bench-copy">📋 Copy Stats</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- v1.9.0 What Fits My GPU? Modal -->
+  <div class="modal-backdrop hidden" id="gpu-rec-backdrop">
+    <div class="modal-card gpu-rec-modal" id="gpu-rec-modal" role="dialog" aria-label="What Fits My GPU?">
+      <div class="modal-header">
+        <h3>🎮 What Fits My GPU?</h3>
+        <button type="button" class="btn btn-xs btn-ghost" id="gpu-rec-close" title="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="gpu-rec-detected" id="gpu-rec-detected">Detecting your GPU, VRAM, and system RAM...</div>
+
+        <div class="gpu-rec-section-label">Try another GPU tier</div>
+        <div class="gpu-rec-tiers" id="gpu-rec-tiers" role="group" aria-label="GPU VRAM tiers"></div>
+
+        <div class="gpu-rec-tier-summary muted" id="gpu-rec-tier-summary"></div>
+
+        <div class="gpu-rec-engine-row">
+          <span class="gpu-rec-section-label" style="margin:0">Copy-paste commands for:</span>
+          <div class="gpu-rec-engines" id="gpu-rec-engines" role="tablist" aria-label="Local engine">
+            <button type="button" class="subtab-btn active" data-engine="ollama">Ollama</button>
+            <button type="button" class="subtab-btn" data-engine="lm_studio">LM Studio</button>
+            <button type="button" class="subtab-btn" data-engine="llama_cpp">llama.cpp</button>
+          </div>
+        </div>
+
+        <div class="gpu-rec-models-grid" id="gpu-rec-models"></div>
+
+        <div class="gpu-rec-compat muted" id="gpu-rec-compat">
+          Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.
         </div>
       </div>
     </div>

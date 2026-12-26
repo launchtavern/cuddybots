@@ -946,12 +946,50 @@ html, body {
 .usage-tip-btn { text-align: center; text-decoration: none; display: inline-block; width: fit-content; }
 
 
-/* v1.8.0 fixes: keep the usage popover inside phone viewports */
-@media (max-width: 420px) {
+/* v1.8.0 fixes: keep the usage popover inside phone viewports.
+   v1.9.0: widened to 900px so tablets (e.g. 768px), where the usage pill wraps to the
+   left side of the header, never clip the popover off the left or right edge. */
+@media (max-width: 900px) {
   .usage-popover {
-    position: fixed; left: 12px; right: 12px; width: auto; max-width: 300px;
+    position: fixed; left: 12px; right: 12px; width: auto; max-width: min(300px, calc(100vw - 24px));
     margin-left: auto; margin-right: auto; top: 64px;
   }
+}
+
+/* v1.9.0: from 821px to 900px the sidebar is docked (about 272px wide), and a popover centered
+   on the whole viewport can slide under it and get clipped by .main-area. Keep it in the main area. */
+@media (min-width: 821px) and (max-width: 900px) {
+  .usage-popover { left: 284px; }
+  .app-shell.sidebar-collapsed .usage-popover { left: 12px; }
+}
+
+/* v1.9.0: Settings model cards use a 330px minimum grid track, which overflowed 320px phones.
+   Let the tracks shrink below 420px and keep card rows/buttons wrapping inside the card. */
+@media (max-width: 420px) {
+  #panel-models .cards-grid,
+  #panel-models .integrations-grid,
+  #panel-models .appearance-grid,
+  #panel-models .cloud-config-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #panel-models .card,
+  #panel-models .cards-grid > *,
+  #panel-models .integrations-grid > * {
+    min-width: 0; max-width: 100%;
+  }
+  #panel-models .card-top,
+  #panel-models .card-footer,
+  #panel-models .integration-head,
+  #panel-models .integration-actions,
+  #panel-models .panel-actions {
+    flex-wrap: wrap; min-width: 0; max-width: 100%;
+  }
+  #panel-models .card-meta,
+  #panel-models .card-meta code,
+  #panel-models .integration-meta {
+    overflow-wrap: anywhere; min-width: 0;
+  }
+  #panel-models .card-footer .btn { max-width: 100%; }
 }
 .sidebar-credit #sidebar-tip-link {
   display: inline-block; padding: 8px 10px; min-height: 32px; line-height: 16px;
@@ -1057,4 +1095,332 @@ html, body {
   .store-header { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 8px; }
   .store-header .store-submit-note { flex: 0 1 auto; width: 100%; }
   .store-header-actions { width: 100%; min-width: 0; flex-wrap: wrap; gap: 8px; }
+}
+
+
+/* ---------------- v1.9.0 Live VRAM Gauge, GPU Recommender & Model Arena ---------------- */
+.vram-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-soft, rgba(255,255,255,0.06));
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.vram-pill:hover { border-color: var(--accent); }
+.vram-bar-wrap {
+  width: 34px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(128,128,128,0.28);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.vram-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.vram-bar-fill.warn { background: var(--warn, #f59e0b); }
+.vram-bar-fill.hot { background: var(--danger, #ef4444); }
+
+.gpu-rec-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  background: rgba(79, 140, 255, 0.10);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.gpu-rec-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.gpu-rec-banner-icon { font-size: 18px; flex-shrink: 0; }
+.gpu-rec-banner-text {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.gpu-rec-banner-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+.gpu-rec-modal { width: min(860px, calc(100vw - 24px)); max-width: calc(100vw - 24px); }
+.gpu-rec-detected {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+.gpu-rec-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  font-weight: 600;
+  font-size: 12px;
+}
+.gpu-rec-section-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin: 0 0 6px;
+}
+.gpu-rec-tiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.gpu-tier-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.gpu-tier-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.gpu-rec-tier-summary { margin-bottom: 12px; font-size: 12.5px; }
+.gpu-rec-engine-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.gpu-rec-engines { display: flex; gap: 6px; flex-wrap: wrap; }
+.gpu-rec-models-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.gpu-rec-model-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.gpu-rec-model-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 6px;
+}
+.gpu-rec-model-name { font-weight: 700; font-size: 13.5px; overflow-wrap: anywhere; }
+.gpu-rec-quant {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(79,140,255,0.16);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.gpu-rec-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.gpu-rec-best {
+  font-size: 12px;
+  color: var(--text);
+  font-weight: 500;
+}
+.gpu-rec-cmd-box {
+  background: var(--code-bg, #0b0e14);
+  color: #e5e7eb;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 9px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin-top: auto;
+}
+.gpu-rec-copy-btn { width: 100%; justify-content: center; }
+.gpu-rec-copy-btn.copied {
+  background: var(--success, #16a34a);
+  border-color: var(--success, #16a34a);
+  color: #fff;
+}
+.gpu-rec-compat {
+  font-size: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+/* Arena */
+.arena-controls-card { display: flex; flex-direction: column; gap: 10px; }
+.arena-selectors-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(130px, 180px);
+  gap: 12px;
+}
+.arena-selectors-grid .form-group { margin-bottom: 0; min-width: 0; }
+.arena-selectors-grid select,
+.arena-selectors-grid input { width: 100%; min-width: 0; box-sizing: border-box; }
+.arena-presets-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.arena-prompt-input { min-height: 78px; width: 100%; box-sizing: border-box; }
+.arena-run-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.arena-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.arena-slot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.arena-slot-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.arena-slot-label {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+.arena-slot-name {
+  font-size: 15px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.arena-badges-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.arena-win-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(22, 163, 74, 0.18);
+  color: #4ade80;
+  border: 1px solid rgba(74, 222, 128, 0.35);
+}
+.arena-win-badge.cost {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.35);
+}
+.arena-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
+  gap: 7px;
+}
+.arena-metric {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  min-width: 0;
+}
+.arena-metric span {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.arena-metric strong {
+  display: block;
+  font-size: 13px;
+  margin-top: 2px;
+  overflow-wrap: anywhere;
+}
+.arena-response-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  min-height: 150px;
+  max-height: 420px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.arena-response-box.arena-error {
+  border-color: var(--danger, #ef4444);
+  color: var(--danger, #ef4444);
+  background: rgba(239, 68, 68, 0.08);
+}
+.arena-card-preview canvas {
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  display: block;
+}
+
+@media (max-width: 900px) {
+  .gpu-rec-models-grid { grid-template-columns: 1fr; }
+  .arena-selectors-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 768px) {
+  .arena-grid { grid-template-columns: 1fr; }
+  .vram-pill { font-size: 11px; padding: 3px 8px; }
+  .vram-bar-wrap { width: 24px; }
+  .gpu-rec-btn { font-size: 11.5px; padding: 4px 8px; }
 }
