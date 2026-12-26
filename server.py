@@ -1,0 +1,4352 @@
+#!/usr/bin/env python3
+"""
+Local Bot Studio v1.5 — Pure Python 3 stdlib backend.
+Serves the single-page UI + REST API + SSE streaming chat + safe local tools + routines + tasks.
+"""
+import html
+import json
+import mimetypes
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import db
+import browser_tools
+import staging_tools
+
+# Windows: never let child console programs (nvidia-smi, netstat, tasklist, taskkill,
+# llama-server, tool commands) pop up or flash a console window.
+NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+BASE_DIR = Path(__file__).resolve().parent
+APP_VERSION = "1.7.0"
+STATIC_DIR = BASE_DIR / "static"
+DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
+HOST = os.environ.get("BOT_STUDIO_HOST", "127.0.0.1")
+PORT = int(os.environ.get("BOT_STUDIO_PORT", "8765"))
+
+# Optional built-in llama-server launcher. Leave unset to simply connect to a llama-server
+# or Magnitude server you start yourself. Set LOCAL_LLAMA_EXE and LOCAL_MODELS_DIR to enable
+# the Start/Stop button in the top bar.
+LOCAL_SRV_EXE = Path(os.environ.get("LOCAL_LLAMA_EXE") or "__not_configured__/llama-server")
+LOCAL_SRV_MODELS_DIR = Path(os.environ.get("LOCAL_MODELS_DIR") or "__not_configured__/models")
+LOCAL_SRV_MODEL = Path(os.environ.get("LOCAL_MODEL_FILE") or "__not_configured__/model.gguf")
+LOCAL_SRV_DRAFT = Path(os.environ.get("LOCAL_DRAFT_MODEL_FILE") or "__not_configured__/draft.gguf")
+LOCAL_SRV_PORT = int(os.environ.get("LOCAL_LLAMA_PORT") or os.environ.get("LOCAL_SRV_PORT") or "8080")
+
+_local_srv_proc = None
+_local_srv_lock = threading.Lock()
+_scheduler_stop = threading.Event()
+
+# Hard-blocked dangerous command patterns (case-insensitive)
+DANGEROUS_CMD_PATTERNS = [
+    r"(^|[;&|\s])del\s",
+    r"(^|[;&|\s])erase\s",
+    r"(^|[;&|\s])rmdir\s",
+    r"(^|[;&|\s])rd\s",
+    r"(^|[;&|\s])rm\s",
+    r"remove-item",
+    r"clear-content",
+    r"(^|[;&|\s])format\s",
+    r"diskpart",
+    r"bcdedit",
+    r"(^|[;&|\s])shutdown\b",
+    r"restart-computer",
+    r"stop-computer",
+    r"reg\s+delete",
+    r"set-mppreference",
+    r"netsh\s+advfirewall",
+    r"sc\s+delete",
+    r"cipher\s+/w",
+    r"mkfs",
+    r"dd\s+if=",
+]
+
+SENSITIVE_PATH_FRAGMENTS = [
+    ".mail-secrets",
+    "\\secrets\\",
+    "/secrets/",
+    "id_rsa",
+    "id_ed25519",
+    ".ssh",
+    "credentials",
+    ".env",
+    "login data",
+    "cookies",
+]
+
+
+def is_dangerous_command(cmd: str):
+    low = (cmd or "").lower()
+    for pat in DANGEROUS_CMD_PATTERNS:
+        if re.search(pat, low):
+            return f"Blocked dangerous command matching safety rule ({pat}). Deletions, formatting, firewall, Defender, and system-shutdown commands are hard-blocked."
+    return None
+
+
+def is_sensitive_path(path_str: str) -> bool:
+    low = (path_str or "").lower().replace("/", "\\")
+    for frag in SENSITIVE_PATH_FRAGMENTS:
+        if frag.replace("/", "\\") in low:
+            return True
+    if low.startswith("c:\\windows") or low.startswith("/etc/shadow"):
+        return True
+    return False
+
+
+def sync_knowledge_json() -> None:
+    try:
+        conn = db.get_conn()
+        rows = conn.execute("SELECT id, category, title, content FROM knowledge ORDER BY category, title").fetchall()
+        conn.close()
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        (DATA_DIR / "knowledge.json").write_text(
+            json.dumps([dict(r) for r in rows], indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+# ---------------- LocalSrv 1.5 Server Controller (v1.5) ----------------
+
+_proc_cache = {"at": 0.0, "batch": {"running": False, "pids": [], "job": None}, "running_gguf": None}
+
+
+def _scan_windows_ai_processes() -> tuple:
+    """Fast cached Windows process scan for the running llama-server GGUF."""
+    now = time.time()
+    if now - _proc_cache["at"] < 3.0:
+        return _proc_cache["batch"], _proc_cache["running_gguf"]
+    batch = {"running": False, "pids": [], "job": None}
+    running_gguf = None
+    if platform.system() == "Windows":
+        try:
+            ps = (
+                "Get-CimInstance Win32_Process | "
+                r"Where-Object { $_.Name -match '^llama-server' } | "
+                'ForEach-Object { "$($_.ProcessId)|$($_.Name)|$($_.CommandLine)" }'
+            )
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                creationflags=NO_WINDOW_FLAGS,
+            )
+            for line in out.splitlines():
+                parts = line.split("|", 2)
+                if len(parts) < 3:
+                    continue
+                pid_s, name, cmdline = parts[0].strip(), parts[1].strip().lower(), parts[2]
+                if "llama-server" in name and (f"--port {LOCAL_SRV_PORT}" in cmdline or f"--port={LOCAL_SRV_PORT}" in cmdline or running_gguf is None):
+                    m = re.search(r'-m\s+"?([^"\s]+\.gguf)"?', cmdline, re.IGNORECASE)
+                    if m:
+                        running_gguf = Path(m.group(1)).name
+        except Exception:
+            pass
+    _proc_cache["at"] = now
+    _proc_cache["batch"] = batch
+    _proc_cache["running_gguf"] = running_gguf
+    return batch, running_gguf
+
+
+def is_batch_job_running() -> dict:
+    batch, _ = _scan_windows_ai_processes()
+    return dict(batch)
+
+
+def detect_local_local_srv_models() -> list:
+    """Detect local GGUF model files in LOCAL_MODELS_DIR."""
+    models = []
+    if not LOCAL_SRV_MODELS_DIR.exists():
+        return models
+    try:
+        for p in sorted(LOCAL_SRV_MODELS_DIR.glob("*.gguf")):
+            name_low = p.name.lower()
+            if name_low.startswith("dflash-"):
+                continue
+            size_gb = round(p.stat().st_size / (1024 ** 3), 2)
+            variant = p.stem
+            label = p.stem
+            order = 2
+            models.append({
+                "variant": variant,
+                "label": label,
+                "filename": p.name,
+                "path": str(p),
+                "size_gb": size_gb,
+                "_order": order,
+            })
+    except Exception:
+        pass
+    models.sort(key=lambda x: (x["_order"], x["filename"]))
+    for m in models:
+        m.pop("_order", None)
+    return models
+
+
+def _variant_for_filename(filename: str, local_ggufs: list) -> str:
+    if not filename:
+        return "regular"
+    for item in local_ggufs:
+        if item["filename"].lower() == filename.lower():
+            return item["variant"]
+    low = filename.lower()
+    if "uncensored" in low or "abliterated" in low:
+        return "uncensored"
+    return "regular"
+
+
+def resolve_local_srv_model(variant_or_name=None):
+    """Resolve a requested variant ('regular', 'uncensored', or filename) to (Path, variant, label)."""
+    local_ggufs = detect_local_local_srv_models()
+    wanted = (variant_or_name or "").strip()
+    if not wanted:
+        saved = db.get_setting("active_local_srv_gguf", "")
+        if isinstance(saved, dict):
+            wanted = str(saved.get("filename") or saved.get("variant") or "")
+        elif isinstance(saved, str):
+            wanted = saved.strip()
+    if wanted and local_ggufs:
+        wlow = wanted.lower()
+        for item in local_ggufs:
+            if item["variant"].lower() == wlow or item["filename"].lower() == wlow:
+                return Path(item["path"]), item["variant"], item["label"]
+    if local_ggufs:
+        first = local_ggufs[0]
+        return Path(first["path"]), first["variant"], first["label"]
+    return LOCAL_SRV_MODEL, "default", LOCAL_SRV_MODEL.stem
+
+
+def _probe_magnitude_status():
+    """Return latency in ms if a Magnitude local server answers on 127.0.0.1:10100, else None."""
+    base = (os.environ.get("MAGNITUDE_BASE_URL") or "http://127.0.0.1:10100/inference/v1").rstrip("/")
+    t0 = time.time()
+    for suffix in ("/models", ""):
+        try:
+            req = urllib.request.Request(base + suffix, method="GET")
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                if 200 <= resp.status < 500:
+                    return round((time.time() - t0) * 1000)
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                return round((time.time() - t0) * 1000)
+        except Exception:
+            continue
+    return None
+
+
+def check_local_srv_status() -> dict:
+    url = f"http://127.0.0.1:{LOCAL_SRV_PORT}/v1/models"
+    t0 = time.time()
+    local_ggufs = detect_local_local_srv_models()
+    batch, running_gguf = _scan_windows_ai_processes()
+    can_ctrl = platform.system() == "Windows" and LOCAL_SRV_EXE.exists() and (bool(local_ggufs) or LOCAL_SRV_MODEL.exists())
+    resolved_path, resolved_var, resolved_label = resolve_local_srv_model()
+    active_gguf = running_gguf or resolved_path.name
+    active_variant = _variant_for_filename(active_gguf, local_ggufs)
+    active_label = next((m["label"] for m in local_ggufs if m["filename"].lower() == active_gguf.lower()), resolved_label)
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
+            return {
+                "online": True,
+                "port": LOCAL_SRV_PORT,
+                "server_label": "llama-server",
+                "latency_ms": round((time.time() - t0) * 1000),
+                "models": models,
+                "can_control": can_ctrl,
+                "active_variant": active_variant,
+                "active_gguf": active_gguf,
+                "active_label": active_label,
+                "local_ggufs": local_ggufs,
+                "batch_job_running": bool(batch["running"]),
+            }
+    except Exception:
+        mag = _probe_magnitude_status()
+        if mag is not None:
+            return {
+                "online": True,
+                "port": 10100,
+                "latency_ms": mag,
+                "models": [],
+                "can_control": False,
+                "server_label": "Magnitude",
+                "active_variant": active_variant,
+                "active_gguf": active_gguf,
+                "active_label": active_label,
+                "local_ggufs": local_ggufs,
+                "batch_job_running": bool(batch["running"]),
+            }
+        return {
+            "online": False,
+            "port": LOCAL_SRV_PORT,
+            "server_label": "Local model server",
+            "latency_ms": None,
+            "models": [],
+            "can_control": can_ctrl,
+            "active_variant": active_variant,
+            "active_gguf": active_gguf,
+            "active_label": active_label,
+            "local_ggufs": local_ggufs,
+            "batch_job_running": bool(batch["running"]),
+        }
+
+
+def start_local_srv_server(variant=None) -> dict:
+    global _local_srv_proc
+    status = check_local_srv_status()
+    if status["online"] and not variant:
+        return {"ok": True, "message": f"The local llama-server is already online on port {LOCAL_SRV_PORT}.", "status": status}
+    if platform.system() != "Windows":
+        return {"ok": False, "error": "The built-in local launcher is available on Windows only. Start llama-server or Magnitude yourself, then chat."}
+    model_path, resolved_var, resolved_label = resolve_local_srv_model(variant)
+    if not LOCAL_SRV_EXE.exists() or not model_path.exists():
+        return {"ok": False, "error": "The built-in launcher is not configured. Start llama-server or Magnitude yourself, or set LOCAL_LLAMA_EXE and LOCAL_MODELS_DIR."}
+
+    db.set_setting("active_local_srv_gguf", {"variant": resolved_var, "filename": model_path.name})
+    with _local_srv_lock:
+        cmd = [
+            str(LOCAL_SRV_EXE),
+            "-m", str(model_path),
+            "--host", "127.0.0.1",
+            "--port", str(LOCAL_SRV_PORT),
+            "--ctx-size", "32768",
+            "--n-gpu-layers", "99",
+            "--flash-attn", "on",
+            "--alias", f"local-{resolved_var}",
+        ]
+        if LOCAL_SRV_DRAFT.exists():
+            cmd.extend(["-md", str(LOCAL_SRV_DRAFT), "--n-gpu-layers-draft", "99"])
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = DATA_DIR / "local_srv-server.log"
+        log_file = open(log_path, "ab")
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | NO_WINDOW_FLAGS
+        _local_srv_proc = subprocess.Popen(
+            cmd,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+            cwd=str(LOCAL_SRV_EXE.parent),
+        )
+    _proc_cache["at"] = 0.0
+    return {
+        "ok": True,
+        "message": f"Starting {resolved_label} on port {LOCAL_SRV_PORT} (takes ~15-30s to load into VRAM).",
+        "pid": _local_srv_proc.pid,
+        "variant": resolved_var,
+        "filename": model_path.name,
+    }
+
+
+def stop_local_srv_server() -> dict:
+    global _local_srv_proc
+    _proc_cache["at"] = 0.0
+    batch = is_batch_job_running()
+    if batch["running"]:
+        return {
+            "ok": False,
+            "blocked": True,
+            "error": "Batch job is running on this PC; switch models after it finishes",
+        }
+    stopped_pids = []
+    with _local_srv_lock:
+        if _local_srv_proc and _local_srv_proc.poll() is None:
+            try:
+                _local_srv_proc.terminate()
+                stopped_pids.append(_local_srv_proc.pid)
+            except Exception:
+                pass
+            _local_srv_proc = None
+
+    if platform.system() == "Windows" and not stopped_pids:
+        try:
+            out = subprocess.check_output(
+                ["netstat", "-ano", "-p", "TCP"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=NO_WINDOW_FLAGS,
+            )
+            for line in out.splitlines():
+                if f"127.0.0.1:{LOCAL_SRV_PORT}" in line and "LISTENING" in line:
+                    parts = line.split()
+                    pid = parts[-1]
+                    if pid.isdigit():
+                        tlist = subprocess.check_output(
+                            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                            text=True,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            creationflags=NO_WINDOW_FLAGS,
+                        )
+                        if "llama-server" in tlist.lower():
+                            subprocess.run(["taskkill", "/PID", pid, "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, creationflags=NO_WINDOW_FLAGS)
+                            stopped_pids.append(int(pid))
+        except Exception:
+            pass
+
+    _proc_cache["at"] = 0.0
+    if stopped_pids:
+        return {"ok": True, "message": f"Stopped the local llama-server (PID {', '.join(map(str, stopped_pids))})."}
+    return {"ok": True, "message": f"No running local llama-server found on port {LOCAL_SRV_PORT}."}
+
+
+def switch_local_srv_model(variant: str) -> dict:
+    """Safely switch the built-in llama-server between local GGUF files."""
+    _proc_cache["at"] = 0.0
+    batch = is_batch_job_running()
+    if batch["running"]:
+        return {
+            "ok": False,
+            "blocked": True,
+            "error": "Batch job is running on this PC; switch models after it finishes",
+        }
+    local_ggufs = detect_local_local_srv_models()
+    wanted = (variant or "").strip()
+    match = None
+    for m in local_ggufs:
+        if m["variant"].lower() == wanted.lower() or m["filename"].lower() == wanted.lower():
+            match = m
+            break
+    if not match:
+        return {"ok": False, "error": f"Local model '{wanted}' not found in {LOCAL_SRV_MODELS_DIR}."}
+
+    db.set_setting("active_local_srv_gguf", {"variant": match["variant"], "filename": match["filename"]})
+    status = check_local_srv_status()
+    if status["online"]:
+        if status.get("active_gguf", "").lower() == match["filename"].lower():
+            return {
+                "ok": True,
+                "already_active": True,
+                "message": f"{match['label']} is already active on port {LOCAL_SRV_PORT}.",
+                "variant": match["variant"],
+                "filename": match["filename"],
+            }
+        stop_res = stop_local_srv_server()
+        if not stop_res.get("ok"):
+            return stop_res
+        for _ in range(12):
+            time.sleep(0.35)
+            if not check_local_srv_status()["online"]:
+                break
+        return start_local_srv_server(variant=match["filename"])
+
+    return {
+        "ok": True,
+        "selected_only": True,
+        "message": f"Selected {match['label']}. Click Start when you want to load it into VRAM.",
+        "variant": match["variant"],
+        "filename": match["filename"],
+    }
+
+
+def get_cloud_config_masked() -> dict:
+    cfg = db.load_user_config()
+    cm = cfg.get("cloud_model") or {}
+    key = str(cm.get("api_key") or "")
+    return {
+        "enabled": bool(cm.get("enabled")),
+        "name": str(cm.get("name") or "Optional Cloud Model"),
+        "base_url": str(cm.get("base_url") or ""),
+        "model_id": str(cm.get("model_id") or ""),
+        "has_key": bool(key),
+        "key_hint": db.mask_key(key) if key else "",
+    }
+
+
+def save_cloud_config(body: dict) -> dict:
+    cfg = db.load_user_config()
+    prev = cfg.get("cloud_model") or {}
+    enabled = bool(body.get("enabled", prev.get("enabled", False)))
+    name = (body.get("name") if body.get("name") is not None else prev.get("name") or "Optional Cloud Model").strip() or "Optional Cloud Model"
+    base_url = (body.get("base_url") if body.get("base_url") is not None else prev.get("base_url") or "").strip()
+    model_id = (body.get("model_id") if body.get("model_id") is not None else prev.get("model_id") or "").strip()
+    new_key = body.get("api_key")
+    if new_key is not None and str(new_key).strip() != "":
+        api_key = str(new_key).strip()
+    elif body.get("clear_api_key"):
+        api_key = ""
+    else:
+        api_key = str(prev.get("api_key") or "")
+    cfg["cloud_model"] = {
+        "enabled": enabled and bool(base_url) and bool(model_id),
+        "name": name,
+        "base_url": base_url,
+        "model_id": model_id,
+        "api_key": api_key,
+    }
+    db.save_user_config(cfg)
+    # Sync into SQLite models table as 'cloud-custom' so chat streaming works seamlessly
+    conn = db.get_conn()
+    try:
+        now = db.utc_now()
+        if cfg["cloud_model"]["enabled"]:
+            conn.execute(
+                """
+                INSERT INTO models (id, name, provider, base_url, model_id, api_key, is_local, notes, created_at, updated_at)
+                VALUES ('cloud-custom', ?, 'openai_compat', ?, ?, ?, 0, 'Optional Cloud Model from user_config.json', ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  name=excluded.name, base_url=excluded.base_url, model_id=excluded.model_id,
+                  api_key=excluded.api_key, updated_at=excluded.updated_at
+                """,
+                (name, base_url, model_id, api_key, now, now),
+            )
+        else:
+            conn.execute("UPDATE models SET notes = 'Disabled in Optional Cloud Model settings', updated_at = ? WHERE id = 'cloud-custom'", (now,))
+        conn.commit()
+    finally:
+        conn.close()
+    return get_cloud_config_masked()
+
+
+# ---------------- GPU Monitor & Auto-Safety (v1.1) ----------------
+
+def get_gpu_status() -> dict:
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,temperature.gpu,memory.used,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+            creationflags=NO_WINDOW_FLAGS,
+        ).strip()
+        if not out:
+            return {"available": False}
+        first = out.splitlines()[0]
+        parts = [p.strip() for p in first.split(",")]
+        if len(parts) < 5:
+            return {"available": False}
+        name = parts[0]
+        temp_c = int(float(parts[1]))
+        mem_used_mb = int(float(parts[2]))
+        mem_total_mb = int(float(parts[3]))
+        util_pct = int(float(parts[4]))
+        m = re.search(r"((?:RTX|GTX)\s*\d{4}(?:\s*Ti)?)", name, re.I)
+        short_name = m.group(1).replace("RTX ", "") if m else name[:16]
+        thermal_stopped = False
+        warning = None
+        if temp_c > 85:
+            if _local_srv_proc is not None and _local_srv_proc.poll() is None:
+                stop_local_srv_server()
+                thermal_stopped = True
+            warning = f"GPU reached {temp_c}C (above 85C safety limit). Stopped the local llama-server that Local Bot Studio started."
+        return {
+            "available": True,
+            "name": name,
+            "short_name": short_name,
+            "temp_c": temp_c,
+            "vram_used_mb": mem_used_mb,
+            "vram_total_mb": mem_total_mb,
+            "vram_used_gb": round(mem_used_mb / 1024.0, 1),
+            "vram_total_gb": round(mem_total_mb / 1024.0, 1),
+            "util_pct": util_pct,
+            "thermal_stopped": thermal_stopped,
+            "warning": warning,
+        }
+    except Exception:
+        return {"available": False}
+
+
+# ---------------- Hardware Monitor: GPU / CPU temperature, VRAM, load (public v1.6.4) ----------------
+
+_hw_cache = {"at": 0.0, "data": None}
+_hw_lock = threading.Lock()
+
+
+def _run_quiet(cmd, timeout=3.0) -> str:
+    try:
+        return subprocess.check_output(
+            cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout, creationflags=NO_WINDOW_FLAGS
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _num(value):
+    try:
+        v = float(str(value).strip())
+        return v
+    except Exception:
+        return None
+
+
+def _read_nvidia() -> dict:
+    out = _run_quiet([
+        "nvidia-smi",
+        "--query-gpu=name,temperature.gpu,memory.used,memory.total,utilization.gpu",
+        "--format=csv,noheader,nounits",
+    ], timeout=2.5)
+    if not out:
+        return {}
+    parts = [p.strip() for p in out.splitlines()[0].split(",")]
+    if len(parts) < 5:
+        return {}
+    name = parts[0]
+    temp = _num(parts[1])
+    used = _num(parts[2])
+    total = _num(parts[3])
+    util = _num(parts[4])
+    m = re.search(r"((?:RTX|GTX)\s*\d{4}(?:\s*Ti)?)", name, re.I)
+    short = m.group(1) if m else name.replace("NVIDIA ", "").replace("GeForce ", "")[:18]
+    return {
+        "vendor": "nvidia",
+        "name": name,
+        "short_name": short,
+        "temp_c": int(temp) if temp is not None else None,
+        "vram_used_mb": int(used) if used is not None else None,
+        "vram_total_mb": int(total) if total is not None else None,
+        "util_pct": int(util) if util is not None else None,
+    }
+
+
+def _read_amd_linux() -> dict:
+    """AMD GPU sensors via the Linux amdgpu sysfs driver (no extra tools needed)."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    try:
+        for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
+            dev = card / "device"
+            vendor = (dev / "vendor").read_text().strip().lower() if (dev / "vendor").exists() else ""
+            if vendor != "0x1002":
+                continue
+            info = {"vendor": "amd", "name": "AMD GPU", "short_name": "AMD GPU", "temp_c": None,
+                    "vram_used_mb": None, "vram_total_mb": None, "util_pct": None}
+            for hw in sorted((dev / "hwmon").glob("hwmon*")) if (dev / "hwmon").exists() else []:
+                t = hw / "temp1_input"
+                if t.exists():
+                    v = _num(t.read_text())
+                    if v is not None:
+                        info["temp_c"] = int(v / 1000.0)
+                        break
+            for key, field in (("mem_info_vram_used", "vram_used_mb"), ("mem_info_vram_total", "vram_total_mb")):
+                f = dev / key
+                if f.exists():
+                    v = _num(f.read_text())
+                    if v is not None:
+                        info[field] = int(v / (1024 * 1024))
+            busy = dev / "gpu_busy_percent"
+            if busy.exists():
+                v = _num(busy.read_text())
+                info["util_pct"] = int(v) if v is not None else None
+            return info
+    except Exception:
+        pass
+    return {}
+
+
+def _read_amd_rocm() -> dict:
+    """AMD fallback through rocm-smi / amd-smi when installed (Linux or Windows)."""
+    exe = shutil.which("rocm-smi")
+    if not exe:
+        return {}
+    out = _run_quiet([exe, "--showtemp", "--showmeminfo", "vram", "--showuse", "--json"], timeout=4.0)
+    try:
+        data = json.loads(out) if out else {}
+    except Exception:
+        return {}
+    for key, card in (data.items() if isinstance(data, dict) else []):
+        if not isinstance(card, dict) or not str(key).lower().startswith("card"):
+            continue
+        info = {"vendor": "amd", "name": "AMD GPU", "short_name": "AMD GPU", "temp_c": None,
+                "vram_used_mb": None, "vram_total_mb": None, "util_pct": None}
+        for k, v in card.items():
+            kl = k.lower()
+            n = _num(v)
+            if n is None:
+                continue
+            if "temperature" in kl and ("edge" in kl or info["temp_c"] is None):
+                info["temp_c"] = int(n)
+            elif "vram total memory" in kl:
+                info["vram_total_mb"] = int(n / (1024 * 1024))
+            elif "vram total used" in kl:
+                info["vram_used_mb"] = int(n / (1024 * 1024))
+            elif "gpu use" in kl:
+                info["util_pct"] = int(n)
+        return info
+    return {}
+
+
+def _read_cpu_temp_linux():
+    try:
+        best = None
+        for hw in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+            name = (hw / "name").read_text().strip().lower() if (hw / "name").exists() else ""
+            if name not in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
+                continue
+            for t in sorted(hw.glob("temp*_input")):
+                v = _num(t.read_text())
+                if v is None:
+                    continue
+                c = v / 1000.0
+                if 0 < c < 125:
+                    if name in ("coretemp", "k10temp", "zenpower", "cpu_thermal"):
+                        return round(c, 1)
+                    best = best if best is not None else round(c, 1)
+        if best is not None:
+            return best
+        for z in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+            typ = (z / "type").read_text().strip().lower() if (z / "type").exists() else ""
+            if "cpu" in typ or "x86_pkg" in typ or "acpitz" in typ:
+                v = _num((z / "temp").read_text())
+                if v is not None and 0 < v / 1000.0 < 125:
+                    return round(v / 1000.0, 1)
+    except Exception:
+        pass
+    try:
+        import psutil  # type: ignore
+        temps = psutil.sensors_temperatures() if hasattr(psutil, "sensors_temperatures") else {}
+        for key in ("coretemp", "k10temp", "cpu_thermal"):
+            if temps.get(key):
+                return round(float(temps[key][0].current), 1)
+    except Exception:
+        pass
+    return None
+
+
+def _read_cpu_temp_windows():
+    # ACPI thermal zone (often needs admin rights; returns None when unreadable).
+    out = _run_quiet([
+        "powershell", "-NoProfile", "-Command",
+        "(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | "
+        "Measure-Object -Property CurrentTemperature -Maximum).Maximum",
+    ], timeout=4.0)
+    v = _num(out.splitlines()[-1]) if out else None
+    if v is None:
+        return None
+    c = v / 10.0 - 273.15
+    return round(c, 1) if 0 < c < 125 else None
+
+
+_cpu_prev = {"idle": None, "total": None}
+
+
+def _cpu_load_windows():
+    try:
+        import ctypes
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("lo", ctypes.c_uint32), ("hi", ctypes.c_uint32)]
+
+        idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        to_int = lambda ft: (ft.hi << 32) | ft.lo
+        idle_t = to_int(idle)
+        total_t = to_int(kernel) + to_int(user)
+        prev_idle, prev_total = _cpu_prev["idle"], _cpu_prev["total"]
+        _cpu_prev["idle"], _cpu_prev["total"] = idle_t, total_t
+        if prev_idle is None or total_t == prev_total:
+            return None
+        busy = 1.0 - (idle_t - prev_idle) / float(total_t - prev_total)
+        return round(max(0.0, min(100.0, busy * 100.0)), 1)
+    except Exception:
+        return None
+
+
+def _read_cpu_load():
+    try:
+        import psutil  # type: ignore
+        return round(float(psutil.cpu_percent(interval=None)), 1)
+    except Exception:
+        pass
+    if os.name == "nt":
+        return _cpu_load_windows()
+    try:
+        parts = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+        vals = [int(x) for x in parts]
+        idle_t = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total_t = sum(vals[:8])
+        prev_idle, prev_total = _cpu_prev["idle"], _cpu_prev["total"]
+        if prev_idle is None or total_t - prev_total < 1:
+            time.sleep(0.15)
+            parts = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+            vals2 = [int(x) for x in parts]
+            idle2 = vals2[3] + (vals2[4] if len(vals2) > 4 else 0)
+            total2 = sum(vals2[:8])
+            if prev_idle is None:
+                prev_idle, prev_total = idle_t, total_t
+            idle_t, total_t = idle2, total2
+        _cpu_prev["idle"], _cpu_prev["total"] = idle_t, total_t
+        if total_t == prev_total:
+            return None
+        busy = 1.0 - (idle_t - prev_idle) / float(total_t - prev_total)
+        return round(max(0.0, min(100.0, busy * 100.0)), 1)
+    except Exception:
+        return None
+
+
+def _read_ram() -> dict:
+    try:
+        import psutil  # type: ignore
+        vm = psutil.virtual_memory()
+        return {"ram_used_gb": round((vm.total - vm.available) / 1024 ** 3, 1),
+                "ram_total_gb": round(vm.total / 1024 ** 3, 1),
+                "ram_pct": round(float(vm.percent), 1)}
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return {"ram_used_gb": round((st.ullTotalPhys - st.ullAvailPhys) / 1024 ** 3, 1),
+                        "ram_total_gb": round(st.ullTotalPhys / 1024 ** 3, 1),
+                        "ram_pct": float(st.dwMemoryLoad)}
+        elif Path("/proc/meminfo").exists():
+            vals = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                k, _, rest = line.partition(":")
+                vals[k.strip()] = _num(rest.strip().split()[0]) or 0
+            total = vals.get("MemTotal", 0) * 1024
+            avail = vals.get("MemAvailable", 0) * 1024
+            if total:
+                return {"ram_used_gb": round((total - avail) / 1024 ** 3, 1),
+                        "ram_total_gb": round(total / 1024 ** 3, 1),
+                        "ram_pct": round((total - avail) / total * 100.0, 1)}
+    except Exception:
+        pass
+    return {"ram_used_gb": None, "ram_total_gb": None, "ram_pct": None}
+
+
+def _thermal_level(temp, warm, hot):
+    if temp is None:
+        return "unknown"
+    if temp >= hot:
+        return "hot"
+    if temp >= warm:
+        return "warm"
+    return "ok"
+
+
+def get_hardware_status() -> dict:
+    """Zero-crash hardware snapshot, cached for 3 seconds."""
+    with _hw_lock:
+        if _hw_cache["data"] is not None and time.time() - _hw_cache["at"] < 3.0:
+            return _hw_cache["data"]
+    gpu = {}
+    try:
+        gpu = _read_nvidia() or _read_amd_linux() or _read_amd_rocm()
+    except Exception:
+        gpu = {}
+    try:
+        cpu_temp = _read_cpu_temp_windows() if os.name == "nt" else _read_cpu_temp_linux()
+    except Exception:
+        cpu_temp = None
+    try:
+        cpu_load = _read_cpu_load()
+    except Exception:
+        cpu_load = None
+    ram = _read_ram()
+
+    gpu_temp = gpu.get("temp_c")
+    gpu_level = _thermal_level(gpu_temp, 75, 85)
+    cpu_level = _thermal_level(cpu_temp, 80, 90)
+    order = {"unknown": 0, "ok": 1, "warm": 2, "hot": 3}
+    overall = max((gpu_level, cpu_level), key=lambda x: order[x])
+    warnings = []
+    thermal_stopped = False
+    if gpu_level == "hot":
+        msg = f"GPU reached {gpu_temp}C (above the 85C safety line)."
+        try:
+            if _local_srv_proc is not None and _local_srv_proc.poll() is None:
+                stop_local_srv_server()
+                thermal_stopped = True
+                msg += " Stopped the local llama-server that Local Bot Studio started."
+            else:
+                msg += " Consider pausing long runs or improving cooling."
+        except Exception:
+            pass
+        warnings.append(msg)
+    if cpu_level == "hot":
+        warnings.append(f"CPU reached {cpu_temp}C (above the 90C safety line). Consider pausing long runs.")
+
+    used_mb, total_mb = gpu.get("vram_used_mb"), gpu.get("vram_total_mb")
+    data = {
+        "ok": True,
+        "gpu": {
+            "available": bool(gpu),
+            "vendor": gpu.get("vendor"),
+            "name": gpu.get("name"),
+            "short_name": gpu.get("short_name") or "GPU",
+            "temp_c": gpu_temp,
+            "vram_used_mb": used_mb,
+            "vram_total_mb": total_mb,
+            "vram_used_gb": round(used_mb / 1024.0, 1) if used_mb is not None else None,
+            "vram_total_gb": round(total_mb / 1024.0, 1) if total_mb is not None else None,
+            "util_pct": gpu.get("util_pct"),
+            "thermal": gpu_level,
+        },
+        "cpu": {
+            "temp_c": cpu_temp,
+            "load_pct": cpu_load,
+            "thermal": cpu_level,
+            "cores": os.cpu_count(),
+        },
+        "ram": ram,
+        "thermal": overall,
+        "warning": " ".join(warnings) if warnings else None,
+        "thermal_stopped": thermal_stopped,
+    }
+    with _hw_lock:
+        _hw_cache["at"] = time.time()
+        _hw_cache["data"] = data
+    return data
+
+
+
+# ---------------- Natural Writing Checker (v1.1) ----------------
+
+BANNED_AI_PHRASES = [
+    "nestled",
+    "vibrant",
+    "boasts",
+    "dedicated to",
+    "whether you're",
+    "whether you’re",
+    "look no further",
+    "in today's",
+    "in today’s",
+    "delve",
+    "tapestry",
+    "elevate",
+]
+
+
+def check_writing_quality(text: str) -> dict:
+    raw = (text or "").strip()
+    issues = []
+
+    em_cnt = raw.count("—")
+    if em_cnt:
+        issues.append(f"Contains {em_cnt} em dash character(s). Replace with commas, periods, or parentheses.")
+
+    en_cnt = raw.count("–")
+    if en_cnt:
+        issues.append(f"Contains {en_cnt} en dash character(s). Replace with a plain hyphen or rewrite.")
+
+    low = raw.lower()
+    found_phrases = []
+    for phrase in BANNED_AI_PHRASES:
+        if re.search(r"\b" + re.escape(phrase) + r"\b", low):
+            norm = phrase.replace("’", "'")
+            if norm not in found_phrases:
+                found_phrases.append(norm)
+    if found_phrases:
+        issues.append("Banned AI-slop phrase(s) found: " + ", ".join(f"'{p}'" for p in found_phrases) + ".")
+
+    # Rule-of-three list overuse ("A, B, and C")
+    triads = re.findall(r"\b[A-Za-z0-9\- ]{2,28},\s+[A-Za-z0-9\- ]{2,28},\s+and\s+[A-Za-z0-9\- ]{2,28}\b", raw)
+    if len(triads) >= 2:
+        issues.append(f"Rule-of-three list overuse ({len(triads)} 'X, Y, and Z' triads). Vary list structure.")
+
+    # Sentence rhythm & length check (strip code blocks first)
+    prose = re.sub(r"```[\s\S]*?```", " ", raw)
+    sentences = [s.strip() for s in re.split(r"[.!?]+(?:\s+|$)", prose) if len(s.strip().split()) >= 2]
+    word_counts = [len(s.split()) for s in sentences]
+    short_cnt = sum(1 for w in word_counts if w <= 8)
+    total_words = len(prose.split())
+
+    if len(word_counts) >= 4:
+        if short_cnt == 0:
+            issues.append("No short punchy sentences (<= 8 words). Add at least one crisp short sentence for natural rhythm.")
+        mean_w = sum(word_counts) / len(word_counts)
+        var_w = sum((w - mean_w) ** 2 for w in word_counts) / len(word_counts)
+        std_w = var_w ** 0.5
+        if std_w < 3.2 and mean_w >= 11:
+            issues.append(f"Uniform sentence lengths (avg {mean_w:.1f} words, std {std_w:.1f}). Mix short and medium sentences.")
+
+    verdict = "PASS" if not issues else "REWRITE"
+    return {
+        "verdict": verdict,
+        "issues": issues,
+        "stats": {
+            "words": total_words,
+            "sentences": len(word_counts),
+            "short_sentences": short_cnt,
+        },
+    }
+
+
+# ---------------- Safe Local Tools ----------------
+
+TOOLS_PROMPT_ADDON = (
+    "You have optional safe local tools available. To call a tool, output ONLY a fenced JSON block like:\n"
+    "```tool\n"
+    '{"tool": "read_file", "args": {"path": "./README.txt"}}\n'
+    "```\n"
+    "Available tools:\n"
+    "- read_file: {\"path\": \"<file path>\"} (safe read-only, runs immediately)\n"
+    "- list_dir: {\"path\": \"<folder path>\"} (safe read-only, runs immediately)\n"
+    "- web_fetch: {\"url\": \"https://...\"} (safe public GET, runs immediately)\n"
+    "- write_file: {\"path\": \"<file path>\", \"content\": \"<text>\"} (PAUSES for user Approve/Deny card)\n"
+    "- run_command: {\"command\": \"<shell command>\", \"cwd\": \"<optional folder>\"} (PAUSES for user Approve/Deny card; deletions/system commands are hard-blocked)\n\n"
+    "Use read-only tools autonomously when helpful. Never invent tool output."
+)
+
+
+
+_RECOVERY_STOPWORDS = set("""
+a an the and or of for to from on in at by with about all any some me my our your their its is are was were be
+go visit open check look lookup find get bring pull fetch show give tell list please just only now back up
+website site web page pages www http https com net org io co pricing price prices cost costs much many what which
+""".split())
+
+
+def extract_domain_and_keywords(user_text: str):
+    """Pull a domain (if the user named one) and the topic keywords out of any request.
+    Fully generic: no site or brand names are built in."""
+    text = user_text or ""
+    domain = ""
+    m = re.search(r"https?://([^\s/<>\"')]+)", text, re.I)
+    if not m:
+        m = re.search(r"\b((?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|co|us|biz|info|shop|store|ai|app|dev|me))\b", text, re.I)
+    if m:
+        domain = m.group(1).lower().strip(".")
+        if domain.startswith("www."):
+            domain = domain[4:]
+    rest = text
+    if m:
+        rest = rest.replace(m.group(0), " ")
+    words = []
+    for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9+-]*", rest):
+        lw = w.lower()
+        if lw in _RECOVERY_STOPWORDS or len(lw) < 2:
+            continue
+        if lw not in [x.lower() for x in words]:
+            words.append(w)
+    return domain, " ".join(words[:8])
+
+
+def recovery_search_query(user_text: str) -> str:
+    domain, keywords = extract_domain_and_keywords(user_text)
+    if domain and keywords:
+        return f"site:{domain} {keywords}"
+    if domain:
+        return f"site:{domain}"
+    return keywords or (user_text or "")[:300]
+
+
+def looks_like_stall(text: str) -> bool:
+    t = text or ""
+    return bool(STALL_RE.search(t)) or bool(re.search(r"\b(?:pulling|fetching|checking)\b", t, re.I))
+
+
+def answer_has_real_data(text: str) -> bool:
+    """A reply counts as real data when it carries prices."""
+    return bool(re.search(r"\$\s*\d", text or ""))
+
+
+def format_tool_data(outputs, limit: int = 3500) -> str:
+    blob = "\n\n".join(o for o in outputs if o and not str(o).startswith("Error")).strip()
+    if not blob:
+        blob = "\n\n".join(o for o in outputs if o).strip()
+    if len(blob) > limit:
+        blob = blob[:limit] + "\n... [truncated]"
+    return "Here is the live data returned by the tools:\n\n" + blob
+
+
+def compact_tool_output(text: str, limit: int = 1100) -> str:
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    lines = text.splitlines()
+    keep = []
+    rest = []
+    for line in lines:
+        low = line.lower()
+        if ("$" in line) or ("price" in low) or ("sku" in low) or low.startswith("title:") or low.startswith("url:"):
+            keep.append(line)
+        else:
+            rest.append(line)
+    picked = keep + rest
+    out = []
+    size = 0
+    for line in picked:
+        if size + len(line) + 1 > limit:
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out) + "\n... [truncated for context]"
+
+def execute_readonly_tool(tool_name: str, args: dict) -> str:
+    if tool_name == "read_file":
+        p = str(args.get("path", "")).strip()
+        if not p:
+            return "Error: missing path."
+        if is_sensitive_path(p):
+            return "Blocked: reading credential, secret, or system files is not allowed."
+        fp = Path(p)
+        if not fp.exists() or not fp.is_file():
+            return f"Error: file not found: {p}"
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")
+            if len(text) > 8000:
+                text = text[:8000] + f"\n... [truncated, total {len(text)} chars]"
+            return text
+        except Exception as e:
+            return f"Error reading file: {e}"
+
+    if tool_name == "list_dir":
+        p = str(args.get("path", "")).strip()
+        if not p:
+            return "Error: missing path."
+        if is_sensitive_path(p):
+            return "Blocked: listing sensitive or system directories is not allowed."
+        dp = Path(p)
+        if not dp.exists() or not dp.is_dir():
+            return f"Error: directory not found: {p}"
+        try:
+            entries = sorted(dp.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:100]
+            lines_out = [("[DIR] " if e.is_dir() else "[FILE] ") + e.name for e in entries]
+            return "\n".join(lines_out) if lines_out else "(empty directory)"
+        except Exception as e:
+            return f"Error listing directory: {e}"
+
+    if tool_name == "web_search":
+        return web_search(
+            str(args.get("query") or args.get("q") or ""),
+            max_results=int(args.get("max_results") or 8),
+        )
+
+    if tool_name == "web_fetch":
+        return web_fetch(
+            str(args.get("url", "")),
+            max_chars=int(args.get("max_chars") or WEB_TEXT_LIMIT),
+        )
+
+    if tool_name == "browser_open":
+        return browser_tools.browser_open(
+            str(args.get("url", "")),
+            wait_ms=int(args.get("wait_ms") or 3000),
+            mode=str(args.get("mode") or "text"),
+            max_chars=int(args.get("max_chars") or WEB_TEXT_LIMIT),
+            check_public_url_fn=check_public_url,
+            fallback_fetch_fn=web_fetch,
+        )
+
+    if tool_name == "audit_url":
+        return staging_tools.audit_url(
+            str(args.get("url", "")),
+            check_public_url,
+            _SafeRedirectHandler,
+            WEB_UA,
+        )
+
+    if tool_name == "hostinger_list_staging":
+        return staging_tools.hostinger_list_staging()
+
+    if tool_name == "write_staging_file":
+        return staging_tools.write_staging_file(
+            str(args.get("project", "")),
+            str(args.get("rel_path") or args.get("path") or ""),
+            str(args.get("content", "")),
+            host="localhost",
+            port=PORT,
+        )
+
+    if tool_name == "package_staging_zip":
+        return staging_tools.package_staging_zip(
+            str(args.get("project", "")),
+            host="localhost",
+            port=PORT,
+        )
+
+    if tool_name == "read_workspace_file":
+        return staging_tools.read_workspace_file(str(args.get("rel_path") or args.get("path") or ""))
+
+    if tool_name == "write_workspace_file":
+        return staging_tools.write_workspace_file(
+            str(args.get("rel_path") or args.get("path") or ""),
+            str(args.get("content", "")),
+        )
+
+    if tool_name == "csv_summary":
+        return staging_tools.csv_summary(str(args.get("rel_path") or args.get("path") or ""))
+
+    if tool_name == "list_workspace_files":
+        return staging_tools.list_workspace_files(str(args.get("subdir") or args.get("path") or ""))
+
+    if tool_name == "append_workspace_file":
+        return staging_tools.append_workspace_file(
+            str(args.get("rel_path") or args.get("path") or ""),
+            str(args.get("content", "")),
+        )
+
+    if tool_name == "create_csv":
+        return staging_tools.create_csv(
+            str(args.get("rel_path") or args.get("path") or ""),
+            args.get("headers") or [],
+            args.get("rows") or [],
+        )
+
+    if tool_name == "create_zip":
+        return staging_tools.create_zip(
+            str(args.get("rel_path") or args.get("path") or ""),
+            args.get("source_paths") or args.get("files") or [],
+        )
+
+    if tool_name == "copy_to_desktop":
+        ok_c, msg_c, _dest = staging_tools.copy_workspace_to_desktop(
+            str(args.get("rel_path") or args.get("path") or ""),
+            desktop_dir(),
+        )
+        return msg_c
+
+    if tool_name == "web_fetch_legacy_unused":
+        url = str(args.get("url", "")).strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return "Error: URL must start with http:// or https://."
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "LocalBotStudio/1.0"})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw = resp.read(200_000).decode("utf-8", errors="replace")
+            cleaned = re.sub(r"(?is)<(script|style|noscript).*?>.*?</\1>", " ", raw)
+            cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+            cleaned = html.unescape(re.sub(r"\s+", " ", cleaned)).strip()
+            return cleaned[:8000] + (" ... [truncated]" if len(cleaned) > 8000 else "")
+        except Exception as e:
+            return f"Error fetching URL: {e}"
+
+    return f"Unknown read-only tool: {tool_name}"
+
+
+def execute_approved_tool(tool_name: str, args: dict):
+    if tool_name == "write_file":
+        p = str(args.get("path", "")).strip()
+        content = str(args.get("content", ""))
+        if not p:
+            return False, "Error: missing path."
+        if is_sensitive_path(p):
+            return False, "Blocked: writing to sensitive or system paths is not allowed."
+        try:
+            fp = Path(p)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+            return True, f"Wrote {len(content)} characters to {fp}"
+        except Exception as e:
+            return False, f"Write failed: {e}"
+
+    if tool_name == "run_command":
+        cmd = str(args.get("command", "")).strip()
+        cwd = str(args.get("cwd", "")).strip() or None
+        if not cmd:
+            return False, "Error: missing command."
+        reason = is_dangerous_command(cmd)
+        if reason:
+            return False, reason
+        try:
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=cwd if cwd and Path(cwd).is_dir() else None,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                creationflags=NO_WINDOW_FLAGS,
+            )
+            out = (res.stdout or "") + (("\nSTDERR:\n" + res.stderr) if res.stderr else "")
+            if len(out) > 8000:
+                out = out[:8000] + "\n... [truncated]"
+            return res.returncode == 0, f"Exit code: {res.returncode}\n{out.strip()}"
+        except subprocess.TimeoutExpired:
+            return False, "Command timed out after 30 seconds."
+        except Exception as e:
+            return False, f"Command error: {e}"
+
+    if tool_name == "hostinger_upload_staging":
+        return staging_tools.hostinger_upload_staging(args)
+
+    return False, f"Unsupported approval tool: {tool_name}"
+
+
+def extract_tool_call(text: str):
+    m = re.search(r"```(?:tool|json)?\s*(\{[\s\S]*?\})\s*```", text)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(1))
+        if isinstance(obj, dict) and isinstance(obj.get("tool"), str) and isinstance(obj.get("args"), dict):
+            if obj["tool"] in ("read_file", "list_dir", "web_fetch", "write_file", "run_command"):
+                return obj
+    except Exception:
+        return None
+    return None
+
+
+
+# ---------------- v1.2 Bot Activity Tracker ----------------
+
+_activity_lock = threading.Lock()
+_bot_activity = {}  # bot_id -> dict
+_active_routines = {}  # routine_id -> {bot_id, name, started_at}
+
+
+def set_activity(bot_id, status, detail, chat_id=None, last_action=None, restart_timer=False):
+    if not bot_id:
+        return
+    now = db.utc_now()
+    with _activity_lock:
+        cur = _bot_activity.get(bot_id) or {
+            "status": "idle", "detail": "Idle", "started_at": None, "last_action": "",
+            "last_updated_at": None, "chat_id": None,
+        }
+        was_active = cur.get("status") in ("thinking", "tool", "waiting_approval")
+        if status in ("thinking", "tool", "waiting_approval"):
+            if restart_timer or not was_active or not cur.get("started_at"):
+                cur["started_at"] = now
+        else:
+            cur["started_at"] = None
+        cur["status"] = status
+        cur["detail"] = detail
+        if chat_id:
+            cur["chat_id"] = chat_id
+        if last_action is not None:
+            cur["last_action"] = last_action
+            cur["last_updated_at"] = now
+        elif status in ("thinking", "tool", "waiting_approval"):
+            cur["last_updated_at"] = now
+        _bot_activity[bot_id] = cur
+
+
+def get_activity_snapshot() -> dict:
+    conn = db.get_conn()
+    try:
+        bots = conn.execute("SELECT id, name, role, emoji, color FROM bots ORDER BY sort_order, name").fetchall()
+        pend = {r[0]: r[1] for r in conn.execute(
+            "SELECT bot_id, COUNT(*) FROM tool_approvals WHERE status = 'pending' GROUP BY bot_id").fetchall()}
+        latest_chat = {}
+        for r in conn.execute("SELECT id, bot_id FROM chats ORDER BY updated_at DESC").fetchall():
+            latest_chat.setdefault(r["bot_id"], r["id"])
+    finally:
+        conn.close()
+    with _activity_lock:
+        snap = {k: dict(v) for k, v in _bot_activity.items()}
+        routines = [dict(v, routine_id=k) for k, v in _active_routines.items()]
+    out = []
+    for b in bots:
+        a = snap.get(b["id"]) or {}
+        status = a.get("status") or "idle"
+        detail = a.get("detail") or "Idle"
+        started = a.get("started_at")
+        pcount = int(pend.get(b["id"], 0))
+        if pcount and status == "idle":
+            status = "waiting_approval"
+            detail = f"Waiting for approval ({pcount} pending)"
+        bot_routines = [r for r in routines if r.get("bot_id") == b["id"]]
+        if bot_routines and status == "idle":
+            status = "thinking"
+            detail = "Running routine: " + str(bot_routines[0].get("name") or "")
+            started = bot_routines[0].get("started_at")
+        out.append({
+            "bot_id": b["id"],
+            "name": b["name"],
+            "role": b["role"],
+            "emoji": b["emoji"],
+            "color": b["color"],
+            "status": status,
+            "detail": detail,
+            "started_at": started,
+            "last_action": a.get("last_action") or "",
+            "last_updated_at": a.get("last_updated_at"),
+            "chat_id": a.get("chat_id") or latest_chat.get(b["id"]),
+            "pending_approvals": pcount,
+            "active_routines": [{"routine_id": r["routine_id"], "name": r.get("name"), "started_at": r.get("started_at")} for r in bot_routines],
+        })
+    return {"ok": True, "now": db.utc_now(), "bots": out, "active_routine_runs": routines}
+
+
+# ---------------- v1.2 Read-Only Web Tools ----------------
+
+WEB_TEXT_LIMIT = 24000
+WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 LocalBotStudio/1.2"
+
+
+def _allow_local_fetch() -> bool:
+    # Test-only escape hatch so the suite can use a local mock web server.
+    return os.environ.get("BOT_STUDIO_ALLOW_LOCAL_FETCH", "") == "1"
+
+
+def check_public_url(url: str):
+    """Return None if URL is a safe public http(s) URL, else a block reason."""
+    import ipaddress
+    import socket
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:
+        return "Blocked: invalid URL."
+    if parts.scheme not in ("http", "https"):
+        return "Blocked: only http:// and https:// URLs can be fetched."
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        return "Blocked: URL has no host."
+    if parts.username or parts.password:
+        return "Blocked: URLs with embedded credentials are not allowed."
+    if _allow_local_fetch():
+        return None
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
+        return "Blocked: local/private addresses cannot be fetched."
+    try:
+        infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except Exception as e:
+        return f"Error: could not resolve host {host} ({e})."
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str.split("%")[0])
+        except ValueError:
+            return "Blocked: unresolvable address."
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        # 198.18.0.0/15 is the RFC 2544 benchmarking range; some sandboxed networks
+        # resolve public hostnames there through their egress proxy. Allow it only
+        # when the URL used a hostname (never when it names the address directly).
+        benchmark = ip.version == 4 and ip in ipaddress.ip_network("198.18.0.0/15") and host != ip_str
+        if not benchmark and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified or not ip.is_global):
+            return f"Blocked: {host} resolves to a local/private address ({ip})."
+    return None
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        reason = check_public_url(newurl)
+        if reason:
+            raise urllib.error.URLError(reason)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_get_public(url: str, timeout: int = 15, max_bytes: int = 3_000_000):
+    reason = check_public_url(url)
+    if reason:
+        return None, None, None, reason
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(url, headers={
+        "User-Agent": WEB_UA,
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+            reason = check_public_url(final_url)
+            if reason:
+                return None, None, None, reason
+            ctype = resp.headers.get("Content-Type", "") or ""
+            raw = resp.read(max_bytes)
+            charset = "utf-8"
+            m = re.search(r"charset=([\w-]+)", ctype, re.I)
+            if m:
+                charset = m.group(1)
+            try:
+                text = raw.decode(charset, errors="replace")
+            except LookupError:
+                text = raw.decode("utf-8", errors="replace")
+            return final_url, ctype, text, None
+    except urllib.error.HTTPError as e:
+        return None, None, None, f"Error: HTTP {e.code} {e.reason} for {url}"
+    except Exception as e:
+        return None, None, None, f"Error fetching {url}: {getattr(e, 'reason', e)}"
+
+
+def _fmt_price(prices: dict, key: str = "price"):
+    try:
+        val = prices.get(key)
+        if val in (None, ""):
+            return None
+        minor = int(prices.get("currency_minor_unit", 2) or 0)
+        num = int(val) / (10 ** minor)
+        sym = prices.get("currency_prefix") or prices.get("currency_symbol") or ""
+        return f"{sym}{num:,.{minor}f}"
+    except Exception:
+        return str(prices.get(key))
+
+
+def _strip_tags(s: str) -> str:
+    s = re.sub(r"(?is)<(script|style|noscript|svg).*?>.*?</\1>", " ", s or "")
+    s = re.sub(r"(?s)<[^>]+>", " ", s)
+    return html.unescape(re.sub(r"\s+", " ", s)).strip()
+
+
+def _summarize_json(data, base_url: str) -> str:
+    lines = []
+    items = None
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        for k in ("products", "items", "results", "data"):
+            if isinstance(data.get(k), list):
+                items = data[k]
+                break
+    if items is not None and items and all(isinstance(x, dict) for x in items):
+        lines.append(f"JSON list with {len(items)} item(s):")
+        for it in items[:80]:
+            name = html.unescape(_strip_tags(str(it.get("name") or it.get("title") or it.get("id") or "")))
+            bits = [name]
+            if isinstance(it.get("prices"), dict):
+                p = it["prices"]
+                price = _fmt_price(p)
+                reg = _fmt_price(p, "regular_price")
+                sale = _fmt_price(p, "sale_price")
+                if price:
+                    bits.append(f"price {price}")
+                if reg and reg != price:
+                    bits.append(f"regular {reg}")
+                if sale and sale != reg:
+                    bits.append(f"sale {sale}")
+                rng = p.get("price_range")
+                if isinstance(rng, dict):
+                    lo = _fmt_price({**p, "price": rng.get("min_amount")})
+                    hi = _fmt_price({**p, "price": rng.get("max_amount")})
+                    if lo and hi:
+                        bits.append(f"range {lo} to {hi}")
+            elif it.get("price") not in (None, ""):
+                bits.append(f"price {it.get('price')}")
+            if "is_in_stock" in it:
+                bits.append("in stock" if it.get("is_in_stock") else "out of stock")
+            elif it.get("stock_status"):
+                bits.append(str(it.get("stock_status")))
+            sku = it.get("sku")
+            if sku:
+                bits.append(f"SKU {sku}")
+            link = it.get("permalink") or it.get("url") or it.get("link")
+            if link:
+                bits.append(str(link))
+            lines.append("- " + " | ".join(b for b in bits if b))
+            cats = html.unescape(", ".join(c.get("name", "") for c in it.get("categories", []) if isinstance(c, dict)))
+            if cats:
+                lines[-1] += f" | category: {cats}"
+        return "\n".join(lines)
+    return json.dumps(data, ensure_ascii=False, indent=1)[:WEB_TEXT_LIMIT]
+
+
+from html.parser import HTMLParser as _HTMLParser
+
+
+class _PageExtractor(_HTMLParser):
+    BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article",
+                  "header", "footer", "table", "ul", "ol", "option", "dt", "dd", "blockquote", "main", "nav"}
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "template", "iframe"}
+
+    def __init__(self, base_url):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.parts = []
+        self.links = []
+        self.jsonld = []
+        self.title = ""
+        self._skip = 0
+        self._in_title = False
+        self._in_jsonld = False
+        self._jsonld_buf = []
+        self._a_href = None
+        self._a_text = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "script" and "ld+json" in (a.get("type") or "").lower():
+            self._in_jsonld = True
+            self._jsonld_buf = []
+            return
+        if tag in self.SKIP_TAGS:
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if tag == "title":
+            self._in_title = True
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+        if tag in ("td", "th"):
+            self.parts.append(" | ")
+        if tag == "a" and a.get("href"):
+            self._a_href = a.get("href")
+            self._a_text = []
+        if tag == "img" and a.get("alt") and len(a.get("alt")) > 3:
+            self.parts.append(" " + a["alt"] + " ")
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._in_jsonld:
+            self._in_jsonld = False
+            self.jsonld.append("".join(self._jsonld_buf))
+            return
+        if tag in self.SKIP_TAGS:
+            if self._skip:
+                self._skip -= 1
+            return
+        if self._skip:
+            return
+        if tag == "title":
+            self._in_title = False
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+        if tag == "a" and self._a_href is not None:
+            txt = re.sub(r"\s+", " ", "".join(self._a_text)).strip()
+            href = urllib.parse.urljoin(self.base_url, self._a_href)
+            if href.startswith("http") and (txt or href):
+                self.links.append((txt[:120], href))
+            self._a_href = None
+
+    def handle_data(self, data):
+        if self._in_jsonld:
+            self._jsonld_buf.append(data)
+            return
+        if self._skip:
+            return
+        if self._in_title:
+            self.title += data
+        self.parts.append(data)
+        if self._a_href is not None:
+            self._a_text.append(data)
+
+
+def _jsonld_products(blobs) -> list:
+    found = []
+
+    def walk(o):
+        if isinstance(o, list):
+            for x in o:
+                walk(x)
+        elif isinstance(o, dict):
+            t = o.get("@type")
+            types = t if isinstance(t, list) else [t]
+            if any(str(x).lower() in ("product", "productgroup") for x in types if x):
+                found.append(o)
+            for k in ("@graph", "itemListElement", "item", "hasVariant", "mainEntity"):
+                if k in o:
+                    walk(o[k])
+    for b in blobs:
+        try:
+            walk(json.loads(b.strip()))
+        except Exception:
+            continue
+    lines = []
+    for p in found[:60]:
+        name = _strip_tags(str(p.get("name") or ""))
+        offers = p.get("offers")
+        offs = offers if isinstance(offers, list) else ([offers] if isinstance(offers, dict) else [])
+        prices = []
+        for of in offs:
+            if not isinstance(of, dict):
+                continue
+            cur = of.get("priceCurrency") or ""
+            if of.get("price") not in (None, ""):
+                prices.append(f"{of.get('price')} {cur}".strip())
+            elif of.get("lowPrice") not in (None, ""):
+                prices.append(f"{of.get('lowPrice')} to {of.get('highPrice', '')} {cur}".strip())
+            specs = of.get("priceSpecification")
+            if isinstance(specs, dict):
+                specs = [specs]
+            for spec in specs if isinstance(specs, list) else []:
+                if isinstance(spec, dict) and spec.get("price") not in (None, ""):
+                    prices.append(f"{spec.get('price')} {spec.get('priceCurrency') or cur}".strip())
+            if of.get("availability"):
+                prices.append(str(of.get("availability")).rsplit("/", 1)[-1])
+        sku = p.get("sku")
+        line = "- " + name + (" | price " + ", ".join(prices) if prices else "") + (f" | SKU {sku}" if sku else "")
+        if p.get("url"):
+            line += " | " + str(p.get("url"))
+        lines.append(line)
+    return lines
+
+
+def _clean_text_lines(parts) -> str:
+    raw = "".join(parts)
+    lines = []
+    prev = None
+    for ln in raw.split("\n"):
+        ln = re.sub(r"[ \t\r\f\v\u00a0]+", " ", ln).strip()
+        ln = re.sub(r"^(\| )+", "", ln).strip()
+        if not ln or ln == prev:
+            continue
+        lines.append(ln)
+        prev = ln
+    return "\n".join(lines)
+
+
+def web_fetch(url: str, max_chars: int = WEB_TEXT_LIMIT) -> str:
+    limit = max(2000, min(int(max_chars or WEB_TEXT_LIMIT), 32000))
+    url = (url or "").strip().strip("<>\"'")
+    if url.startswith("www."):
+        url = "https://" + url
+    if not url:
+        return "Error: missing url."
+    final_url, ctype, text, err = _http_get_public(url)
+    if err:
+        return err
+    # WooCommerce Store API paginates (about 100 per page). Pull up to 3 pages so
+    # product lists are not cut off after page 1.
+    if "/wp-json/wc/store/" in final_url and "json" in (ctype or "").lower():
+        try:
+            first = json.loads(text)
+        except Exception:
+            first = None
+        if isinstance(first, list) and len(first) >= 10:
+            parts_q = urllib.parse.urlsplit(final_url)
+            q = urllib.parse.parse_qs(parts_q.query)
+            if "page" not in q:
+                merged = list(first)
+                per = len(first)
+                for pg in (2, 3, 4):
+                    q2 = dict(q)
+                    q2["page"] = [str(pg)]
+                    nxt = urllib.parse.urlunsplit((parts_q.scheme, parts_q.netloc, parts_q.path, urllib.parse.urlencode(q2, doseq=True), ""))
+                    _f, _c, t2, e2 = _http_get_public(nxt)
+                    if e2:
+                        break
+                    try:
+                        more = json.loads(t2)
+                    except Exception:
+                        break
+                    if not isinstance(more, list) or not more:
+                        break
+                    merged.extend(more)
+                    if len(more) < per:
+                        break
+                text = json.dumps(merged)
+    stripped = text.lstrip()
+    if "json" in (ctype or "").lower() or stripped[:1] in ("{", "["):
+        try:
+            data = json.loads(stripped)
+            out = f"Fetched JSON from {final_url}\n" + _summarize_json(data, final_url)
+            return out[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(out) > WEB_TEXT_LIMIT else "")
+        except Exception:
+            pass
+    if not ("html" in (ctype or "").lower() or "<" in stripped[:500]):
+        out = f"Fetched {final_url} ({ctype})\n" + text
+        return out[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(out) > WEB_TEXT_LIMIT else "")
+    ex = _PageExtractor(final_url)
+    try:
+        ex.feed(text)
+        ex.close()
+    except Exception:
+        pass
+    sections = [f"Fetched page: {final_url}", f"Title: {ex.title.strip()}"]
+    prods = _jsonld_products(ex.jsonld)
+    if prods:
+        sections.append("\nPRODUCTS / PRICES (structured data):\n" + "\n".join(prods))
+    body = _clean_text_lines(ex.parts)
+    sections.append("\nPAGE TEXT:\n" + body)
+    seen = set()
+    link_lines = []
+    for txt, href in ex.links:
+        key = href.split("#")[0]
+        if key in seen or key.rstrip("/") == final_url.rstrip("/"):
+            continue
+        seen.add(key)
+        link_lines.append(f"- {txt or '(link)'} -> {key}")
+        if len(link_lines) >= 60:
+            break
+    if link_lines:
+        sections.append("\nLINKS ON PAGE:\n" + "\n".join(link_lines))
+    # Also extract any HTML tables cleanly via browser_tools
+    try:
+        rp = browser_tools._RichHTMLParser(final_url)
+        rp.feed(text)
+        if rp.tables:
+            tbl_md = browser_tools.format_tables_markdown(rp.tables, max_tables=4)
+            if tbl_md:
+                sections.append("\nTABLES:\n" + tbl_md)
+    except Exception:
+        pass
+    out = "\n".join(sections)
+    if len(out) > limit:
+        out = out[:limit] + "\n... [truncated]"
+    return out
+
+
+def _web_search_ddg(query: str, max_results: int = 8) -> str:
+    max_results = max(1, min(int(max_results or 8), 15))
+    query = (query or "").strip()
+    if not query:
+        return "Error: missing query."
+    errors = []
+    for base in ("https://html.duckduckgo.com/html/?q=", "https://lite.duckduckgo.com/lite/?q="):
+        final_url, ctype, text, err = _http_get_public(base + urllib.parse.quote_plus(query))
+        if err:
+            errors.append(err)
+            continue
+        results = []
+        for m in re.finditer(r"(?is)<a[^>]+class=\"[^\"]*result(?:__a|-link)[^\"]*\"[^>]*>(.*?)</a>", text):
+            tag = m.group(0)
+            hm = re.search(r"href=\"([^\"]+)\"", tag)
+            if not hm:
+                continue
+            results.append((_strip_tags(m.group(1)), html.unescape(hm.group(1))))
+        if not results:
+            for m in re.finditer(r"(?is)<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>", text):
+                href = html.unescape(m.group(1))
+                if "uddg=" in href or (href.startswith("http") and "duckduckgo.com" not in href):
+                    results.append((_strip_tags(m.group(2)), href))
+        cleaned = []
+        seen = set()
+        for title, href in results:
+            if href.startswith("//"):
+                href = "https:" + href
+            q = urllib.parse.urlsplit(href)
+            qs = urllib.parse.parse_qs(q.query)
+            if "uddg" in qs:
+                href = qs["uddg"][0]
+            if not href.startswith("http") or "duckduckgo.com" in href:
+                continue
+            if href in seen:
+                continue
+            seen.add(href)
+            cleaned.append((title, href))
+        if cleaned:
+            lines = [f"Search results for: {query}"]
+            for i, (title, href) in enumerate(cleaned[:max_results], 1):
+                lines.append(f"{i}. {title}\n   {href}")
+            return "\n".join(lines)[:WEB_TEXT_LIMIT]
+    if errors:
+        return "Search failed: " + "; ".join(errors)
+    return f"No search results found for: {query}"
+
+
+def _bing_search(query: str):
+    import base64
+    final_url, ctype, text, err = _http_get_public("https://www.bing.com/search?q=" + urllib.parse.quote_plus(query))
+    if err or not text:
+        return [], err
+    out = []
+    for m in re.finditer(r'(?is)<li class="b_algo".*?</li>', text):
+        blk = m.group(0)
+        h = re.search(r'(?is)<h2.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', blk)
+        if not h:
+            continue
+        href = html.unescape(h.group(1))
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+        u = (qs.get("u") or [""])[0]
+        if u.startswith("a1"):
+            b64 = u[2:] + "=" * (-len(u[2:]) % 4)
+            try:
+                href = base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+        elif href.startswith("http") and "bing.com/ck/" not in href:
+            pass
+        if href.startswith("http"):
+            out.append((_strip_tags(h.group(2)), href))
+    return out, None
+
+
+def _store_products(domain: str, terms: str):
+    url = f"https://{domain}/wp-json/wc/store/v1/products?search={urllib.parse.quote(terms)}&per_page=100"
+    items = []
+    for pg in (1, 2, 3):
+        fu, ct, text, err = _http_get_public(url + f"&page={pg}")
+        if err:
+            return None
+        try:
+            data = json.loads(text)
+        except Exception:
+            return None
+        if not isinstance(data, list):
+            return None
+        items.extend(x for x in data if isinstance(x, dict))
+        if len(data) < 100:
+            break
+    return items
+
+
+def _store_api_search(domain: str, terms: str) -> str:
+    domain = domain.strip().strip("/").lower().replace("www.", "")
+    if not re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", domain):
+        return ""
+    # Generic shopping-intent words ("pricing", "price", "cost") are not product
+    # attributes; left in, they break the category filter below for any brand.
+    intent = {"pricing", "price", "prices", "priced", "cost", "costs", "costing", "buy", "purchase", "sale", "sales", "deal", "deals", "cheap", "cheapest"}
+    words = [w for w in re.findall(r"[a-z0-9]+", terms.lower()) if len(w) > 1 and w not in intent]
+    if words and len(words) < len([w for w in re.findall(r"[a-z0-9]+", terms.lower()) if len(w) > 1]):
+        terms = " ".join(words)
+    items = _store_products(domain, terms)
+    note = ""
+    if items is not None and not items and len(words) > 1:
+        # WooCommerce ANDs every word, so a brand + category query can miss products whose
+        # names say "LiFePO4" instead. Search the most distinctive word, then filter.
+        for w in sorted(words, key=len, reverse=True):
+            cand = _store_products(domain, w)
+            if cand:
+                others = [x for x in words if x != w]
+                def hay(it):
+                    cats = " ".join(c.get("name", "") for c in it.get("categories", []) if isinstance(c, dict))
+                    return html.unescape(str(it.get("name", "")) + " " + cats + " " + _strip_tags(str(it.get("short_description", "")))).lower()
+                def cats_of(it):
+                    return html.unescape(" ".join(c.get("name", "") for c in it.get("categories", []) if isinstance(c, dict))).lower()
+                narrowed = [it for it in cand if all(o.rstrip("s") in html.unescape(str(it.get("name", ""))).lower() or o.rstrip("s") in cats_of(it) for o in others)]
+                def cat_hit(o, it):
+                    stem = o[:5] if o.startswith("batter") else o
+                    names = [html.unescape(c.get("name", "")).strip().lower() for c in it.get("categories", []) if isinstance(c, dict)]
+                    return any(stem in n and not any(bad in n for bad in ("rack", "cable", "accessor", "monitor", "bundle", "kit", "part")) for n in names)
+                in_cat = [it for it in narrowed if all(cat_hit(o, it) for o in others)]
+                if in_cat:
+                    narrowed = in_cat
+                items = narrowed or cand
+                note = f" (no exact match for '{terms}', showing '{w}' results filtered by {', '.join(others)})"
+                break
+    if items and not any(w.startswith(("bundle", "kit")) for w in words):
+        # Generic ranking: standalone products before bundles/kits, so a short
+        # context window still shows the products the user asked about.
+        def _is_bundle_or_kit(it):
+            cats = " ".join(c.get("name", "") for c in it.get("categories", []) if isinstance(c, dict))
+            blob = html.unescape(str(it.get("name", "")) + " " + cats).lower()
+            return "bundle" in blob or " kit" in blob or "kits" in blob
+        items = sorted(items, key=_is_bundle_or_kit)
+    if items:
+        out = f"Store product search on {domain} for '{terms}'{note}:\n" + _summarize_json(items, domain)
+        return out[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(out) > WEB_TEXT_LIMIT else "")
+    url2 = f"https://{domain}/wp-json/wp/v2/search?search={urllib.parse.quote(terms)}&per_page=20"
+    res2 = web_fetch(url2)
+    if res2.startswith("Fetched JSON") and "JSON list" in res2:
+        return f"Site search on {domain} for '{terms}':\n" + res2
+    return ""
+
+
+def web_search(query: str, max_results: int = 8) -> str:
+    query = (query or "").strip()
+    if not query:
+        return "Error: missing query."
+    max_results = max(1, min(int(max_results or 8), 15))
+    site_m = re.search(r"site:([^\s]+)", query, re.I)
+    sections = []
+    ddg = _web_search_ddg(query, max_results=max_results)
+    if ddg.startswith("Search results"):
+        sections.append(ddg)
+    if not sections:
+        hits, _err = _bing_search(query)
+        if site_m:
+            dom = site_m.group(1).lower().replace("www.", "")
+            filtered = [h for h in hits if dom in urllib.parse.urlsplit(h[1]).netloc.lower()]
+            hits = filtered or []
+        if hits:
+            lines = [f"Search results for: {query}"]
+            for i, (title, href) in enumerate(hits[:max_results], 1):
+                lines.append(f"{i}. {title}\n   {href}")
+            sections.append("\n".join(lines))
+    if site_m:
+        dom = site_m.group(1)
+        terms = re.sub(r"site:[^\s]+", "", query, flags=re.I).strip()
+        store = _store_api_search(dom, terms or query)
+        if store:
+            sections.append(store)
+    elif not sections:
+        dom_m = re.search(r"\b((?:www\.)?[a-z0-9-]+\.(?:com|net|org|io|co))\b", query, re.I)
+        if dom_m:
+            terms = query.replace(dom_m.group(1), " ").strip()
+            store = _store_api_search(dom_m.group(1), terms or query)
+            if store:
+                sections.append(store)
+    if sections:
+        out = "\n\n".join(sections)
+        return out[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(out) > WEB_TEXT_LIMIT else "")
+    return ddg
+
+
+WEB_TOOLS_PROMPT = (
+    "=== BUILT-IN TOOLS (AVAILABLE RIGHT NOW) ===\n"
+    "To use a tool, output the tool tag on its own line:\n"
+    "[TOOL:web_search]{\"query\":\"site:example.com product name\",\"max_results\":8}[/TOOL]\n"
+    "[TOOL:web_fetch]{\"url\":\"https://example.com/page\",\"max_chars\":24000}[/TOOL]\n"
+    "[TOOL:browser_open]{\"url\":\"https://example.com/page\",\"wait_ms\":3000,\"mode\":\"text\"}[/TOOL]\n"
+    "[TOOL:audit_url]{\"url\":\"https://example.com/\"}[/TOOL]\n"
+    "[TOOL:list_workspace_files]{\"subdir\":\"\"}[/TOOL]\n"
+    "[TOOL:read_workspace_file]{\"rel_path\":\"uploads/data.xlsx\"}[/TOOL]\n"
+    "[TOOL:write_workspace_file]{\"rel_path\":\"report.md\",\"content\":\"...\"}[/TOOL]\n"
+    "[TOOL:append_workspace_file]{\"rel_path\":\"notes.md\",\"content\":\"...\"}[/TOOL]\n"
+    "[TOOL:create_csv]{\"rel_path\":\"products.csv\",\"headers\":[\"Name\",\"Price\",\"URL\"],\"rows\":[[\"Item\",\"$99\",\"https://...\"]]}[/TOOL]\n"
+    "[TOOL:create_zip]{\"rel_path\":\"export-bundle.zip\",\"source_paths\":[\"products.csv\",\"report.md\"]}[/TOOL]\n"
+    "[TOOL:copy_to_desktop]{\"rel_path\":\"products.csv\"}[/TOOL]\n"
+    "[TOOL:csv_summary]{\"rel_path\":\"data.csv\"}[/TOOL]\n"
+    "[TOOL:write_staging_file]{\"project\":\"my-site\",\"rel_path\":\"index.html\",\"content\":\"<!doctype html>...\"}[/TOOL]\n"
+    "[TOOL:package_staging_zip]{\"project\":\"my-site\"}[/TOOL]\n"
+    "[TOOL:hostinger_list_staging]{}[/TOOL]\n"
+    "[TOOL:hostinger_upload_staging]{\"project\":\"my-site\",\"domain\":\"staging.example.com\"}[/TOOL]\n"
+    "Tool details:\n"
+    "- web_search: free public DuckDuckGo search returning titles and URLs.\n"
+    "- web_fetch: fast read-only public HTTP GET with HTML-to-text, tables, links, and JSON-LD product/price extraction.\n"
+    "- browser_open: read-only headless Edge/Chrome browser for JavaScript-heavy pages (modes: text, links, tables, html). Use this when a page needs JS rendering or web_fetch looks incomplete.\n"
+    "- audit_url: read-only SEO/AEO & WooCommerce page auditor.\n"
+    "- list_workspace_files / read_workspace_file / write_workspace_file / append_workspace_file: sandboxed workspace file tools (read_workspace_file automatically extracts text & tables from uploaded .xlsx and .pdf files).\n"
+    "- create_csv / create_zip / copy_to_desktop: build clean CSVs or ZIPs in workspace/ and copy finished files to your Desktop\\LocalBot-Exports\\ folder.\n"
+    "- write_staging_file / package_staging_zip: build website files in staging/<project>/ with clickable local preview http://localhost:8765/preview/<project>/ and package clean ZIPs.\n"
+    "- hostinger_list_staging / hostinger_upload_staging: staging-only Hostinger MCP (uploads pause for your Approve/Deny card; live domains and deletes are hard-blocked).\n"
+    "Rules:\n"
+    "- If the user asks you to browse/fetch a website, pull product data, read an uploaded file, build a CSV/file/webpage, or check staging, CALL the tool immediately in this same turn. Do not describe what you are about to do.\n"
+    "- NEVER say \"I'll go check and get back to you\", \"I'm pulling it now\", or pretend to do background work. Either run the tool now and answer with real data, or say plainly what failed.\n"
+    "- Whenever you build a page with write_staging_file, ALWAYS share http://localhost:8765/preview/<project>/ in your reply.\n"
+    "- After a tool result comes back, you may call another tool (up to 8 tool calls per turn).\n"
+    "- Never invent prices, specs, stock, audit numbers, or URLs. Only report what the tools actually returned. Do not include tool tags in your final answer."
+)
+
+STALL_RE = re.compile(
+    r"(i(?:'| a|\u2019)?m (?:going to |about to |now )?(?:pull|fetch|check|look|grab|gather|retriev|head|go)"
+    r"|i(?:'| wi|\u2019)?ll (?:go |now )?(?:pull|fetch|check|look|grab|get|bring|retriev|head)"
+    r"|i will (?:go |now )?(?:pull|fetch|check|look|grab|get|bring)"
+    r"|let me (?:go |now )?(?:pull|fetch|check|look|grab|see)"
+    r"|get back to you|getting back to you|one moment|pulling (?:every|all|the)|fetching (?:the|all|every)"
+    r"|hold on|stand by|give me a (?:moment|second|minute)"
+    r"|^\s*(?:pulling|fetching|checking|looking up|searching|browsing|gathering)\b"
+    r"|\b(?:pulling|fetching|checking|searching|browsing)\b.{0,90}\bnow\b)",
+    re.I,
+)
+WEB_REQUEST_RE = re.compile(
+    r"(https?://|www\.|\bgo to\b|\bvisit\b|\bwebsite\b|\bsite\b|\blook up\b|\bpricing\b|\bprices?\b|\bfetch\b|\bsearch\b|\bbrowse\b|\bcheck (?:the|their|our)\b|\bbring me\b|\bpull\b|\bcsv\b|\bzip\b|\bfile\b|\bupload\b|\bstaging\b|\bworkspace\b)",
+    re.I,
+)
+
+KNOWN_TOOLS = (
+    "read_file", "list_dir", "web_fetch", "web_search", "browser_open", "audit_url",
+    "write_staging_file", "package_staging_zip",
+    "list_workspace_files", "read_workspace_file", "write_workspace_file", "append_workspace_file",
+    "create_csv", "create_zip", "copy_to_desktop", "csv_summary",
+    "hostinger_list_staging", "hostinger_upload_staging",
+    "write_file", "run_command",
+)
+AUTO_TOOLS_ALWAYS = (
+    "web_fetch", "web_search", "browser_open", "audit_url",
+    "write_staging_file", "package_staging_zip",
+    "list_workspace_files", "read_workspace_file", "write_workspace_file", "append_workspace_file",
+    "create_csv", "create_zip", "copy_to_desktop", "csv_summary",
+    "hostinger_list_staging",
+)
+MAX_TOOL_STEPS = 8
+FENCE = chr(96) * 3
+
+
+def _parse_args_obj(s: str) -> dict:
+    s = (s or "").strip()
+    for cand in (s, re.sub(r",\s*([}\]])", r"\1", s)):
+        try:
+            obj = json.loads(cand)
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            pass
+    m = re.search(r"\{.*\}", s, re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            return obj if isinstance(obj, dict) else {}
+        except Exception:
+            pass
+    out = {}
+    for k, v in re.findall(r"[\"']?(url|query|q|path|command|content)[\"']?\s*[:=]\s*[\"']([^\"']+)[\"']", s):
+        out[k] = v
+    if not out:
+        bare = s.strip().strip(chr(96)).strip()
+        if bare.startswith("http") or bare.startswith("www."):
+            out["url"] = bare
+        elif bare:
+            out["query"] = bare
+    if "q" in out and "query" not in out:
+        out["query"] = out["q"]
+    return out
+
+
+def find_tool_calls(text: str):
+    """Return list of {tool, args} found in model text (tag protocol, fenced JSON, or tool_call XML)."""
+    calls = []
+    text = text or ""
+    for m in re.finditer(r"\[TOOL:\s*([a-z_]+)\s*\](.*?)(?:\[/TOOL\]|$)", text, re.S | re.I):
+        name = m.group(1).lower()
+        if name in KNOWN_TOOLS:
+            calls.append({"tool": name, "args": _parse_args_obj(m.group(2))})
+    if calls:
+        return calls
+    fence_re = re.escape(FENCE) + r"(?:tool|json)?\s*(\{[\s\S]*?\})\s*" + re.escape(FENCE)
+    for m in re.finditer(fence_re, text):
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            name = obj.get("tool") or obj.get("name")
+            args = obj.get("args") if isinstance(obj.get("args"), dict) else obj.get("arguments")
+            if isinstance(args, str):
+                args = _parse_args_obj(args)
+            if isinstance(name, str) and name in KNOWN_TOOLS:
+                calls.append({"tool": name, "args": args if isinstance(args, dict) else {}})
+    if calls:
+        return calls
+    for m in re.finditer(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.S):
+        try:
+            obj = json.loads(m.group(1))
+        except Exception:
+            continue
+        name = obj.get("name") or obj.get("tool")
+        args = obj.get("arguments") if "arguments" in obj else obj.get("args")
+        if isinstance(args, str):
+            args = _parse_args_obj(args)
+        if isinstance(name, str) and name in KNOWN_TOOLS:
+            calls.append({"tool": name, "args": args if isinstance(args, dict) else {}})
+    return calls
+
+
+def strip_tool_markup(text: str) -> str:
+    text = text or ""
+    text = re.sub(r"\[TOOL:\s*[a-z_]+\s*\].*?(?:\[/TOOL\]|$)", "", text, flags=re.S | re.I)
+    text = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.S)
+    fence_re = re.escape(FENCE) + r"(?:tool|json)?\s*(\{[\s\S]*?\})\s*" + re.escape(FENCE)
+
+    def _drop_fence(m):
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict) and (obj.get("tool") or obj.get("name")) in KNOWN_TOOLS:
+                return ""
+        except Exception:
+            pass
+        return m.group(0)
+    text = re.sub(fence_re, _drop_fence, text)
+    return text.strip()
+
+
+def tool_detail(name: str, args: dict) -> str:
+    if name == "web_fetch":
+        return ("Fetching " + str(args.get("url", ""))).strip()
+    if name == "web_search":
+        return ("Searching web: " + str(args.get("query") or args.get("q") or "")).strip()
+    if name == "browser_open":
+        return ("Opening browser: " + str(args.get("url", ""))).strip()
+    if name == "list_workspace_files":
+        return "Listing workspace files…"
+    if name == "append_workspace_file":
+        return f"Appending file: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "create_csv":
+        return f"Creating CSV: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "create_zip":
+        return f"Creating ZIP: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "copy_to_desktop":
+        return f"Copying to Desktop: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "audit_url":
+        return ("Auditing URL: " + str(args.get("url", "")) + "…").strip()
+    if name == "write_staging_file":
+        proj = str(args.get("project", "")).strip()
+        rp = str(args.get("rel_path") or args.get("path") or "").strip()
+        return f"Writing staging file: {proj}/{rp}…"
+    if name == "package_staging_zip":
+        return f"Packaging staging ZIP: {args.get('project', '')}…"
+    if name == "read_workspace_file":
+        return f"Reading workspace file: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "write_workspace_file":
+        return f"Writing workspace file: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "csv_summary":
+        return f"Summarizing CSV: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "hostinger_list_staging":
+        return "Listing Hostinger staging sites…"
+    if name == "hostinger_upload_staging":
+        proj = str(args.get("project", "")).strip()
+        dom = str(args.get("domain", "")).strip()
+        return f"Waiting for Hostinger upload approval: {proj} → {dom}…"
+    if name in ("read_file", "list_dir", "write_file"):
+        return f"{name}: {args.get('path', '')}"
+    if name == "run_command":
+        return "run_command: " + str(args.get("command", ""))[:80]
+    return name
+
+
+# ---------------- Context Builder & LLM Client ----------------
+
+def build_system_prompt(conn, bot_row, tools_enabled: bool) -> str:
+    parts = [bot_row["system_prompt"].strip()]
+
+    k_rows = conn.execute(
+        "SELECT category, title, content FROM knowledge WHERE enabled = 1 ORDER BY category, title"
+    ).fetchall()
+    if k_rows:
+        kb_lines = ["=== YOUR SAVED KNOWLEDGE & STANDING RULES ==="]
+        for r in k_rows:
+            kb_lines.append(f"\n[{r['category']}] {r['title']}:\n{r['content']}")
+        parts.append("\n".join(kb_lines))
+
+    shared_mems = conn.execute(
+        "SELECT content FROM memories WHERE scope = 'shared' ORDER BY updated_at DESC LIMIT 30"
+    ).fetchall()
+    if shared_mems:
+        parts.append("=== SHARED TEAM MEMORY ===\n" + "\n".join(f"- {r['content']}" for r in shared_mems))
+
+    bot_mems = conn.execute(
+        "SELECT content FROM memories WHERE scope = 'bot' AND bot_id = ? ORDER BY updated_at DESC LIMIT 30",
+        (bot_row["id"],),
+    ).fetchall()
+    if bot_mems:
+        parts.append(f"=== {bot_row['name'].upper()}'S PERSONAL MEMORY ===\n" + "\n".join(f"- {r['content']}" for r in bot_mems))
+
+    parts.append(WEB_TOOLS_PROMPT)
+    if tools_enabled:
+        parts.append(TOOLS_PROMPT_ADDON)
+
+    return "\n\n".join(parts)
+
+
+def test_model_connection(model_row) -> dict:
+    provider = model_row["provider"]
+    base_url = model_row["base_url"].rstrip("/")
+    api_key = model_row["api_key"] or ""
+    t0 = time.time()
+
+    if not model_row["is_local"] and not api_key:
+        return {"ok": False, "latency_ms": 0, "error": "No API key saved yet. Add your API key in Settings."}
+
+    try:
+        headers = {"User-Agent": "LocalBotStudio/1.0"}
+        if provider == "anthropic":
+            url = "https://api.anthropic.com/v1/models"
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        else:
+            url = f"{base_url}/models"
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            body = resp.read(65536).decode("utf-8", errors="replace")
+            ms = round((time.time() - t0) * 1000)
+            model_count = None
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed.get("data"), list):
+                    model_count = len(parsed["data"])
+            except Exception:
+                pass
+            return {"ok": True, "latency_ms": ms, "status": resp.status, "models_found": model_count}
+    except urllib.error.HTTPError as e:
+        ms = round((time.time() - t0) * 1000)
+        return {"ok": False, "latency_ms": ms, "error": f"HTTP {e.code}: {e.reason}"}
+    except Exception as e:
+        ms = round((time.time() - t0) * 1000)
+        hint = " (Start llama-server or Magnitude if the local server is not running.)" if model_row["id"] == "local-llama" else ""
+        return {"ok": False, "latency_ms": ms, "error": f"Could not reach server: {e}{hint}"}
+
+
+
+# ---------------- v1.6.1 Thinking mode (local llama-server only) ----------------
+# Verified on llama-server (llama.cpp build b13691):
+#   low/medium/high -> top-level "reasoning_effort"
+#   off -> "reasoning_budget_tokens": 0  (reasoning_content empty, short completion)
+#   "reasoning_effort": "none" does NOT disable thinking; the template rejects none
+#   and the prompt falls back to xhigh (Reasoning strength 512).
+#   chat_template_kwargs.enable_thinking=false does not disable thinking on this template.
+THINKING_MODES = ("medium", "high", "xhigh")
+THINKING_FILE = DATA_DIR / "thinking_mode.json"
+_thinking_local = threading.local()
+
+
+def normalize_thinking_mode(value) -> str:
+    v = str(value or "").strip().lower().replace("_", " ").replace("-", " ")
+    v = " ".join(v.split())
+    if v in ("extra high", "extrahigh", "xhigh"):
+        return "xhigh"
+    if v in THINKING_MODES:
+        return v
+    # Legacy Off/Low (and anything unknown) map to the Medium default.
+    return "medium"
+
+
+def load_thinking_mode() -> str:
+    try:
+        if THINKING_FILE.is_file():
+            data = json.loads(THINKING_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return normalize_thinking_mode(data.get("mode") or data.get("reasoning_effort"))
+    except Exception:
+        pass
+    return "medium"
+
+
+def save_thinking_mode(mode: str) -> str:
+    mode = normalize_thinking_mode(mode)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    THINKING_FILE.write_text(json.dumps({"mode": mode}, indent=2), encoding="utf-8")
+    return mode
+
+
+def current_thinking_mode() -> str:
+    mode = getattr(_thinking_local, "mode", None)
+    return normalize_thinking_mode(mode if mode else load_thinking_mode())
+
+
+def apply_local_thinking(payload: dict, model_row) -> None:
+    """Attach verified llama-server thinking controls. Skip cloud/external models."""
+    try:
+        is_local = bool(model_row["is_local"])
+    except Exception:
+        is_local = False
+    if not is_local:
+        return
+    mode = current_thinking_mode()
+    payload["reasoning_effort"] = mode
+
+
+
+LOCAL_TOOL_SCHEMAS = [
+    {"type": "function", "function": {"name": "web_search", "description": "Search the public web. Use this when the user asks to look up, pull, or check a site.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["query"]}}},
+    {"type": "function", "function": {"name": "web_fetch", "description": "Fetch a public http(s) page and return readable text, products, and prices.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {"name": "browser_open", "description": "Open a public page in a headless browser when web_fetch is incomplete.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "mode": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {"name": "read_workspace_file", "description": "Read a file from the workspace, including uploaded files.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
+    {"type": "function", "function": {"name": "write_workspace_file", "description": "Write a text, CSV, or HTML file into the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["rel_path", "content"]}}},
+    {"type": "function", "function": {"name": "create_csv", "description": "Create a CSV file in the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "headers": {"type": "array"}, "rows": {"type": "array"}}, "required": ["rel_path", "rows"]}}},
+    {"type": "function", "function": {"name": "list_workspace_files", "description": "List files in the workspace.", "parameters": {"type": "object", "properties": {"subdir": {"type": "string"}}}}},
+    {"type": "function", "function": {"name": "write_staging_file", "description": "Write a staging website file.", "parameters": {"type": "object", "properties": {"project": {"type": "string"}, "rel_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["project", "rel_path", "content"]}}},
+    {"type": "function", "function": {"name": "hostinger_list_staging", "description": "List Hostinger staging sites. Read-only.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "csv_summary", "description": "Summarize a CSV in the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
+]
+
+def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=None, stream_state=None):
+    provider = model_row["provider"]
+    base_url = model_row["base_url"].rstrip("/")
+    api_key = model_row["api_key"] or ""
+    model_id = model_row["model_id"]
+
+    if not model_row["is_local"] and not api_key:
+        raise RuntimeError(f"No API key configured for '{model_row['name']}'. Add your key in Models & Settings.")
+
+    if provider == "anthropic":
+        url = base_url if base_url.endswith("/messages") else f"{base_url}/messages"
+        payload = {
+            "model": model_id,
+            "max_tokens": 4096,
+            "system": system_prompt,
+            "messages": [{"role": m["role"], "content": m["content"]} for m in history_msgs if m["role"] in ("user", "assistant")],
+            "stream": True,
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": "LocalBotStudio/1.0",
+        }
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(data_str)
+                    if native_calls is not None and ev.get("type") == "content_block_start":
+                        cb = ev.get("content_block") or {}
+                        if cb.get("type") == "tool_use":
+                            native_calls.append({"_idx": len(native_calls), "name": cb.get("name") or "", "arguments": json.dumps(cb.get("input") or {}) if cb.get("input") else ""})
+                    if native_calls is not None and ev.get("type") == "content_block_delta":
+                        d0 = ev.get("delta", {})
+                        if d0.get("type") == "input_json_delta" and native_calls:
+                            native_calls[-1]["arguments"] += d0.get("partial_json") or ""
+                    if stream_state is not None:
+                        _capture_usage(stream_state, ev)
+                    if ev.get("type") == "content_block_delta":
+                        delta = ev.get("delta", {})
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            yield delta["text"]
+                except Exception:
+                    continue
+        return
+
+    url = f"{base_url}/chat/completions"
+    messages = [{"role": "system", "content": system_prompt}] + [
+        {"role": m["role"], "content": m["content"]} for m in history_msgs if m["role"] in ("user", "assistant")
+    ]
+    payload = {
+        "model": model_id,
+        "messages": messages,
+        "stream": True,
+        "temperature": 0.6,
+    }
+    apply_local_thinking(payload, model_row)
+    try:
+        is_local = bool(model_row["is_local"])
+    except Exception:
+        is_local = False
+    if is_local:
+        payload["tools"] = LOCAL_TOOL_SCHEMAS
+        payload["tool_choice"] = "auto"
+    headers = {"Content-Type": "application/json", "User-Agent": "LocalBotStudio/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw_body = resp.read().decode("utf-8", errors="replace").strip()
+                if raw_body and not raw_body.startswith("data:") and "\ndata:" not in raw_body:
+                    try:
+                        full = json.loads(raw_body)
+                    except Exception:
+                        full = None
+                    if isinstance(full, dict):
+                        if stream_state is not None:
+                            _capture_usage(stream_state, full)
+                            stream_state["non_streaming"] = True
+                        for ch in full.get("choices") or []:
+                            msg = ch.get("message") or {}
+                            if native_calls is not None:
+                                for tc in msg.get("tool_calls") or []:
+                                    if isinstance(tc, dict):
+                                        fn = tc.get("function") or {}
+                                        native_calls.append({"_idx": len(native_calls), "name": fn.get("name") or "", "arguments": fn.get("arguments") or ""})
+                            if stream_state is not None and msg.get("reasoning_content"):
+                                stream_state["reasoning"] = stream_state.get("reasoning", "") + str(msg.get("reasoning_content"))
+                            if msg.get("content"):
+                                yield msg["content"]
+                        return
+                raw_lines = raw_body.splitlines()
+            else:
+                raw_lines = None
+            line_iter = raw_lines if raw_lines is not None else (rl.decode("utf-8", errors="replace") for rl in resp)
+            for raw_line in line_iter:
+                line = raw_line.strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(data_str)
+                    if stream_state is not None:
+                        _capture_usage(stream_state, ev)
+                    choices = ev.get("choices") or []
+                    if choices:
+                        choice0 = choices[0]
+                        delta = choice0.get("delta") or {}
+                        if native_calls is not None:
+                            tcs = delta.get("tool_calls") or (choice0.get("message") or {}).get("tool_calls") or []
+                            for tc in tcs:
+                                if not isinstance(tc, dict):
+                                    continue
+                                fn = tc.get("function") or {}
+                                idx = tc.get("index", len(native_calls))
+                                slot = None
+                                for c in native_calls:
+                                    if c.get("_idx") == idx:
+                                        slot = c
+                                if slot is None:
+                                    slot = {"_idx": idx, "name": "", "arguments": ""}
+                                    native_calls.append(slot)
+                                if fn.get("name"):
+                                    slot["name"] = fn.get("name")
+                                if fn.get("arguments"):
+                                    slot["arguments"] += fn.get("arguments")
+                        if stream_state is not None and delta.get("reasoning_content"):
+                            stream_state["reasoning"] = stream_state.get("reasoning", "") + delta.get("reasoning_content")
+                        txt = delta.get("content")
+                        if txt:
+                            yield txt
+                except Exception:
+                    continue
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read(500).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"Model server returned HTTP {e.code}: {err_body or e.reason}")
+    except urllib.error.URLError as e:
+        if model_row["is_local"]:
+            raise RuntimeError(
+                f"Local model server at {base_url} is not reachable ({e.reason}). "
+                "Start llama-server or Magnitude, or switch models in Settings."
+            )
+        raise RuntimeError(f"Could not connect to {base_url}: {e.reason}")
+
+
+# ---------------- v1.7.0 Token Speed & Cloud Savings Tracker ----------------
+
+CLOUD_INPUT_USD_PER_M = 3.0
+CLOUD_OUTPUT_USD_PER_M = 15.0
+_usage_lock = threading.Lock()
+_session_usage = {"input_tokens": 0, "output_tokens": 0, "gen_seconds": 0.0, "generations": 0, "last_tok_s": None, "last_at": None}
+_USAGE_KEYS = ("input_tokens", "output_tokens", "gen_seconds", "generations")
+
+
+def _capture_usage(stream_state: dict, ev) -> None:
+    """Record token usage reported by the model server (OpenAI 'usage' or Anthropic events)."""
+    try:
+        if not isinstance(ev, dict):
+            return
+        usage = ev.get("usage")
+        if isinstance(usage, dict):
+            pt = usage.get("prompt_tokens", usage.get("input_tokens"))
+            ct = usage.get("completion_tokens", usage.get("output_tokens"))
+            if isinstance(pt, (int, float)):
+                stream_state["usage_prompt"] = int(pt)
+            if isinstance(ct, (int, float)):
+                stream_state["usage_completion"] = int(ct)
+        msg = ev.get("message")
+        if ev.get("type") == "message_start" and isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+            pt = msg["usage"].get("input_tokens")
+            if isinstance(pt, (int, float)):
+                stream_state["usage_prompt"] = int(pt)
+        if ev.get("type") == "message_delta" and isinstance(usage, dict):
+            ct = usage.get("output_tokens")
+            if isinstance(ct, (int, float)):
+                stream_state["usage_completion"] = int(ct)
+        timings = ev.get("timings")
+        if isinstance(timings, dict) and isinstance(timings.get("predicted_per_second"), (int, float)):
+            stream_state["server_tok_s"] = float(timings["predicted_per_second"])
+    except Exception:
+        pass
+
+
+def estimate_tokens(text: str) -> int:
+    text = text or ""
+    if not text.strip():
+        return 0
+    return max(1, int(round(len(text) / 4.0)))
+
+
+def _new_gen_state() -> dict:
+    return {"reasoning": "", "t_start": time.time(), "first_token_at": None, "samples": []}
+
+
+def tracked_stream(model_row, system_prompt, history_msgs, native_calls=None, stream_state=None):
+    """Wrap stream_llm and record timing of every generated piece (content, reasoning, tool calls)."""
+    st = stream_state if stream_state is not None else {}
+    st.setdefault("t_start", time.time())
+    st.setdefault("samples", [])
+    seen_native = 0
+    seen_reason = len(st.get("reasoning") or "")
+    for delta in stream_llm(model_row, system_prompt, history_msgs, native_calls=native_calls, stream_state=st):
+        now = time.time()
+        if st.get("first_token_at") is None:
+            st["first_token_at"] = now
+        st["samples"].append((now, estimate_tokens(delta)))
+        yield delta
+    # Count reasoning / tool-call output that is not yielded as content.
+    extra = 0
+    reasoning_now = len(st.get("reasoning") or "")
+    if reasoning_now > seen_reason:
+        extra += estimate_tokens((st.get("reasoning") or "")[seen_reason:])
+    if native_calls:
+        for nc in native_calls[seen_native:]:
+            extra += estimate_tokens((nc.get("name") or "") + (nc.get("arguments") or ""))
+    if extra:
+        if st.get("first_token_at") is None:
+            st["first_token_at"] = time.time()
+        st["samples"].append((time.time(), extra))
+    st["t_end"] = time.time()
+
+
+def summarize_generation(st: dict, prompt_text: str = "") -> dict:
+    t_start = st.get("t_start") or time.time()
+    t_end = st.get("t_end") or time.time()
+    first = st.get("first_token_at")
+    samples = st.get("samples") or []
+    est_out = sum(n for _, n in samples)
+    out_tokens = st.get("usage_completion")
+    estimated = False
+    if not isinstance(out_tokens, int) or out_tokens <= 0:
+        out_tokens = est_out
+        estimated = True
+    in_tokens = st.get("usage_prompt")
+    if not isinstance(in_tokens, int) or in_tokens < 0:
+        in_tokens = estimate_tokens(prompt_text)
+    gen_seconds = t_end - (first or t_start)
+    if st.get("non_streaming") or gen_seconds < 0.05:
+        # Non-streaming replies (and tool-call-only turns) arrive all at once, so measure the whole request.
+        gen_seconds = t_end - t_start
+    gen_seconds = max(0.001, gen_seconds)
+    tok_s = out_tokens / gen_seconds if out_tokens else 0.0
+    if st.get("non_streaming") and isinstance(st.get("server_tok_s"), float):
+        tok_s = st["server_tok_s"]
+    # Peak tok/s: highest rate across ~1 second windows of streamed pieces.
+    peak = tok_s
+    if len(samples) > 1 and not st.get("non_streaming"):
+        scale = (out_tokens / est_out) if est_out else 1.0
+        for i in range(len(samples)):
+            acc = 0
+            for j in range(i, len(samples)):
+                acc += samples[j][1]
+                span = samples[j][0] - samples[i][0]
+                if span >= 1.0:
+                    peak = max(peak, acc * scale / span)
+                    break
+    ttft_ms = int(round(((first or t_end) - t_start) * 1000))
+    return {
+        "input_tokens": int(in_tokens or 0),
+        "output_tokens": int(out_tokens or 0),
+        "estimated": estimated,
+        "gen_seconds": round(gen_seconds, 3),
+        "tok_s": round(tok_s, 2),
+        "peak_tok_s": round(max(peak, tok_s), 2),
+        "ttft_ms": ttft_ms,
+    }
+
+
+def _load_all_time_usage() -> dict:
+    data = db.get_setting("usage_totals", {}) or {}
+    if not isinstance(data, dict):
+        data = {}
+    return {k: data.get(k, 0) or 0 for k in _USAGE_KEYS}
+
+
+def record_generation(summary: dict) -> None:
+    if not summary or not summary.get("output_tokens"):
+        return
+    with _usage_lock:
+        for store in (_session_usage,):
+            store["input_tokens"] += summary["input_tokens"]
+            store["output_tokens"] += summary["output_tokens"]
+            store["gen_seconds"] += summary["gen_seconds"]
+            store["generations"] += 1
+        _session_usage["last_tok_s"] = summary["tok_s"]
+        _session_usage["last_at"] = db.utc_now()
+        try:
+            total = _load_all_time_usage()
+            total["input_tokens"] += summary["input_tokens"]
+            total["output_tokens"] += summary["output_tokens"]
+            total["gen_seconds"] = round(float(total["gen_seconds"]) + summary["gen_seconds"], 3)
+            total["generations"] += 1
+            db.set_setting("usage_totals", total)
+        except Exception:
+            pass
+
+
+def _cloud_saved(inp, out) -> float:
+    return round(inp / 1_000_000.0 * CLOUD_INPUT_USD_PER_M + out / 1_000_000.0 * CLOUD_OUTPUT_USD_PER_M, 4)
+
+
+def _usage_view(d: dict) -> dict:
+    gens = int(d.get("generations") or 0)
+    secs = float(d.get("gen_seconds") or 0)
+    out = int(d.get("output_tokens") or 0)
+    inp = int(d.get("input_tokens") or 0)
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "total_tokens": inp + out,
+        "generations": gens,
+        "avg_tok_s": round(out / secs, 2) if secs > 0 and out else 0.0,
+        "saved_usd": _cloud_saved(inp, out),
+    }
+
+
+def get_usage_stats_with_last(summary: dict) -> dict:
+    data = get_usage_stats()
+    data["last"] = summary
+    if summary and summary.get("tok_s"):
+        data["last_tok_s"] = summary["tok_s"]
+    return data
+
+
+def get_usage_stats() -> dict:
+    with _usage_lock:
+        sess = dict(_session_usage)
+    return {
+        "ok": True,
+        "last_tok_s": sess.get("last_tok_s"),
+        "session": _usage_view(sess),
+        "all_time": _usage_view(_load_all_time_usage()),
+        "rates": {"input_usd_per_m": CLOUD_INPUT_USD_PER_M, "output_usd_per_m": CLOUD_OUTPUT_USD_PER_M},
+    }
+
+
+def reset_usage_stats(scope: str = "all") -> dict:
+    with _usage_lock:
+        for k in _USAGE_KEYS:
+            _session_usage[k] = 0 if k != "gen_seconds" else 0.0
+        _session_usage["last_tok_s"] = None
+        _session_usage["last_at"] = None
+    if scope != "session":
+        db.set_setting("usage_totals", {k: 0 for k in _USAGE_KEYS})
+    return get_usage_stats()
+
+
+# ---------------- v1.7.0 Benchmark My Rig ----------------
+
+BENCHMARK_PROMPTS = [
+    {"id": "quick_chat", "label": "Quick Chat",
+     "prompt": "In two or three friendly sentences, explain what a local AI model is."},
+    {"id": "reasoning", "label": "Reasoning",
+     "prompt": "A train leaves at 9:15 and arrives at 11:05. It stops twice for 6 minutes each. How many minutes is it actually moving? Explain your reasoning briefly."},
+    {"id": "code", "label": "Structured Output",
+     "prompt": "Write a Python function called top_words(text, n) that returns the n most common words in text as a list of (word, count) tuples. Return only a JSON object with keys \"language\" and \"code\"."},
+]
+
+
+def _hw_peaks(peaks: dict) -> dict:
+    try:
+        h = get_hardware_status()
+    except Exception:
+        return peaks
+    g = h.get("gpu") or {}
+    c = h.get("cpu") or {}
+    for key, val in (("gpu_temp_c", g.get("temp_c")), ("cpu_temp_c", c.get("temp_c")),
+                     ("vram_used_gb", g.get("vram_used_gb")), ("gpu_util_pct", g.get("util_pct"))):
+        if isinstance(val, (int, float)):
+            peaks[key] = val if peaks.get(key) is None else max(peaks[key], val)
+    if g.get("available"):
+        peaks["gpu_name"] = g.get("name")
+        peaks["vram_total_gb"] = g.get("vram_total_gb")
+    peaks["cpu_cores"] = c.get("cores")
+    return peaks
+
+
+def run_benchmark_prompt(model_row, prompt_id: str) -> dict:
+    spec = next((b for b in BENCHMARK_PROMPTS if b["id"] == prompt_id), None)
+    if not spec:
+        return {"ok": False, "error": "Unknown benchmark prompt."}
+    system_prompt = "You are a helpful assistant. Answer directly and clearly."
+    st = _new_gen_state()
+    peaks = {"gpu_temp_c": None, "cpu_temp_c": None, "vram_used_gb": None, "gpu_util_pct": None}
+    _hw_peaks(peaks)
+    stop = threading.Event()
+
+    def sampler():
+        while not stop.wait(1.0):
+            _hw_peaks(peaks)
+
+    th = threading.Thread(target=sampler, daemon=True)
+    th.start()
+    chunks = []
+    native = []
+    error = None
+    try:
+        # Benchmark runs without tools so it measures pure generation speed.
+        saved_schemas = None
+        for delta in tracked_stream(model_row, system_prompt, [{"role": "user", "content": spec["prompt"]}], native_calls=native, stream_state=st):
+            chunks.append(delta)
+    except Exception as e:
+        error = str(e)
+    finally:
+        stop.set()
+        th.join(timeout=2)
+    _hw_peaks(peaks)
+    summary = summarize_generation(st, spec["prompt"])
+    text = "".join(chunks)
+    if not error:
+        record_generation(summary)
+    return {
+        "ok": error is None and summary["output_tokens"] > 0,
+        "id": spec["id"],
+        "label": spec["label"],
+        "error": error if error else (None if summary["output_tokens"] > 0 else "The model returned no output."),
+        "ttft_ms": summary["ttft_ms"],
+        "tok_s": summary["tok_s"],
+        "peak_tok_s": summary["peak_tok_s"],
+        "output_tokens": summary["output_tokens"],
+        "input_tokens": summary["input_tokens"],
+        "gen_seconds": summary["gen_seconds"],
+        "estimated": summary["estimated"],
+        "preview": text.strip()[:240],
+        "hardware": peaks,
+        "model_name": model_row["name"],
+    }
+
+
+def call_llm_sync(model_row, system_prompt: str, prompt_text: str) -> str:
+    chunks = []
+    for ch in stream_llm(model_row, system_prompt, [{"role": "user", "content": prompt_text}]):
+        chunks.append(ch)
+    return "".join(chunks).strip()
+
+
+# ---------------- Routine Scheduler ----------------
+
+def run_routine_now(routine_id: str) -> dict:
+    conn = db.get_conn()
+    r = conn.execute("SELECT * FROM routines WHERE id = ?", (routine_id,)).fetchone()
+    if not r:
+        conn.close()
+        return {"ok": False, "error": "Routine not found"}
+    bot = conn.execute("SELECT * FROM bots WHERE id = ?", (r["bot_id"],)).fetchone()
+    model_id = r["model_id"] or (bot["default_model_id"] if bot else "local-llama")
+    model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+    if not bot or not model:
+        conn.close()
+        return {"ok": False, "error": "Routine bot or model not found"}
+
+    started = db.utc_now()
+    sys_prompt = build_system_prompt(conn, bot, tools_enabled=False)
+    conn.close()
+    with _activity_lock:
+        _active_routines[routine_id] = {"bot_id": bot["id"], "name": r["name"], "started_at": started}
+    set_activity(bot["id"], "thinking", f"Running routine: {r['name']}", restart_timer=True)
+
+    try:
+        output = call_llm_sync(model, sys_prompt, r["prompt"])
+        status = "ok"
+    except Exception as e:
+        output = f"Routine run failed: {e}"
+        status = "error"
+
+    finished = db.utc_now()
+    with _activity_lock:
+        _active_routines.pop(routine_id, None)
+    set_activity(bot["id"], "idle" if status == "ok" else "error", "Idle" if status == "ok" else "Routine failed",
+                 last_action=f"Routine {r['name']}: {status}")
+    run_id = db.new_id("run")
+    conn = db.get_conn()
+    conn.execute(
+        "INSERT INTO routine_runs (id, routine_id, status, output, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (run_id, routine_id, status, output, started, finished),
+    )
+    conn.execute("UPDATE routines SET last_run_at = ?, updated_at = ? WHERE id = ?", (finished, finished, routine_id))
+    conn.commit()
+    conn.close()
+    return {"ok": status == "ok", "run_id": run_id, "status": status, "output": output, "started_at": started, "finished_at": finished}
+
+
+def scheduler_loop():
+    while not _scheduler_stop.is_set():
+        try:
+            conn = db.get_conn()
+            routines = conn.execute("SELECT * FROM routines WHERE enabled = 1").fetchall()
+            conn.close()
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            now_local = datetime.now()
+            for r in routines:
+                due = False
+                last_str = r["last_run_at"]
+                if r["schedule_type"] == "interval":
+                    mins = max(1, int(r["interval_minutes"] or 60))
+                    ref_str = last_str or r["created_at"]
+                    ref_dt = datetime.strptime(ref_str, "%Y-%m-%dT%H:%M:%SZ")
+                    if (now_utc - ref_dt).total_seconds() >= mins * 60:
+                        due = True
+                elif r["schedule_type"] == "daily":
+                    target_hm = (r["daily_time"] or "09:00").strip()
+                    if now_local.strftime("%H:%M") == target_hm:
+                        if not last_str:
+                            due = True
+                        else:
+                            last_dt = datetime.strptime(last_str, "%Y-%m-%dT%H:%M:%SZ")
+                            if (now_utc - last_dt).total_seconds() > 120:
+                                due = True
+                if due:
+                    threading.Thread(target=run_routine_now, args=(r["id"],), daemon=True).start()
+        except Exception:
+            pass
+        _scheduler_stop.wait(30)
+
+
+# ---------------- @BotName Handoff Detection ----------------
+
+def detect_handoff_bot(conn, text: str, current_bot_id: str):
+    m = re.match(r"^@([A-Za-z0-9_&-]+)\b", (text or "").strip())
+    if not m:
+        return None
+    token = m.group(1).lower()
+    bots = conn.execute("SELECT * FROM bots").fetchall()
+    for b in bots:
+        bid = b["id"].lower()
+        bname = b["name"].lower()
+        first = bname.split()[0]
+        if token in (bid, bname, first) or (token == "seo" and "seo" in bid):
+            if b["id"] != current_bot_id:
+                return b
+    return None
+
+
+# ---------------- HTTP Handler ----------------
+
+# ---------------- v1.4: File upload + Save-to-Desktop ----------------
+
+UPLOAD_ALLOWED_EXTS = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".html", ".htm", ".css", ".js",
+    ".py", ".ps1", ".xml", ".yml", ".yaml", ".log", ".sql",
+    ".pdf", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+}
+UPLOAD_BINARY_EXTS = {".pdf", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+UPLOAD_MAX_BYTES = 15 * 1024 * 1024  # 15 MB
+_WIN_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+def _has_traversal(name: str) -> bool:
+    n = (name or "").replace("\\", "/")
+    return ".." in n or "/" in n or "\x00" in n or bool(re.match(r"^[a-zA-Z]:", n))
+
+
+def sanitize_filename(name: str, default_stem: str = "file") -> str:
+    """Return a safe bare filename (no directories). Caller must reject traversal separately."""
+    base = (name or "").replace("\\", "/").split("/")[-1]
+    base = re.sub(r'[<>:"|?*\x00-\x1f]', "", base)
+    base = re.sub(r"\s+", " ", base).strip().strip(".")
+    if not base:
+        base = default_stem
+    stem = base.split(".")[0].lower()
+    if stem in _WIN_RESERVED:
+        base = "_" + base
+    if len(base) > 120:
+        root, ext = os.path.splitext(base)
+        base = root[: 120 - len(ext)] + ext
+    return base
+
+
+def _unique_path(folder: Path, filename: str) -> Path:
+    root, ext = os.path.splitext(filename)
+    cand = folder / filename
+    i = 2
+    while cand.exists():
+        cand = folder / f"{root}-{i}{ext}"
+        i += 1
+    return cand
+
+
+def save_upload(filename: str, data: bytes):
+    """Validate and save an uploaded text/data file into workspace/uploads/. Returns (result, status)."""
+    raw_name = (filename or "").strip()
+    if not raw_name:
+        return {"ok": False, "error": "Missing filename."}, 400
+    if _has_traversal(raw_name):
+        return {"ok": False, "error": "Blocked: filename must not contain folders or '..'.", "blocked": True}, 400
+    safe = sanitize_filename(raw_name, "upload")
+    ext = os.path.splitext(safe)[1].lower()
+    if ext not in UPLOAD_ALLOWED_EXTS:
+        return {"ok": False, "error": f"Blocked: file type '{ext or '(none)'}' is not allowed. Allowed: " + ", ".join(sorted(UPLOAD_ALLOWED_EXTS)), "blocked": True}, 400
+    if any(frag in safe.lower() for frag in (".env", "credential", "secret", "id_rsa")):
+        return {"ok": False, "error": "Blocked: sensitive filenames are not allowed.", "blocked": True}, 400
+    if len(data) > UPLOAD_MAX_BYTES:
+        return {"ok": False, "error": "File is larger than the 15 MB limit."}, 413
+    if ext not in UPLOAD_BINARY_EXTS and b"\x00" in data[:8192]:
+        return {"ok": False, "error": "Blocked: binary file type is not in the allowed list.", "blocked": True}, 400
+    staging_tools.init_staging_dirs()
+    up_dir = staging_tools.WORKSPACE_DIR / "uploads"
+    up_dir.mkdir(parents=True, exist_ok=True)
+    target = _unique_path(up_dir, safe)
+    target.write_bytes(data)
+    try:
+        extracted = browser_tools.extract_file_text(target.name, data, max_chars=12000)
+    except Exception as e:
+        extracted = f"(Saved file, preview unavailable: {e})"
+    preview = (extracted or "")[:600]
+    return {
+        "ok": True,
+        "relative_path": "uploads/" + target.name,
+        "filename": target.name,
+        "size_bytes": len(data),
+        "preview": preview,
+        "extracted_text": extracted[:6000],
+    }, 200
+
+
+def desktop_dir() -> Path:
+    override = (os.environ.get("BOT_STUDIO_DESKTOP_DIR") or "").strip()
+    if override:
+        return Path(override)
+    home = Path(os.path.expanduser("~"))
+    desk = home / "Desktop"
+    if not desk.is_dir() and os.name == "nt":
+        one = Path(os.environ.get("OneDrive", "")) / "Desktop" if os.environ.get("OneDrive") else None
+        if one and one.is_dir():
+            return one
+    return desk
+
+
+def export_to_desktop(content, title, fmt):
+    if not isinstance(content, str) or not content.strip():
+        return {"ok": False, "error": "Nothing to save."}, 400
+    title = str(title or "").strip() or "bot-reply"
+    if _has_traversal(title):
+        return {"ok": False, "error": "Blocked: title must not contain folders or '..'.", "blocked": True}, 400
+    fmt = str(fmt or "md").strip().lower().lstrip(".")
+    if fmt not in ("md", "txt"):
+        return {"ok": False, "error": "Format must be md or txt."}, 400
+    stem = sanitize_filename(title, "bot-reply")
+    stem = os.path.splitext(stem)[0] if os.path.splitext(stem)[1].lower() in (".md", ".txt") else stem
+    stem = re.sub(r"[^A-Za-z0-9 _.-]+", "", stem).strip().strip(".") or "bot-reply"
+    stem = stem.replace(" ", "-")[:60]
+    desk = desktop_dir()
+    desk.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = _unique_path(desk, f"{stem}-{stamp}.{fmt}")
+    if target.resolve().parent != desk.resolve():
+        return {"ok": False, "error": "Blocked: path escapes Desktop.", "blocked": True}, 400
+    target.write_text(content, encoding="utf-8")
+    return {"ok": True, "filename": target.name, "path": str(target), "size_bytes": target.stat().st_size}, 200
+
+
+def parse_multipart_file(body: bytes, content_type: str):
+    """Minimal multipart/form-data parser. Returns (filename, data) for the first file part."""
+    m = re.search(r'boundary="?([^";]+)"?', content_type or "")
+    if not m:
+        return None, None
+    boundary = ("--" + m.group(1)).encode("utf-8")
+    for part in body.split(boundary):
+        if not part or part in (b"--", b"--\r\n"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        head, sep, payload = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        headers = head.decode("utf-8", errors="replace")
+        fm = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]*)"?', headers, re.I)
+        if fm and "filename" in headers.lower():
+            fname = fm.group(1)
+            if "filename*" in headers.lower():
+                fname = urllib.parse.unquote(fname)
+            return fname, payload
+    return None, None
+
+
+class BotStudioHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def handle_upload(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return self.send_json({"ok": False, "error": "Empty upload."}, 400)
+        if length > UPLOAD_MAX_BYTES + 64 * 1024:
+            return self.send_json({"ok": False, "error": "File is larger than the 10 MB limit."}, 413)
+        body = self.rfile.read(length)
+        ctype = self.headers.get("Content-Type", "") or ""
+        if ctype.lower().startswith("multipart/form-data"):
+            filename, data = parse_multipart_file(body, ctype)
+            if filename is None:
+                return self.send_json({"ok": False, "error": "No file found in upload."}, 400)
+        else:
+            filename = urllib.parse.unquote(self.headers.get("X-Filename", "") or "")
+            data = body
+        res, code = save_upload(filename, data or b"")
+        return self.send_json(res, code)
+
+    def serve_preview(self, req_path: str):
+        # /preview/<project> -> redirect to /preview/<project>/
+        m_root = re.match(r"^/preview/([^/]+)$", req_path)
+        if m_root:
+            slug, err = staging_tools.validate_project_slug(m_root.group(1))
+            if err:
+                return self.send_error(403, err)
+            self.send_response(302)
+            self.send_header("Location", f"/preview/{slug}/")
+            self.end_headers()
+            return
+        m = re.match(r"^/preview/([^/]+)/(.*)$", req_path)
+        if not m:
+            projects = staging_tools.list_staging_projects(host="localhost", port=PORT)
+            items = "".join(
+                f'<li><a href="/preview/{html.escape(p["project"])}/">{html.escape(p["project"])}</a> ({p["file_count"]} files)</li>'
+                for p in projects
+            ) or "<li>No staging projects yet.</li>"
+            page = f"<!doctype html><html><head><meta charset='utf-8'><title>Local Staging Previews</title></head><body style='font-family:system-ui;padding:24px'><h2>Local Staging Previews</h2><ul>{items}</ul></body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
+        slug, err = staging_tools.validate_project_slug(m.group(1))
+        if err:
+            return self.send_error(403, err)
+        proj_dir = (staging_tools.STAGING_DIR / slug).resolve()
+        if not proj_dir.exists() or not proj_dir.is_dir():
+            return self.send_error(404, f"Staging project '{slug}' not found")
+        sub = urllib.parse.unquote(m.group(2) or "").lstrip("/")
+        if not sub or sub.endswith("/"):
+            sub = sub + "index.html"
+        target, perr = staging_tools._safe_resolve(proj_dir, sub)
+        if perr:
+            return self.send_error(403, perr)
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.exists() or not target.is_file():
+            return self.send_error(404, "Preview file not found")
+        ctype, _ = mimetypes.guess_type(str(target))
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def serve_static(self, rel_path: str):
+        if rel_path in ("", "/"):
+            rel_path = "index.html"
+        rel_path = rel_path.lstrip("/")
+        target = (STATIC_DIR / rel_path).resolve()
+        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.exists() or not target.is_file():
+            self.send_json({"error": "Not found"}, 404)
+            return
+        mime, _ = mimetypes.guess_type(str(target))
+        data = target.read_bytes()
+        self.send_response(200)
+        ct = mime or "application/octet-stream"
+        if ct.startswith("text/") or ct == "application/javascript":
+            ct += "; charset=utf-8"
+        self.send_header("Content-Type", ct)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/preview" or path.startswith("/preview/"):
+            return self.serve_preview(path)
+
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if not path.startswith("/api/"):
+            return self.serve_static(path)
+
+        conn = db.get_conn()
+        try:
+            if path == "/api/workspace/files":
+                return self.send_json({"ok": True, "files": staging_tools.list_workspace_files_json()})
+
+            if path == "/api/workspace/download":
+                rel = (qs.get("path", [""])[0] or "").strip()
+                target, err = staging_tools._safe_resolve(staging_tools.WORKSPACE_DIR, rel)
+                if err:
+                    return self.send_json({"ok": False, "error": err}, 400)
+                if not target.exists() or not target.is_file():
+                    return self.send_json({"ok": False, "error": "File not found"}, 404)
+                raw = target.read_bytes()
+                ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path == "/api/thinking":
+                return self.send_json({"ok": True, "mode": load_thinking_mode(), "modes": list(THINKING_MODES)})
+
+            if path == "/api/health":
+                bots_cnt = conn.execute("SELECT COUNT(*) FROM bots").fetchone()[0]
+                know_cnt = conn.execute("SELECT COUNT(*) FROM knowledge").fetchone()[0]
+                tasks_open = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'open'").fetchone()[0]
+                local_srv = check_local_srv_status()
+                return self.send_json({
+                    "ok": True,
+                    "app": "Local Bot Studio",
+                    "version": APP_VERSION,
+                    "bots_count": bots_cnt,
+                    "knowledge_count": know_cnt,
+                    "open_tasks": tasks_open,
+                    "local_srv": local_srv,
+                })
+
+            if path == "/api/local-server/status":
+                return self.send_json(check_local_srv_status())
+
+            if path == "/api/local-server/models":
+                st = check_local_srv_status()
+                return self.send_json({
+                    "ok": True,
+                    "port": st["port"],
+                    "online": st["online"],
+                    "active_variant": st["active_variant"],
+                    "active_gguf": st["active_gguf"],
+                    "active_label": st["active_label"],
+                    "batch_job_running": st["batch_job_running"],
+                    "local_ggufs": st["local_ggufs"],
+                    "cloud_config": get_cloud_config_masked(),
+                })
+
+            if path == "/api/cloud-config":
+                return self.send_json({"ok": True, "cloud_config": get_cloud_config_masked()})
+
+            if path == "/api/activity":
+                conn.close()
+                return self.send_json(get_activity_snapshot())
+
+            if path == "/api/gpu":
+                return self.send_json(get_gpu_status())
+
+            if path == "/api/hardware":
+                return self.send_json(get_hardware_status())
+
+            if path == "/api/usage":
+                return self.send_json(get_usage_stats())
+
+            if path == "/api/integrations/status":
+                wp_cfg = db.get_setting("wpstaging_staging", {}) or {}
+                wp_pwd = str(wp_cfg.get("app_password") or "")
+                wp_masked = {
+                    "configured": bool(wp_cfg.get("staging_url")),
+                    "staging_url": str(wp_cfg.get("staging_url") or ""),
+                    "username": str(wp_cfg.get("username") or ""),
+                    "has_password": bool(wp_pwd),
+                    "password_hint": db.mask_key(wp_pwd) if wp_pwd else "",
+                    "safety_note": "Staging-only URLs enforced; WordPress Replace and DELETE endpoints are hard-blocked.",
+                }
+                return self.send_json({
+                    "ok": True,
+                    "hostinger": staging_tools.get_hostinger_status(),
+                    "wpstaging": wp_masked,
+                    "staging_dir": str(staging_tools.STAGING_DIR),
+                    "workspace_dir": str(staging_tools.WORKSPACE_DIR),
+                    "projects": staging_tools.list_staging_projects(host="localhost", port=PORT),
+                })
+
+            if path == "/api/staging/projects":
+                return self.send_json({
+                    "ok": True,
+                    "staging_dir": str(staging_tools.STAGING_DIR),
+                    "projects": staging_tools.list_staging_projects(host="localhost", port=PORT),
+                })
+
+            if path == "/api/bots":
+                rows = conn.execute("SELECT * FROM bots ORDER BY sort_order ASC, created_at ASC").fetchall()
+                return self.send_json({"bots": [dict(r) for r in rows]})
+
+            if path == "/api/models":
+                rows = conn.execute("SELECT * FROM models ORDER BY is_local DESC, created_at ASC").fetchall()
+                return self.send_json({"models": [db.serialize_model(r) for r in rows]})
+
+            if path == "/api/knowledge":
+                rows = conn.execute("SELECT * FROM knowledge ORDER BY category, title").fetchall()
+                return self.send_json({"items": [dict(r) for r in rows]})
+
+            if path == "/api/memories":
+                scope = (qs.get("scope") or [""])[0]
+                bot_id = (qs.get("bot_id") or [""])[0]
+                if scope == "shared":
+                    rows = conn.execute("SELECT * FROM memories WHERE scope = 'shared' ORDER BY updated_at DESC").fetchall()
+                elif scope == "bot" and bot_id:
+                    rows = conn.execute("SELECT * FROM memories WHERE scope = 'bot' AND bot_id = ? ORDER BY updated_at DESC", (bot_id,)).fetchall()
+                else:
+                    rows = conn.execute("SELECT * FROM memories ORDER BY updated_at DESC").fetchall()
+                return self.send_json({"memories": [dict(r) for r in rows]})
+
+            if path == "/api/chats":
+                bot_id = (qs.get("bot_id") or [""])[0]
+                q = (qs.get("q") or [""])[0].strip()
+                include_archived = (qs.get("include_archived") or ["0"])[0] in ("1", "true", "yes")
+                only_archived = (qs.get("archived") or [""])[0] in ("1", "true", "yes")
+                sql = "SELECT * FROM chats WHERE 1=1"
+                params = []
+                if bot_id:
+                    sql += " AND bot_id = ?"
+                    params.append(bot_id)
+                if only_archived:
+                    sql += " AND COALESCE(archived, 0) = 1"
+                elif not include_archived:
+                    sql += " AND COALESCE(archived, 0) = 0"
+                if q:
+                    like = f"%{q}%"
+                    sql += " AND (title LIKE ? OR id IN (SELECT chat_id FROM messages WHERE content LIKE ?))"
+                    params.extend([like, like])
+                sql += " ORDER BY updated_at DESC"
+                rows = conn.execute(sql, params).fetchall()
+                if bot_id:
+                    arch_cnt = conn.execute("SELECT COUNT(*) FROM chats WHERE bot_id = ? AND COALESCE(archived, 0) = 1", (bot_id,)).fetchone()[0]
+                else:
+                    arch_cnt = conn.execute("SELECT COUNT(*) FROM chats WHERE COALESCE(archived, 0) = 1").fetchone()[0]
+                return self.send_json({"chats": [dict(r) for r in rows], "archived_count": arch_cnt})
+
+            m = re.match(r"^/api/chats/([^/]+)$", path)
+            if m:
+                chat_id = m.group(1)
+                chat_row = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+                if not chat_row:
+                    return self.send_json({"error": "Chat not found"}, 404)
+                msgs = conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC", (chat_id,)).fetchall()
+                return self.send_json({"chat": dict(chat_row), "messages": [dict(r) for r in msgs]})
+
+            m = re.match(r"^/api/chats/([^/]+)/messages$", path)
+            if m:
+                chat_id = m.group(1)
+                msgs = conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC", (chat_id,)).fetchall()
+                approvals = conn.execute("SELECT * FROM tool_approvals WHERE chat_id = ? ORDER BY created_at ASC", (chat_id,)).fetchall()
+                return self.send_json({"messages": [dict(r) for r in msgs], "approvals": [dict(r) for r in approvals]})
+
+            if path == "/api/approvals":
+                chat_id = (qs.get("chat_id") or [""])[0]
+                if chat_id:
+                    rows = conn.execute("SELECT * FROM tool_approvals WHERE chat_id = ? ORDER BY created_at DESC", (chat_id,)).fetchall()
+                else:
+                    rows = conn.execute("SELECT * FROM tool_approvals ORDER BY created_at DESC LIMIT 50").fetchall()
+                return self.send_json({"approvals": [dict(r) for r in rows]})
+
+            if path == "/api/routines":
+                rows = conn.execute("SELECT * FROM routines ORDER BY created_at DESC").fetchall()
+                return self.send_json({"routines": [dict(r) for r in rows]})
+
+            m = re.match(r"^/api/routines/([^/]+)/runs$", path)
+            if m:
+                rid = m.group(1)
+                rows = conn.execute("SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY started_at DESC LIMIT 25", (rid,)).fetchall()
+                return self.send_json({"runs": [dict(r) for r in rows]})
+
+            if path == "/api/tasks":
+                bot_id = (qs.get("bot_id") or [""])[0]
+                status = (qs.get("status") or [""])[0]
+                sql = "SELECT * FROM tasks WHERE 1=1"
+                params = []
+                if bot_id:
+                    sql += " AND bot_id = ?"
+                    params.append(bot_id)
+                if status in ("open", "done"):
+                    sql += " AND status = ?"
+                    params.append(status)
+                sql += " ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END, CASE WHEN priority='high' THEN 0 ELSE 1 END, created_at DESC"
+                rows = conn.execute(sql, params).fetchall()
+                return self.send_json({"tasks": [dict(r) for r in rows]})
+
+            return self.send_json({"error": "Unknown endpoint"}, 404)
+        finally:
+            conn.close()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        m = re.match(r"^/api/chats/([^/]+)/stream$", path)
+        if m:
+            return self.handle_chat_stream(m.group(1))
+
+        if path == "/api/usage/reset":
+            try:
+                body = self.read_json()
+            except Exception:
+                body = {}
+            return self.send_json(reset_usage_stats(str((body or {}).get("scope") or "all")))
+
+        if path == "/api/benchmark/run":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            conn = db.get_conn()
+            try:
+                model_id = str(body.get("model_id") or "local-llama").strip()
+                model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+                if not model:
+                    model = conn.execute("SELECT * FROM models WHERE id = 'local-llama'").fetchone()
+            finally:
+                conn.close()
+            if not model:
+                return self.send_json({"ok": False, "error": "No model configured."})
+            return self.send_json(run_benchmark_prompt(model, str(body.get("prompt_id") or "")))
+
+        if path == "/api/upload":
+            return self.handle_upload()
+        if path == "/api/workspace/copy-desktop":
+            body = self.read_json()
+            rel = str(body.get("rel_path") or body.get("path") or "").strip()
+            ok_c, msg_c, dest = staging_tools.copy_workspace_to_desktop(rel, desktop_dir())
+            return self.send_json({"ok": ok_c, "message": msg_c, "path": dest}, 200 if ok_c else 400)
+
+        if path == "/api/thinking":
+            body = self.read_json()
+            mode = save_thinking_mode(body.get("mode") or body.get("reasoning_effort"))
+            return self.send_json({"ok": True, "mode": mode})
+
+        if path == "/api/export-desktop":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            res, code = export_to_desktop(body.get("content"), body.get("title"), body.get("format"))
+            return self.send_json(res, code)
+
+        if path == "/api/local-server/start":
+            try:
+                body = self.read_json()
+            except Exception:
+                body = {}
+            return self.send_json(start_local_srv_server(variant=body.get("variant")))
+        if path == "/api/local-server/stop":
+            res = stop_local_srv_server()
+            return self.send_json(res, 409 if res.get("blocked") else 200)
+        if path == "/api/local-server/switch":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"error": "Invalid JSON"}, 400)
+            res = switch_local_srv_model(str(body.get("variant") or body.get("filename") or ""))
+            status_code = 409 if res.get("blocked") else (200 if res.get("ok") else 400)
+            return self.send_json(res, status_code)
+        if path == "/api/cloud-config":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"error": "Invalid JSON"}, 400)
+            return self.send_json({"ok": True, "cloud_config": save_cloud_config(body)})
+        if path == "/api/integrations/hostinger/test":
+            raw = staging_tools.hostinger_list_staging()
+            ok = not raw.startswith("Error:")
+            parsed_data = None
+            try:
+                parsed_data = json.loads(raw)
+            except Exception:
+                pass
+            return self.send_json({
+                "ok": ok,
+                "status": staging_tools.get_hostinger_status(),
+                "result": parsed_data if parsed_data is not None else raw,
+            }, 200 if ok else 502)
+
+        if path == "/api/integrations/wpstaging":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"error": "Invalid JSON"}, 400)
+            url = (body.get("staging_url") or "").strip()
+            username = (body.get("username") or "").strip()
+            app_password = (body.get("app_password") or "").strip()
+            if url:
+                ok_u, norm_or_err = staging_tools.is_wpstaging_staging_url(url)
+                if not ok_u:
+                    return self.send_json({"error": norm_or_err, "blocked": True}, 400)
+                url = norm_or_err
+            prev = db.get_setting("wpstaging_staging", {}) or {}
+            if not app_password and not body.get("clear_password"):
+                app_password = str(prev.get("app_password") or "")
+            db.set_setting("wpstaging_staging", {
+                "staging_url": url,
+                "username": username,
+                "app_password": app_password,
+            })
+            return self.send_json({
+                "ok": True,
+                "wpstaging": {
+                    "configured": bool(url),
+                    "staging_url": url,
+                    "username": username,
+                    "has_password": bool(app_password),
+                    "password_hint": db.mask_key(app_password) if app_password else "",
+                },
+            })
+
+        if path == "/api/integrations/wpstaging/test":
+            cfg = db.get_setting("wpstaging_staging", {}) or {}
+            res = staging_tools.test_wpstaging_staging(cfg, check_public_url)
+            return self.send_json(res, 200 if res.get("ok") else 400)
+
+        if path == "/api/audit":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"error": "Invalid JSON"}, 400)
+            url = (body.get("url") or "").strip()
+            out = staging_tools.audit_url(url, check_public_url, _SafeRedirectHandler, WEB_UA)
+            if out.startswith("Blocked:") or out.startswith("Error"):
+                return self.send_json({"ok": False, "error": out}, 400)
+            try:
+                return self.send_json({"ok": True, "audit": json.loads(out)})
+            except Exception:
+                return self.send_json({"ok": True, "raw": out})
+
+        if path == "/api/check-writing":
+            try:
+                b = self.read_json()
+            except Exception:
+                return self.send_json({"error": "Invalid JSON"}, 400)
+            return self.send_json(check_writing_quality(str(b.get("text", ""))))
+
+        try:
+            body = self.read_json()
+        except Exception:
+            return self.send_json({"error": "Invalid JSON body"}, 400)
+
+        conn = db.get_conn()
+        now = db.utc_now()
+        try:
+            if path == "/api/bots":
+                name = (body.get("name") or "").strip()
+                if not name:
+                    return self.send_json({"error": "Bot name is required"}, 400)
+                bid = db.new_id("bot")
+                def_m = (body.get("default_model_id") or "local-llama").strip()
+                conn.execute(
+                    "INSERT INTO bots (id, name, role, emoji, color, system_prompt, default_model_id, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 100, ?, ?)",
+                    (bid, name, (body.get("role") or "Specialist").strip(), (body.get("emoji") or "🤖").strip(), (body.get("color") or "#3b82f6").strip(), (body.get("system_prompt") or db.TEAM_STYLE_RULES).strip(), def_m, now, now),
+                )
+                cid = db.new_id("chat")
+                conn.execute(
+                    "INSERT INTO chats (id, bot_id, title, model_id, tools_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+                    (cid, bid, f"{name} · Main", def_m, now, now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM bots WHERE id = ?", (bid,)).fetchone()
+                return self.send_json({"bot": dict(row)}, 201)
+
+            if path == "/api/models":
+                name = (body.get("name") or "").strip()
+                base_url = (body.get("base_url") or "").strip()
+                model_id = (body.get("model_id") or "").strip()
+                if not name or not base_url or not model_id:
+                    return self.send_json({"error": "name, base_url, and model_id are required"}, 400)
+                mid = db.new_id("model")
+                conn.execute(
+                    "INSERT INTO models (id, name, provider, base_url, model_id, api_key, is_local, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (mid, name, (body.get("provider") or "openai_compat").strip(), base_url, model_id, (body.get("api_key") or "").strip(), 1 if body.get("is_local", True) else 0, (body.get("notes") or "").strip(), now, now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM models WHERE id = ?", (mid,)).fetchone()
+                return self.send_json({"model": db.serialize_model(row)}, 201)
+
+            m = re.match(r"^/api/models/([^/]+)/test$", path)
+            if m:
+                row = conn.execute("SELECT * FROM models WHERE id = ?", (m.group(1),)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Model not found"}, 404)
+                return self.send_json(test_model_connection(row))
+
+            if path == "/api/knowledge":
+                title = (body.get("title") or "").strip()
+                content = (body.get("content") or "").strip()
+                if not title or not content:
+                    return self.send_json({"error": "title and content are required"}, 400)
+                kid = db.new_id("k")
+                conn.execute(
+                    "INSERT INTO knowledge (id, category, title, content, enabled, updated_at) VALUES (?, ?, ?, ?, 1, ?)",
+                    (kid, (body.get("category") or "General").strip(), title, content, now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM knowledge WHERE id = ?", (kid,)).fetchone()
+                sync_knowledge_json()
+                return self.send_json({"item": dict(row)}, 201)
+
+            if path == "/api/memories":
+                content = (body.get("content") or "").strip()
+                scope = body.get("scope") if body.get("scope") in ("shared", "bot") else "shared"
+                bot_id = body.get("bot_id") if scope == "bot" else None
+                if not content:
+                    return self.send_json({"error": "content is required"}, 400)
+                mem_id = db.new_id("mem")
+                conn.execute(
+                    "INSERT INTO memories (id, scope, bot_id, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (mem_id, scope, bot_id, content, now, now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+                return self.send_json({"memory": dict(row)}, 201)
+
+            if path == "/api/chats":
+                bot_id = (body.get("bot_id") or "").strip()
+                bot = conn.execute("SELECT * FROM bots WHERE id = ?", (bot_id,)).fetchone()
+                if not bot:
+                    return self.send_json({"error": "Bot not found"}, 404)
+                cid = db.new_id("chat")
+                title = (body.get("title") or f"{bot['name']} · {datetime.now().strftime('%b %d %H:%M')}").strip()
+                model_id = (body.get("model_id") or bot["default_model_id"] or "local-llama").strip()
+                conn.execute(
+                    "INSERT INTO chats (id, bot_id, title, model_id, tools_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (cid, bot_id, title, model_id, 0 if body.get("tools_enabled") is False else 1, now, now),
+                )
+                conn.commit()
+                db.sync_chat_json(conn, cid)
+                row = conn.execute("SELECT * FROM chats WHERE id = ?", (cid,)).fetchone()
+                return self.send_json({"chat": dict(row)}, 201)
+
+            m = re.match(r"^/api/chats/([^/]+)/archive$", path)
+            if m:
+                cid = m.group(1)
+                row = conn.execute("SELECT * FROM chats WHERE id = ?", (cid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Chat not found"}, 404)
+                arch_val = 1 if body.get("archived", True) else 0
+                conn.execute("UPDATE chats SET archived=?, updated_at=? WHERE id=?", (arch_val, now, cid))
+                conn.commit()
+                db.sync_chat_json(conn, cid)
+                updated = conn.execute("SELECT * FROM chats WHERE id = ?", (cid,)).fetchone()
+                return self.send_json({"ok": True, "chat": dict(updated)})
+
+            if path == "/api/approvals":
+                chat_id = (body.get("chat_id") or "").strip()
+                bot_id = (body.get("bot_id") or "").strip()
+                tool_name = (body.get("tool_name") or "").strip()
+                args = body.get("args") or {}
+                if tool_name not in ("write_file", "run_command", "hostinger_upload_staging"):
+                    return self.send_json({"error": "Only write_file, run_command, and hostinger_upload_staging use approvals"}, 400)
+                if tool_name == "run_command":
+                    blocked = is_dangerous_command(str(args.get("command", "")))
+                    if blocked:
+                        return self.send_json({"error": blocked, "blocked": True}, 400)
+                if tool_name == "hostinger_upload_staging":
+                    ok_v, info_or_err = staging_tools.validate_hostinger_upload_args(args)
+                    if not ok_v:
+                        return self.send_json({"error": info_or_err, "blocked": True}, 400)
+                    args = info_or_err
+                aid = db.new_id("apr")
+                conn.execute(
+                    "INSERT INTO tool_approvals (id, chat_id, bot_id, tool_name, args_json, status, result_text, created_at) VALUES (?, ?, ?, ?, ?, 'pending', '', ?)",
+                    (aid, chat_id, bot_id, tool_name, json.dumps(args), now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone()
+                return self.send_json({"approval": dict(row)}, 201)
+
+            m = re.match(r"^/api/approvals/([^/]+)/(approve|deny)$", path)
+            if m:
+                aid, action = m.group(1), m.group(2)
+                row = conn.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Approval not found"}, 404)
+                if row["status"] != "pending":
+                    return self.send_json({"error": f"Approval already {row['status']}", "approval": dict(row)}, 400)
+                if action == "deny":
+                    conn.execute("UPDATE tool_approvals SET status = 'denied', result_text = 'Denied by user.', resolved_at = ? WHERE id = ?", (now, aid))
+                    conn.commit()
+                    updated = conn.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone()
+                    return self.send_json({"approval": dict(updated)})
+                args = json.loads(row["args_json"])
+                ok, result_text = execute_approved_tool(row["tool_name"], args)
+                new_status = "approved" if ok else "failed"
+                conn.execute("UPDATE tool_approvals SET status = ?, result_text = ?, resolved_at = ? WHERE id = ?", (new_status, result_text, now, aid))
+                if row["chat_id"]:
+                    msg_id = db.new_id("msg")
+                    note = f"**Tool {row['tool_name']} ({new_status}):**\n```\n{result_text}\n```"
+                    conn.execute(
+                        "INSERT INTO messages (id, chat_id, role, sender_name, sender_bot_id, content, model_used, created_at) VALUES (?, ?, 'assistant', 'Local Tool', ?, ?, 'tool', ?)",
+                        (msg_id, row["chat_id"], row["bot_id"], note, now),
+                    )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone()
+                return self.send_json({"approval": dict(updated)})
+
+            if path == "/api/routines":
+                name = (body.get("name") or "").strip()
+                bot_id = (body.get("bot_id") or "").strip()
+                prompt = (body.get("prompt") or "").strip()
+                if not name or not bot_id or not prompt:
+                    return self.send_json({"error": "name, bot_id, and prompt are required"}, 400)
+                rid = db.new_id("rtn")
+                conn.execute(
+                    "INSERT INTO routines (id, name, bot_id, model_id, prompt, schedule_type, interval_minutes, daily_time, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (rid, name, bot_id, body.get("model_id") or None, prompt, body.get("schedule_type") if body.get("schedule_type") in ("interval", "daily") else "interval", max(1, int(body.get("interval_minutes") or 60)), (body.get("daily_time") or "09:00").strip(), 1 if body.get("enabled", True) else 0, now, now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM routines WHERE id = ?", (rid,)).fetchone()
+                return self.send_json({"routine": dict(row)}, 201)
+
+            m = re.match(r"^/api/routines/([^/]+)/run$", path)
+            if m:
+                conn.close()
+                result = run_routine_now(m.group(1))
+                return self.send_json(result, 200 if "error" not in result else 404)
+
+            if path == "/api/tasks":
+                title = (body.get("title") or "").strip()
+                bot_id = (body.get("bot_id") or "general-assistant").strip()
+                if not title:
+                    return self.send_json({"error": "Task title is required"}, 400)
+                tid = db.new_id("tsk")
+                priority = body.get("priority") if body.get("priority") in ("normal", "high") else "normal"
+                conn.execute(
+                    "INSERT INTO tasks (id, bot_id, title, notes, priority, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                    (tid, bot_id, title, (body.get("notes") or "").strip(), priority, now),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                return self.send_json({"task": dict(row)}, 201)
+
+            return self.send_json({"error": "Unknown endpoint"}, 404)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def do_PUT(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            body = self.read_json()
+        except Exception:
+            return self.send_json({"error": "Invalid JSON body"}, 400)
+
+        conn = db.get_conn()
+        now = db.utc_now()
+        try:
+            m = re.match(r"^/api/bots/([^/]+)$", path)
+            if m:
+                bid = m.group(1)
+                row = conn.execute("SELECT * FROM bots WHERE id = ?", (bid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Bot not found"}, 404)
+                conn.execute(
+                    "UPDATE bots SET name=?, role=?, emoji=?, color=?, system_prompt=?, default_model_id=?, updated_at=? WHERE id=?",
+                    (
+                        (body.get("name") if body.get("name") is not None else row["name"]).strip(),
+                        (body.get("role") if body.get("role") is not None else row["role"]).strip(),
+                        (body.get("emoji") if body.get("emoji") is not None else row["emoji"]).strip(),
+                        (body.get("color") if body.get("color") is not None else row["color"]).strip(),
+                        (body.get("system_prompt") if body.get("system_prompt") is not None else row["system_prompt"]).strip(),
+                        (body.get("default_model_id") if body.get("default_model_id") is not None else row["default_model_id"]).strip(),
+                        now, bid,
+                    ),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM bots WHERE id = ?", (bid,)).fetchone()
+                return self.send_json({"bot": dict(updated)})
+
+            m = re.match(r"^/api/models/([^/]+)$", path)
+            if m:
+                mid = m.group(1)
+                row = conn.execute("SELECT * FROM models WHERE id = ?", (mid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Model not found"}, 404)
+                new_key = row["api_key"]
+                if "api_key" in body and body["api_key"] is not None:
+                    if body["api_key"] != "" or body.get("clear_key"):
+                        new_key = str(body["api_key"]).strip()
+                conn.execute(
+                    "UPDATE models SET name=?, provider=?, base_url=?, model_id=?, api_key=?, is_local=?, notes=?, updated_at=? WHERE id=?",
+                    (
+                        (body.get("name") if body.get("name") is not None else row["name"]).strip(),
+                        (body.get("provider") if body.get("provider") is not None else row["provider"]).strip(),
+                        (body.get("base_url") if body.get("base_url") is not None else row["base_url"]).strip(),
+                        (body.get("model_id") if body.get("model_id") is not None else row["model_id"]).strip(),
+                        new_key,
+                        1 if body.get("is_local", bool(row["is_local"])) else 0,
+                        (body.get("notes") if body.get("notes") is not None else row["notes"]).strip(),
+                        now, mid,
+                    ),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM models WHERE id = ?", (mid,)).fetchone()
+                return self.send_json({"model": db.serialize_model(updated)})
+
+            m = re.match(r"^/api/knowledge/([^/]+)$", path)
+            if m:
+                kid = m.group(1)
+                row = conn.execute("SELECT * FROM knowledge WHERE id = ?", (kid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Knowledge item not found"}, 404)
+                conn.execute(
+                    "UPDATE knowledge SET category=?, title=?, content=?, enabled=?, updated_at=? WHERE id=?",
+                    (
+                        (body.get("category") if body.get("category") is not None else row["category"]).strip(),
+                        (body.get("title") if body.get("title") is not None else row["title"]).strip(),
+                        (body.get("content") if body.get("content") is not None else row["content"]).strip(),
+                        1 if body.get("enabled", bool(row["enabled"])) else 0,
+                        now, kid,
+                    ),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM knowledge WHERE id = ?", (kid,)).fetchone()
+                sync_knowledge_json()
+                return self.send_json({"item": dict(updated)})
+
+            m = re.match(r"^/api/memories/([^/]+)$", path)
+            if m:
+                mem_id = m.group(1)
+                row = conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Memory not found"}, 404)
+                conn.execute(
+                    "UPDATE memories SET content=?, updated_at=? WHERE id=?",
+                    ((body.get("content") if body.get("content") is not None else row["content"]).strip(), now, mem_id),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+                return self.send_json({"memory": dict(updated)})
+
+            m = re.match(r"^/api/chats/([^/]+)$", path)
+            if m:
+                cid = m.group(1)
+                row = conn.execute("SELECT * FROM chats WHERE id = ?", (cid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Chat not found"}, 404)
+                new_archived = row["archived"] if "archived" in row.keys() else 0
+                if "archived" in body:
+                    new_archived = 1 if body.get("archived") else 0
+                conn.execute(
+                    "UPDATE chats SET title=?, model_id=?, tools_enabled=?, archived=?, updated_at=? WHERE id=?",
+                    (
+                        (body.get("title") if body.get("title") is not None else row["title"]).strip() or row["title"],
+                        body.get("model_id") if body.get("model_id") is not None else row["model_id"],
+                        1 if body.get("tools_enabled", bool(row["tools_enabled"])) else 0,
+                        new_archived,
+                        now, cid,
+                    ),
+                )
+                conn.commit()
+                db.sync_chat_json(conn, cid)
+                updated = conn.execute("SELECT * FROM chats WHERE id = ?", (cid,)).fetchone()
+                return self.send_json({"chat": dict(updated)})
+
+            m = re.match(r"^/api/routines/([^/]+)$", path)
+            if m:
+                rid = m.group(1)
+                row = conn.execute("SELECT * FROM routines WHERE id = ?", (rid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Routine not found"}, 404)
+                conn.execute(
+                    "UPDATE routines SET name=?, bot_id=?, model_id=?, prompt=?, schedule_type=?, interval_minutes=?, daily_time=?, enabled=?, updated_at=? WHERE id=?",
+                    (
+                        (body.get("name") if body.get("name") is not None else row["name"]).strip(),
+                        body.get("bot_id") or row["bot_id"],
+                        body.get("model_id") if "model_id" in body else row["model_id"],
+                        (body.get("prompt") if body.get("prompt") is not None else row["prompt"]).strip(),
+                        body.get("schedule_type") or row["schedule_type"],
+                        max(1, int(body.get("interval_minutes") or row["interval_minutes"])),
+                        (body.get("daily_time") or row["daily_time"]).strip(),
+                        1 if body.get("enabled", bool(row["enabled"])) else 0,
+                        now, rid,
+                    ),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM routines WHERE id = ?", (rid,)).fetchone()
+                return self.send_json({"routine": dict(updated)})
+
+            m = re.match(r"^/api/tasks/([^/]+)$", path)
+            if m:
+                tid = m.group(1)
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if not row:
+                    return self.send_json({"error": "Task not found"}, 404)
+                new_status = body.get("status") if body.get("status") in ("open", "done") else row["status"]
+                completed_at = now if new_status == "done" and row["status"] != "done" else (None if new_status == "open" else row["completed_at"])
+                conn.execute(
+                    "UPDATE tasks SET bot_id=?, title=?, notes=?, priority=?, status=?, completed_at=? WHERE id=?",
+                    (
+                        body.get("bot_id") or row["bot_id"],
+                        (body.get("title") if body.get("title") is not None else row["title"]).strip(),
+                        (body.get("notes") if body.get("notes") is not None else row["notes"]).strip(),
+                        body.get("priority") if body.get("priority") in ("normal", "high") else row["priority"],
+                        new_status, completed_at, tid,
+                    ),
+                )
+                conn.commit()
+                updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                return self.send_json({"task": dict(updated)})
+
+            return self.send_json({"error": "Unknown endpoint"}, 404)
+        finally:
+            conn.close()
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        conn = db.get_conn()
+        try:
+            for pattern, table in [
+                (r"^/api/bots/([^/]+)$", "bots"),
+                (r"^/api/models/([^/]+)$", "models"),
+                (r"^/api/knowledge/([^/]+)$", "knowledge"),
+                (r"^/api/memories/([^/]+)$", "memories"),
+                (r"^/api/chats/([^/]+)$", "chats"),
+                (r"^/api/routines/([^/]+)$", "routines"),
+                (r"^/api/tasks/([^/]+)$", "tasks"),
+            ]:
+                m = re.match(pattern, path)
+                if m:
+                    if table == "chats":
+                        conn.execute("UPDATE chats SET archived = 1, updated_at = ? WHERE id = ?", (db.utc_now(), m.group(1)))
+                        conn.commit()
+                        db.sync_chat_json(conn, m.group(1))
+                        return self.send_json({"ok": True, "archived": True})
+                    conn.execute(f"DELETE FROM {table} WHERE id = ?", (m.group(1),))
+                    conn.commit()
+                    if table == "knowledge":
+                        sync_knowledge_json()
+                    return self.send_json({"ok": True})
+            return self.send_json({"error": "Unknown endpoint"}, 404)
+        finally:
+            conn.close()
+
+    def send_sse(self, event: str, payload: dict):
+        data = f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def handle_chat_stream(self, chat_id: str):
+        try:
+            body = self.read_json()
+        except Exception:
+            return self.send_json({"error": "Invalid JSON"}, 400)
+
+        user_text = (body.get("message") or "").strip()
+        if not user_text:
+            return self.send_json({"error": "Message is required"}, 400)
+
+        conn = db.get_conn()
+        chat = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        if not chat:
+            conn.close()
+            return self.send_json({"error": "Chat not found"}, 404)
+
+        primary_bot = conn.execute("SELECT * FROM bots WHERE id = ?", (chat["bot_id"],)).fetchone()
+        handoff_bot = None
+        if body.get("handoff_bot_id"):
+            handoff_bot = conn.execute("SELECT * FROM bots WHERE id = ?", (body["handoff_bot_id"],)).fetchone()
+        else:
+            handoff_bot = detect_handoff_bot(conn, user_text, primary_bot["id"])
+
+        active_bot = handoff_bot or primary_bot
+        requested_thinking = body.get("reasoning_effort", body.get("thinking_mode"))
+        if requested_thinking is not None and str(requested_thinking).strip():
+            _thinking_local.mode = save_thinking_mode(requested_thinking)
+        else:
+            _thinking_local.mode = load_thinking_mode()
+
+        model_id = body.get("model_id") or chat["model_id"] or active_bot["default_model_id"] or "local-llama"
+        model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+        if not model:
+            model = conn.execute("SELECT * FROM models WHERE id = 'local-llama'").fetchone()
+
+        tools_enabled = bool(body.get("tools_enabled", chat["tools_enabled"]))
+        now = db.utc_now()
+
+        user_msg_id = db.new_id("msg")
+        conn.execute(
+            "INSERT INTO messages (id, chat_id, role, sender_name, sender_bot_id, content, model_used, created_at) VALUES (?, ?, 'user', 'You', NULL, ?, '', ?)",
+            (user_msg_id, chat_id, user_text, now),
+        )
+        new_title = chat["title"]
+        if (new_title or "").strip().lower() in ("new chat", "") or ((" \u2014 " in (new_title or "") or " · " in (new_title or "")) and len(conn.execute("SELECT id FROM messages WHERE chat_id = ?", (chat_id,)).fetchall()) <= 1):
+            clean_t = re.sub(r"\s+", " ", user_text).strip()
+            if clean_t and not (new_title or "").endswith("Main"):
+                new_title = (clean_t[:48] + "...") if len(clean_t) > 48 else clean_t
+        conn.execute(
+            "UPDATE chats SET title = ?, model_id = ?, tools_enabled = ?, updated_at = ? WHERE id = ?",
+            (new_title, model["id"], 1 if tools_enabled else 0, now, chat_id),
+        )
+        conn.commit()
+        db.sync_chat_json(conn, chat_id)
+
+        hist_rows = conn.execute(
+            "SELECT role, content FROM messages WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC",
+            (chat_id,),
+        ).fetchall()
+        history = [{"role": r["role"], "content": r["content"]} for r in hist_rows[-24:]]
+        if WEB_REQUEST_RE.search(user_text):
+            cleaned = []
+            for item in history:
+                text_i = item.get("content") or ""
+                if item.get("role") == "assistant" and STALL_RE.search(text_i) and len(text_i) < 700 and "[TOOL:" not in text_i:
+                    continue
+                cleaned.append(item)
+            history = cleaned
+        system_prompt = build_system_prompt(conn, active_bot, tools_enabled=tools_enabled)
+        if handoff_bot:
+            system_prompt += (
+                f"\n\n[TEAM HANDOFF] The user tagged you (@{handoff_bot['name']}) inside {primary_bot['name']}'s chat. "
+                "Answer directly as yourself in your specialty."
+            )
+        conn.close()
+
+        bot_id = active_bot["id"]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+
+        snippet = user_text if len(user_text) <= 70 else user_text[:67] + "..."
+        set_activity(bot_id, "thinking", f"Thinking about: {snippet}", chat_id=chat_id, restart_timer=True)
+        approval_obj = None
+        transcript = []  # visible pieces of the assistant message
+        tool_notes = []
+        tool_outputs = []
+        tool_names_ran = []
+        try:
+            self.send_sse("meta", {
+                "user_message_id": user_msg_id,
+                "bot_id": bot_id,
+                "bot_name": active_bot["name"],
+                "bot_emoji": active_bot["emoji"],
+                "is_handoff": bool(handoff_bot),
+                "model_name": model["name"],
+            })
+
+            work_hist = list(history)
+            steps = 0
+            nudged = False
+            tools_ran = 0
+            final_text = ""
+            while True:
+                native = []
+                chunks = []
+                stream_state = _new_gen_state()
+                set_activity(bot_id, "thinking", "Generating reply..." if steps == 0 else f"Reading tool results and continuing (step {steps})...", chat_id=chat_id)
+                self.send_sse("status", {"status": "thinking", "detail": "Generating reply..." if steps == 0 else "Reading tool results..."})
+                for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state):
+                    chunks.append(delta)
+                    # Stream text live, but hold back tool markup so the user never sees raw tool tags.
+                    self.send_sse("delta", {"text": delta})
+                gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
+                record_generation(gen_summary)
+                self.send_sse("stats", get_usage_stats_with_last(gen_summary))
+                reply = "".join(chunks).strip()
+
+                calls = []
+                for nc in native:
+                    nm = (nc.get("name") or "").strip()
+                    if nm in KNOWN_TOOLS:
+                        calls.append({"tool": nm, "args": _parse_args_obj(nc.get("arguments") or "")})
+                if not calls:
+                    calls = find_tool_calls(reply)
+                if not calls:
+                    calls = find_tool_calls(stream_state.get("reasoning") or "")
+
+                visible = strip_tool_markup(reply)
+
+                if not calls:
+                    # Stall guard: the bot promised to go look something up but never called a tool.
+                    stall_promise = bool(STALL_RE.search(visible or "")) or bool(re.search(r"\b(?:pulling|fetching|checking)\b", visible or "", re.I))
+                    already_answered = bool(re.search(r"\$\s*\d", visible or ""))
+                    if (not nudged and steps < 4 and WEB_REQUEST_RE.search(user_text)
+                            and not already_answered
+                            and (stall_promise or not (visible or "").strip() or len(visible) < 700)
+                            and tools_ran == 0):
+                        nudged = True
+                        if visible:
+                            transcript.append(visible)
+                        work_hist = work_hist + [
+                            {"role": "assistant", "content": visible or "(no tool call)"},
+                            {"role": "user", "content": (
+                                "You ended your turn without calling a tool, so nothing was fetched. "
+                                "Do not say you will check later. Call the tool now, for example:\n"
+                                "[TOOL:web_fetch]{\"url\":\"https://...\"}[/TOOL]\n"
+                                "or [TOOL:web_search]{\"query\":\"...\"}[/TOOL]"
+                            )},
+                        ]
+                        self.send_sse("tool_status", {"tool": "nudge", "status": "running", "detail": "Asking the bot to actually fetch the page..."})
+                        continue
+                    if nudged and tools_ran == 0 and WEB_REQUEST_RE.search(user_text) and not already_answered:
+                        url_m = re.search(r"https?://[^\s<>\"]+", user_text)
+                        if not url_m:
+                            url_m = re.search(r"\bwww\.[^\s<>\"]+", user_text)
+                        if url_m:
+                            target = url_m.group(0).rstrip(".,)")
+                            if target.startswith("www."):
+                                target = "https://" + target
+                            forced_name = "web_fetch"
+                            forced_args = {"url": target}
+                        else:
+                            forced_name = "web_search"
+                            forced_args = {"query": user_text[:300]}
+                        detail = tool_detail(forced_name, forced_args)
+                        self.send_sse("tool_status", {"tool": forced_name, "status": "running", "detail": detail, "step": steps + 1})
+                        tool_out = execute_readonly_tool(forced_name, forced_args)
+                        tool_outputs.append(tool_out)
+                        tool_names_ran.append(forced_name)
+                        tools_ran += 1
+                        steps += 1
+                        self.send_sse("tool_status", {"tool": forced_name, "status": "done", "detail": detail, "step": steps})
+                        work_hist = work_hist + [
+                            {"role": "assistant", "content": visible or "(no tool call)"},
+                            {"role": "user", "content": (
+                                f"The studio ran {forced_name} because no tool call was emitted. Result:\n<<<\n{compact_tool_output(tool_out)}\n>>>\n\n"
+                                "Answer the user now using only this real tool result. Include product names and dollar prices when present. "
+                                "Do not say you are pulling or fetching. Do not call more tools unless the result is empty."
+                            )},
+                        ]
+                        native = []
+                        chunks = []
+                        stream_state = _new_gen_state()
+                        for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state):
+                            chunks.append(delta)
+                            self.send_sse("delta", {"text": delta})
+                        gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
+                        record_generation(gen_summary)
+                        self.send_sse("stats", get_usage_stats_with_last(gen_summary))
+                        final_text = strip_tool_markup("".join(chunks).strip())
+                        break
+                    final_text = visible
+                    break
+
+                if visible:
+                    transcript.append(visible)
+
+                # Execute calls (usually one per step). Stop at MAX_TOOL_STEPS (8) tool steps.
+                pending_results = []
+                stop_for_approval = False
+                for call in calls:
+                    if steps >= MAX_TOOL_STEPS:
+                        break
+                    tname = call["tool"]
+                    targs = call["args"] or {}
+                    if tname in AUTO_TOOLS_ALWAYS or (tools_enabled and tname in ("read_file", "list_dir")):
+                        steps += 1
+                        detail = tool_detail(tname, targs)
+                        set_activity(bot_id, "tool", detail, chat_id=chat_id)
+                        self.send_sse("tool_status", {"tool": tname, "status": "running", "detail": detail, "step": steps})
+                        tool_out = execute_readonly_tool(tname, targs)
+                        tool_outputs.append(tool_out)
+                        tool_names_ran.append(tname)
+                        tools_ran += 1
+                        ok = not (tool_out.startswith("Error") or tool_out.startswith("Blocked"))
+                        self.send_sse("tool_status", {"tool": tname, "status": "done" if ok else "error", "detail": detail, "step": steps})
+                        tool_notes.append(f"{tname}: {detail}")
+                        set_activity(bot_id, "thinking", f"Finished: {detail}", chat_id=chat_id,
+                                     last_action=f"{detail} ({'ok' if ok else 'failed'})")
+                        pending_results.append(f"Result of {tname} ({detail}):\n<<<\n{compact_tool_output(tool_out)}\n>>>")
+                    elif tname == "hostinger_upload_staging":
+                        ok_v, info_or_err = staging_tools.validate_hostinger_upload_args(targs)
+                        if not ok_v:
+                            transcript.append(f"**Safety block:** {info_or_err}")
+                            stop_for_approval = True
+                            break
+                        aid = db.new_id("apr")
+                        c2 = db.get_conn()
+                        c2.execute(
+                            "INSERT INTO tool_approvals (id, chat_id, bot_id, tool_name, args_json, status, result_text, created_at) VALUES (?, ?, ?, ?, ?, 'pending', '', ?)",
+                            (aid, chat_id, bot_id, tname, json.dumps(info_or_err), db.utc_now()),
+                        )
+                        c2.commit()
+                        approval_obj = dict(c2.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone())
+                        c2.close()
+                        self.send_sse("approval_required", {"approval": approval_obj})
+                        set_activity(bot_id, "waiting_approval", tool_detail(tname, info_or_err), chat_id=chat_id)
+                        stop_for_approval = True
+                        break
+                    elif tname in ("write_file", "run_command"):
+                        if not tools_enabled:
+                            pending_results.append(f"{tname} was not run because local tools are turned off for this chat.")
+                            continue
+                        blocked = is_dangerous_command(str(targs.get("command", ""))) if tname == "run_command" else None
+                        if blocked:
+                            transcript.append(f"**Safety block:** {blocked}")
+                            stop_for_approval = True
+                            break
+                        aid = db.new_id("apr")
+                        c2 = db.get_conn()
+                        c2.execute(
+                            "INSERT INTO tool_approvals (id, chat_id, bot_id, tool_name, args_json, status, result_text, created_at) VALUES (?, ?, ?, ?, ?, 'pending', '', ?)",
+                            (aid, chat_id, bot_id, tname, json.dumps(targs), db.utc_now()),
+                        )
+                        c2.commit()
+                        approval_obj = dict(c2.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone())
+                        c2.close()
+                        self.send_sse("approval_required", {"approval": approval_obj})
+                        set_activity(bot_id, "waiting_approval", f"Waiting for approval: {tname}", chat_id=chat_id)
+                        stop_for_approval = True
+                        break
+                    else:
+                        pending_results.append(f"{tname} is not available in this chat.")
+
+                if stop_for_approval:
+                    final_text = ""
+                    break
+                if not pending_results:
+                    final_text = visible
+                    break
+                if steps >= MAX_TOOL_STEPS:
+                    follow_note = "\n\n".join(pending_results) + (
+                        "\n\nYou have reached the tool limit for this turn. Give the user the final answer now using only the data above. "
+                        "If something could not be retrieved, say so plainly. Do not call more tools."
+                    )
+                else:
+                    follow_note = "\n\n".join(pending_results) + (
+                        "\n\nUse the tool results above. If you still need another page, call web_fetch or web_search again. "
+                        "Otherwise give the user the concise final answer using only what the tools returned. Never invent prices, specs, or URLs."
+                    )
+                work_hist = work_hist + [
+                    {"role": "assistant", "content": reply or "(tool call)"},
+                    {"role": "user", "content": follow_note},
+                ]
+                if steps >= MAX_TOOL_STEPS:
+                    # one last generation with tools discouraged; if it calls again we ignore below by breaking after
+                    native = []
+                    chunks = []
+                    set_activity(bot_id, "thinking", "Writing the final answer...", chat_id=chat_id)
+                    stream_state = _new_gen_state()
+                    for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state):
+                        chunks.append(delta)
+                        self.send_sse("delta", {"text": delta})
+                    gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
+                    record_generation(gen_summary)
+                    self.send_sse("stats", get_usage_stats_with_last(gen_summary))
+                    final_text = strip_tool_markup("".join(chunks).strip())
+                    break
+
+            pieces = [p for p in transcript if p]
+            if final_text:
+                pieces.append(final_text)
+            assistant_text = "\n\n".join(pieces).strip()
+            # Generic stall recovery (any site, any brand). Only when the model ended on a
+            # promise ("Pulling/Fetching/Checking... now.") without real data. A real,
+            # complete model answer is never overwritten.
+            stall_src = (final_text or assistant_text or "").strip()
+            if (not approval_obj and WEB_REQUEST_RE.search(user_text)
+                    and looks_like_stall(stall_src) and not answer_has_real_data(assistant_text)
+                    and len(stall_src) < 700):
+                if "web_search" not in tool_names_ran:
+                    try:
+                        q = recovery_search_query(user_text)
+                        if q:
+                            blob = web_search(q, max_results=12)
+                            if blob and not blob.startswith("Error"):
+                                tool_outputs.append(blob)
+                                tool_names_ran.append("web_search")
+                                tools_ran += 1
+                    except Exception:
+                        pass
+                if tool_outputs:
+                    assistant_text = format_tool_data(tool_outputs, 3500)
+            if not assistant_text and approval_obj:
+                assistant_text = f"Waiting for your approval to run {approval_obj['tool_name']}."
+            if not assistant_text:
+                assistant_text = "(No reply was generated.)"
+
+            asst_msg_id = db.new_id("msg")
+            c3 = db.get_conn()
+            c3.execute(
+                "INSERT INTO messages (id, chat_id, role, sender_name, sender_bot_id, content, model_used, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)",
+                (asst_msg_id, chat_id, active_bot["name"], bot_id, assistant_text, model["name"], db.utc_now()),
+            )
+            c3.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (db.utc_now(), chat_id))
+            c3.commit()
+            db.sync_chat_json(c3, chat_id)
+            c3.close()
+
+            if approval_obj:
+                set_activity(bot_id, "waiting_approval", f"Waiting for approval: {approval_obj['tool_name']}", chat_id=chat_id)
+            else:
+                summary = assistant_text.replace("\n", " ")
+                if len(summary) > 110:
+                    summary = summary[:107] + "..."
+                prefix = f"Answered after {tools_ran} web/tool step(s): " if tools_ran else "Replied: "
+                set_activity(bot_id, "idle", "Idle", chat_id=chat_id, last_action=prefix + summary)
+            self.send_sse("done", {"message_id": asst_msg_id, "approval": approval_obj, "content": assistant_text})
+        except Exception as e:
+            # Generic exception recovery: use real tool output already gathered, or, for a
+            # general web request, run one search built only from the user's own words.
+            recovered = ""
+            try:
+                if not tool_outputs and WEB_REQUEST_RE.search(user_text or "") and "web_search" not in tool_names_ran:
+                    q = recovery_search_query(user_text)
+                    if q:
+                        blob = web_search(q, max_results=12)
+                        if blob and not blob.startswith("Error"):
+                            tool_outputs.append(blob)
+                            tool_names_ran.append("web_search")
+            except Exception:
+                pass
+            if tool_outputs:
+                recovered = format_tool_data(tool_outputs, 3500)
+            if recovered:
+                asst_msg_id = db.new_id("msg")
+                c3 = db.get_conn()
+                c3.execute(
+                    "INSERT INTO messages (id, chat_id, role, sender_name, sender_bot_id, content, model_used, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)",
+                    (asst_msg_id, chat_id, active_bot["name"], bot_id, recovered, model["name"], db.utc_now()),
+                )
+                c3.commit()
+                db.sync_chat_json(c3, chat_id)
+                c3.close()
+                set_activity(bot_id, "idle", "Idle", chat_id=chat_id, last_action="Answered from tool results")
+                try:
+                    self.send_sse("done", {"message_id": asst_msg_id, "approval": None, "content": recovered})
+                except Exception:
+                    pass
+            else:
+                set_activity(bot_id, "error", f"Error: {e}", chat_id=chat_id, last_action=f"Error: {e}")
+                try:
+                    self.send_sse("error", {"error": str(e)})
+                except Exception:
+                    pass
+
+def apply_local_srv_port_override():
+    """If LOCAL_LLAMA_PORT is set, point the default llama-server model at that local port.
+    Never starts or stops the local server itself."""
+    if not (os.environ.get("LOCAL_LLAMA_PORT") or os.environ.get("LOCAL_SRV_PORT") or "").strip():
+        return
+    try:
+        conn = db.get_conn()
+        conn.execute(
+            "UPDATE models SET base_url = ? WHERE id = 'local-llama'",
+            (f"http://127.0.0.1:{LOCAL_SRV_PORT}/v1",),
+        )
+        conn.commit()
+    except Exception:
+        pass
+
+
+def enable_tools_on_existing_chats() -> None:
+    """One-time: turn built-in tools on for chats created before v1.6.3."""
+    marker = DATA_DIR / "tools_enabled_migrated_v163"
+    if marker.exists():
+        return
+    try:
+        conn = db.get_conn()
+        conn.execute("UPDATE chats SET tools_enabled = 1")
+        conn.commit()
+        conn.close()
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def main():
+    db.init_db()
+    enable_tools_on_existing_chats()
+    db.sync_all_chats_json()
+    apply_local_srv_port_override()
+    staging_tools.init_staging_dirs()
+    sched = threading.Thread(target=scheduler_loop, daemon=True)
+    sched.start()
+    httpd = ThreadingHTTPServer((HOST, PORT), BotStudioHandler)
+    # pythonw.exe (hidden launch) has no stdout, so guard the startup message.
+    if sys.stdout is not None:
+        try:
+            print(f"Local Bot Studio v{APP_VERSION} listening on http://{HOST}:{PORT}", flush=True)
+        except Exception:
+            pass
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        _scheduler_stop.set()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

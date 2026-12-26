@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local app data, chats, uploads, and built pages (never commit)
+data/
+workspace/
+staging/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Secrets and local config
+.env
+*.env
+user_config.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Release archives
+*.zip

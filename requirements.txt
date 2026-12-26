@@ -1,0 +1,3 @@
+# Local Bot Studio needs only Python 3.10+ (standard library).
+# Optional extras below only improve PDF text extraction.
+pypdf>=4.0
