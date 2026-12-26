@@ -2198,8 +2198,8 @@ function renderUsage(data) {
   set("#usage-cloud-all", fmtInt(ca.total_tokens) + (ca.total_tokens ? (" (" + fmtInt(ca.input_tokens) + " in / " + fmtInt(ca.output_tokens) + " out)") : ""));
   if (data.rates) set("#usage-rates", "Estimate vs $" + data.rates.input_usd_per_m + " / 1M input + $" + data.rates.output_usd_per_m + " / 1M output cloud rates.");
   const tipCopy = saved > 0
-    ? ("You just kept " + fmtUsd(saved) + " out of a cloud API bill. Local Bot Studio stays free, so if it saved you real money, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support, not tax-deductible).")
-    : "Local Bot Studio stays free with no token fees. If it saves you real money on cloud AI, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support, not tax-deductible).";
+    ? ("You just kept " + fmtUsd(saved) + " out of a cloud API bill. Local Bot Studio stays free, so if it saved you real money, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support).")
+    : "Local Bot Studio stays free with no token fees. If it saves you real money on cloud AI, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support).";
   set("#usage-tip-text", tipCopy);
 }
 
