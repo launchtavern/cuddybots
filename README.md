@@ -2,7 +2,7 @@
 
 **Local Bot Studio** is a free, private chat app for AI models that run on your own computer. Your chats, files, and settings stay on your computer. No account, no subscription, and no cloud required.
 
-It works with any local server that speaks the OpenAI-compatible API, including **llama.cpp's `llama-server`** and **Magnitude** (for example running **Mistral 5 Nano 95B**).
+It works with **Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server**. That includes llama.cpp's `llama-server` and Magnitude (for example running **Mistral 5 Nano 95B**).
 
 ---
 
@@ -15,7 +15,7 @@ It works with any local server that speaks the OpenAI-compatible API, including 
    - CSV and file uploads (CSV, TXT, PDF, DOCX, XLSX and more), plus CSV/ZIP exports
    - Website builder with a clickable local preview
    - Optional staging preview upload (Hostinger staging or a WordPress staging site), always opt-in and always paused for your Approve/Deny click
-4. **Works with both `llama-server` (llama.cpp) and Magnitude.** 100% local, zero subscriptions.
+4. **Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.** 100% local, zero subscriptions.
 5. **Live tok/s + "$ Saved vs Cloud" ticker (new in v1.7.0).** The header shows how fast your model is generating, on every reply (streaming and non-streaming), next to the hardware monitor. It also keeps a running estimate of the cloud API money you saved by running locally, compared with $3 per 1M input tokens and $15 per 1M output tokens, for example `42.8 tok/s · Saved $1.24`. Click the ticker to see session vs all-time tokens, average tok/s, and a Reset button. All-time totals are saved locally and survive restarts.
 6. **1-Click "Benchmark My Rig" share card (new in v1.7.0).** Click **Benchmark Rig** in the top bar. It runs 3 real prompts against your active model (Quick Chat, Reasoning, and Code / Structured Output) and measures time to first token (TTFT), average and peak tok/s, total tokens, and peak GPU/CPU temperature and VRAM. You get a dark-mode **Rig Score Card** stamped `Local Bot Studio by Launch Tavern · launchtavern.com/local-bot-studio`, with **Download PNG** and **Copy Stats** buttons.
 
@@ -74,6 +74,21 @@ chmod +x install.sh start.sh
 
 ## Connect a local model
 
+Local Bot Studio works with **Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server**. Start your engine, then pick it in the **Model** dropdown in the top bar. llama.cpp's `llama-server` and Magnitude already have built-in profiles (Options A and B). For any other engine, add it once under **Settings** with **+ Add Custom Model** (Option C).
+
+| Engine | Default OpenAI-compatible address |
+| --- | --- |
+| Ollama | `http://127.0.0.1:11434/v1` |
+| LM Studio | `http://127.0.0.1:1234/v1` |
+| llama.cpp (`llama-server`) | `http://127.0.0.1:8080/v1` |
+| Magnitude | `http://127.0.0.1:10100/inference/v1` |
+| vLLM | `http://127.0.0.1:8000/v1` |
+| KoboldCpp | `http://127.0.0.1:5001/v1` |
+| LocalAI | `http://127.0.0.1:8080/v1` |
+| Any other OpenAI-compatible local server | The address that server shows, usually ending in `/v1` |
+
+If you changed an engine's port, use the port it is actually running on.
+
 ### Option A: llama-server (llama.cpp)
 
 1. Install [llama.cpp](https://github.com/ggml-org/llama.cpp) and download a GGUF model.
@@ -101,6 +116,20 @@ Optional: if you want the **Start / Stop** button in the top bar to launch llama
 3. In Local Bot Studio, choose **Magnitude Local Server (http://127.0.0.1:10100/inference/v1)** in the Model dropdown.
 
 If your Magnitude setup uses a different model name, open **Settings**, edit the Magnitude model profile, and set the model name to the one Magnitude shows.
+
+### Option C: Ollama, LM Studio, vLLM, KoboldCpp, LocalAI, or any other OpenAI-compatible local server
+
+1. Start your engine and load a model. For example, in LM Studio turn on the local server, or in Ollama run `ollama serve` (or just open the Ollama app).
+2. In Local Bot Studio, open **Settings** and click **+ Add Custom Model**.
+3. Fill in the form:
+   - **Display Name**: any name you like, for example `Ollama`.
+   - **Provider Type**: **OpenAI-Compatible**.
+   - **Base URL**: the engine's address from the table above, for example `http://127.0.0.1:11434/v1` for Ollama.
+   - **Model ID**: the model name your engine has loaded, for example `llama3.2` in Ollama. If you are not sure, use the name the engine shows.
+   - **API Key**: leave blank for local engines.
+   - Keep **Local / LAN model (no cloud key required)** ticked.
+4. Click **Save Model**, then click **Test Connection** on the new model card.
+5. Pick the new model in the **Model** dropdown in the top bar.
 
 ---
 
@@ -157,7 +186,7 @@ Chats, settings, uploads, and built pages are stored next to the app in `data/`,
 
 ## Troubleshooting
 
-- **"Offline · Local model server"**: start llama-server or Magnitude first, then wait a few seconds.
+- **"Offline · Local model server"**: start your local engine first (Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, or your other OpenAI-compatible local server), then wait a few seconds. If you added the engine as a custom model, check that its Base URL and port match the table under **Connect a local model**.
 - **Port 8765 already in use**: set `BOT_STUDIO_PORT` to another port, for example 8766.
 - **Python not found**: reinstall Python and tick **Add python.exe to PATH**, then run the installer again.
 
