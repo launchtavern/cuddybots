@@ -97,18 +97,97 @@ function renderMarkdown(raw) {
 function getBot(id) { return state.bots.find((b) => b.id === id) || state.bots[0]; }
 function getModel(id) { return state.models.find((m) => m.id === id) || state.models[0]; }
 
-// ---------------- Theme ----------------
-function initTheme() {
-  const saved = localStorage.getItem("lbs_theme") || "dark";
-  document.documentElement.setAttribute("data-theme", saved);
-  $("#btn-theme").textContent = saved === "dark" ? "🌙" : "☀️";
+// Clean display names for model dropdowns: never repeat "Local", never show raw URLs or IP:port.
+function stripEndpointText(name) {
+  let n = String(name || "");
+  n = n.replace(/\s*[\(\[]\s*(?:https?:\/\/)?(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/[^\)\]]*)?\s*[\)\]]/gi, "");
+  n = n.replace(/https?:\/\/\S+/gi, "");
+  n = n.replace(/\b(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/\S*)?/gi, "");
+  return n.replace(/\s{2,}/g, " ").replace(/\s+[\u00b7\-]\s*$/, "").trim();
 }
+
+function cloudProviderLabel(m) {
+  const hay = (String(m.base_url || "") + " " + String(m.id || "") + " " + String(m.name || "")).toLowerCase();
+  if (m.provider === "anthropic" || hay.includes("anthropic")) return "Anthropic";
+  if (hay.includes("gemini") || hay.includes("googleapis")) return "Google";
+  if (hay.includes("openai.com") || hay.includes("openai")) return "OpenAI";
+  if (hay.includes("x.ai") || hay.includes("xai") || hay.includes("grok")) return "xAI";
+  if (hay.includes("openrouter")) return "OpenRouter";
+  if (hay.includes("deepseek")) return "DeepSeek";
+  return "";
+}
+
+function cleanModelName(m) {
+  if (!m) return "";
+  let n = stripEndpointText(m.name);
+  if (m.is_local) {
+    n = n.replace(/^\[?local\]?\s*[:\u00b7\-]?\s*/i, "").trim();
+    if (/^llama-server$/i.test(n) || !n) n = "llama-server";
+    return n;
+  }
+  n = n.replace(/\s*\(cloud\)\s*$/i, "").trim() || "Cloud model";
+  return n;
+}
+
+function modelOptionLabel(m) {
+  if (!m) return "";
+  const n = cleanModelName(m);
+  if (m.is_local) return "[Local] " + n;
+  const prov = cloudProviderLabel(m);
+  const withProv = prov && !n.toLowerCase().includes(prov.toLowerCase()) ? (n + " \u00b7 " + prov) : n;
+  return "[Cloud] " + withProv;
+}
+
+function ggufOptionLabel(label) {
+  let n = stripEndpointText(label).replace(/^\[?local\]?\s+/i, "").trim();
+  return "[Local] " + (n || "GGUF model");
+}
+
+// ---------------- Theme ----------------
+const APP_THEMES = ["dark", "light", "midnight", "forest", "amber", "high-contrast"];
+const TEMP_COLORS = ["auto", "high-contrast", "cyan", "amber", "green"];
+
+function applyTheme(theme) {
+  if (!APP_THEMES.includes(theme)) theme = "dark";
+  document.documentElement.setAttribute("data-theme", theme);
+  localStorage.setItem("lbs_theme", theme);
+  const btn = $("#btn-theme");
+  if (btn) {
+    btn.textContent = theme === "light" ? "☀️" : "🌙";
+    btn.title = "Theme: " + theme + " (click to toggle Dark/Light)";
+  }
+  const sel = $("#settings-theme-select");
+  if (sel) sel.value = theme;
+  $$("[data-theme-pick]").forEach((b) => b.classList.toggle("active", b.dataset.themePick === theme));
+}
+
+function applyTempColor(mode) {
+  if (!TEMP_COLORS.includes(mode)) mode = "auto";
+  document.documentElement.setAttribute("data-temp-color", mode);
+  localStorage.setItem("lbs_temp_color", mode);
+  const sel = $("#settings-temp-color-select");
+  if (sel) sel.value = mode;
+}
+
+function initTheme() {
+  applyTheme(localStorage.getItem("lbs_theme") || "dark");
+  applyTempColor(localStorage.getItem("lbs_temp_color") || "auto");
+  const tsel = $("#settings-theme-select");
+  if (tsel) tsel.onchange = () => applyTheme(tsel.value);
+  $$("[data-theme-pick]").forEach((b) => { b.onclick = () => applyTheme(b.dataset.themePick); });
+  const csel = $("#settings-temp-color-select");
+  if (csel) csel.onchange = () => applyTempColor(csel.value);
+}
+
 function toggleTheme() {
   const cur = document.documentElement.getAttribute("data-theme") || "dark";
-  const next = cur === "dark" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", next);
-  localStorage.setItem("lbs_theme", next);
-  $("#btn-theme").textContent = next === "dark" ? "🌙" : "☀️";
+  if (cur === "light") {
+    const prev = localStorage.getItem("lbs_theme_dark_last") || "dark";
+    applyTheme(prev === "light" ? "dark" : prev);
+  } else {
+    localStorage.setItem("lbs_theme_dark_last", cur);
+    applyTheme("light");
+  }
 }
 
 // ---------------- Modal ----------------
@@ -168,10 +247,11 @@ function switchTab(tab) {
   $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "panel-" + tab));
   updateTopbar();
+  if (tab === "store") loadStore();
   if (tab === "tasks") loadTasks();
   if (tab === "knowledge") loadKnowledgeAndMemories();
   if (tab === "routines") loadRoutines();
-  if (tab === "models") { renderModels(); loadIntegrations(); }
+  if (tab === "models") { renderModels(); loadIntegrations(); loadBrowserStatus(); }
   $("#sidebar").classList.remove("open");
 }
 
@@ -181,7 +261,7 @@ function updateTopbar() {
     $("#topbar-title").textContent = b ? (b.emoji + " " + b.name) : "Chat";
     $("#topbar-sub").textContent = b ? b.role : "";
   } else {
-    const titles = { tasks: ["✅ Team Tasks", "Open & done tasks per bot"], knowledge: ["📚 Knowledge & Memory", "Business rules + team memory"], routines: ["⏱️ Scheduled Routines", "Automated recurring runs"], models: ["⚙️ Settings & Integrations", "Models, Hostinger Staging MCP, WordPress & Previews"] };
+    const titles = { store: ["🛍️ Store & MCP Connectors", "One-click MCP servers, browser setup, starter bots & skills"], tasks: ["✅ Team Tasks", "Open & done tasks per bot"], knowledge: ["📚 Knowledge & Memory", "Business rules + team memory"], routines: ["⏱️ Scheduled Routines", "Automated recurring runs"], models: ["⚙️ Settings & Integrations", "Local & BYOK Cloud Models, Browser Setup & Staging"] };
     const [t, s] = titles[state.activeTab] || ["Local Bot Studio", ""];
     $("#topbar-title").textContent = t;
     $("#topbar-sub").textContent = s;
@@ -214,13 +294,23 @@ function renderBots() {
   }).join("");
 }
 
+function updateChatModelBadge(modelId) {
+  const badge = $("#chat-model-badge");
+  if (!badge) return;
+  const m = getModel(modelId || ($("#chat-model-select") && $("#chat-model-select").value));
+  const isLocal = !m || !!m.is_local;
+  badge.textContent = isLocal ? "Local" : "Cloud";
+  badge.className = "pill " + (isLocal ? "pill-local" : "pill-cloud");
+}
+
 function populateModelSelects() {
   const sel = $("#chat-model-select");
   sel.innerHTML = state.models.map((m) => {
     const tag = m.is_local ? "[Local] " : "[Cloud] ";
-    return '<option value="' + escHtml(m.id) + '">' + escHtml(tag + m.name) + "</option>";
+    return '<option value="' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m)) + "</option>";
   }).join("");
   populateHeaderModelSelect();
+  updateChatModelBadge(sel.value);
 }
 
 function populateHeaderModelSelect() {
@@ -231,7 +321,7 @@ function populateHeaderModelSelect() {
   if (ggufs.length) {
     htmlStr += '<optgroup label="Local GGUF models">';
     for (const g of ggufs) {
-      htmlStr += '<option value="local:' + escHtml(g.variant) + '">' + escHtml(g.label) + '</option>';
+      htmlStr += '<option value="local:' + escHtml(g.variant) + '">' + escHtml(ggufOptionLabel(g.label)) + '</option>';
     }
     htmlStr += "</optgroup>";
   }
@@ -240,7 +330,7 @@ function populateHeaderModelSelect() {
     htmlStr += '<optgroup label="' + (ggufs.length ? "Cloud &amp; Other Models" : "Models") + '">';
     for (const m of others) {
       const tag = m.is_local ? "[Local] " : "[Cloud] ";
-      htmlStr += '<option value="model:' + escHtml(m.id) + '">' + escHtml(tag + m.name) + '</option>';
+      htmlStr += '<option value="model:' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m)) + '</option>';
     }
     htmlStr += "</optgroup>";
   }
@@ -251,6 +341,17 @@ function populateHeaderModelSelect() {
     hsel.value = "local:" + state.local_srvStatus.active_variant;
   } else {
     hsel.value = "model:" + activeMid;
+  }
+}
+
+function syncHeaderModelSelect(mid) {
+  const hsel = $("#header-model-select");
+  if (!hsel || !mid) return;
+  const ggufs = state.localGgufs || [];
+  if (ggufs.length && mid === "local-llama" && state.local_srvStatus && state.local_srvStatus.active_variant) {
+    hsel.value = "local:" + state.local_srvStatus.active_variant;
+  } else {
+    hsel.value = "model:" + mid;
   }
 }
 
@@ -334,9 +435,10 @@ async function loadMessages(chatId) {
   const bot = getBot(state.activeBotId);
   if (chat) {
     $("#chat-model-select").value = chat.model_id || (bot && bot.default_model_id) || "local-llama";
+    updateChatModelBadge($("#chat-model-select").value);
     $("#chat-tools-toggle").checked = !!chat.tools_enabled;
     const m = getModel($("#chat-model-select").value);
-    $("#composer-hint").textContent = "Model: " + (m ? m.name : "Local llama-server");
+    $("#composer-hint").textContent = "Model: " + (m ? modelOptionLabel(m) : "Local llama-server");
     populateHeaderModelSelect();
   }
   const res = await api("/api/chats/" + encodeURIComponent(chatId) + "/messages");
@@ -359,7 +461,7 @@ function renderMessageHtml(m) {
   const isHandoff = !isUser && m.sender_bot_id && m.sender_bot_id !== state.activeBotId;
   const label = isUser ? "You" : ((bot ? bot.emoji + " " : "") + (m.sender_name || "Bot"));
   const handoffBadge = isHandoff ? '<span class="handoff-tag">Teammate Handoff</span>' : "";
-  const modelTag = (!isUser && m.model_used && m.model_used !== "tool") ? (" · " + escHtml(m.model_used)) : "";
+  const modelTag = (!isUser && m.model_used && m.model_used !== "tool") ? (" \u00b7 " + escHtml(stripEndpointText(m.model_used))) : "";
   let handoffChips = "";
   if (!isUser) {
     const mentioned = state.bots.filter((b) => b.id !== state.activeBotId && new RegExp("@" + b.name.split(" ")[0], "i").test(m.content || ""));
@@ -664,19 +766,49 @@ function renderModels() {
   }).join("");
 }
 
-function openModelModal(m = null) {
+async function openModelModal(m = null) {
   const isEdit = !!m;
-  openModal(isEdit ? ("Configure: " + m.name) : "Add Custom Model",
+  let presets = state.modelPresets || [];
+  if (!presets.length) {
+    try { const r = await api("/api/models/presets"); presets = r.presets || []; state.modelPresets = presets; } catch (_) {}
+  }
+  const cloudPresets = presets.filter((p) => p.group === "cloud");
+  const localPresets = presets.filter((p) => p.group === "local");
+  const presetBlock = isEdit ? "" : (
+    '<div class="preset-section-label">Quick-Pick Paid Cloud Models (BYOK)</div>' +
+    '<div class="preset-chip-grid">' + cloudPresets.map((p) => '<button type="button" class="preset-chip cloud" data-preset-id="' + escHtml(p.id) + '">' + escHtml(p.name) + '</button>').join("") + '</div>' +
+    '<div class="preset-section-label">Quick-Pick Local Engines</div>' +
+    '<div class="preset-chip-grid">' + localPresets.map((p) => '<button type="button" class="preset-chip" data-preset-id="' + escHtml(p.id) + '">' + escHtml(p.name) + '</button>').join("") + '</div>'
+  );
+  openModal(isEdit ? ("Configure: " + m.name) : "Add Model (Local or Paid Cloud BYOK)",
+    presetBlock +
     '<form id="mod-form">' +
     '<div class="form-group"><label>Display Name</label><input class="text-input" id="mm-name" required value="' + escHtml(m ? m.name : "") + '" /></div>' +
-    '<div class="form-group"><label>Provider Type</label><select class="select-input" id="mm-prov"><option value="openai_compat"' + (!m || m.provider === "openai_compat" ? " selected" : "") + '>OpenAI-Compatible (llama.cpp, Gemini, OpenAI, xAI, OpenRouter)</option><option value="anthropic"' + (m && m.provider === "anthropic" ? " selected" : "") + '>Anthropic Messages API</option></select></div>' +
+    '<div class="form-group"><label>Provider Type</label><select class="select-input" id="mm-prov"><option value="openai_compat"' + (!m || m.provider === "openai_compat" ? " selected" : "") + '>OpenAI-Compatible (OpenAI, Gemini, xAI, OpenRouter, DeepSeek, Ollama, LM Studio, llama.cpp)</option><option value="anthropic"' + (m && m.provider === "anthropic" ? " selected" : "") + '>Anthropic Messages API (/v1/messages)</option></select></div>' +
     '<div class="form-group"><label>Base URL</label><input class="text-input" id="mm-url" required value="' + escHtml(m ? m.base_url : "http://127.0.0.1:8080/v1") + '" /></div>' +
-    '<div class="form-group"><label>Model ID</label><input class="text-input" id="mm-mid" required value="' + escHtml(m ? m.model_id : "local-model") + '" /></div>' +
-    '<div class="form-group"><label>API Key ' + (m && m.has_key ? "(saved: " + escHtml(m.key_hint) + ", leave blank to keep)" : "(optional for local)") + '</label><input type="password" class="text-input" id="mm-key" placeholder="Enter new API key..." /></div>' +
-    '<div class="form-group"><label class="toggle-wrap"><input type="checkbox" id="mm-local" ' + (!m || m.is_local ? "checked" : "") + ' /><span>Local / LAN model (no cloud key required)</span></label></div>' +
+    '<div class="form-group"><label>Model ID</label><input class="text-input" id="mm-mid" required value="' + escHtml(m ? m.model_id : "local-model") + '" /><div class="model-example-chips" id="mm-examples"></div></div>' +
+    '<div class="form-group"><label>API Key ' + (m && m.has_key ? "(saved: " + escHtml(m.key_hint) + ", leave blank to keep)" : "(stored locally in SQLite, masked)") + '</label><input type="password" class="text-input" id="mm-key" placeholder="Paste API key (leave blank for local models)..." /></div>' +
+    '<div class="form-group"><label class="toggle-wrap"><input type="checkbox" id="mm-local" ' + (!m || m.is_local ? "checked" : "") + ' /><span>Local / LAN model (free; counts toward $ Saved vs Cloud)</span></label></div>' +
     '<div class="card-footer">' + (isEdit && m.id !== "local-llama" ? '<button type="button" class="btn btn-danger btn-sm" id="mm-del">Delete</button>' : "<span></span>") +
     '<button type="submit" class="btn btn-primary">Save Model</button></div></form>'
   );
+  document.querySelectorAll("[data-preset-id]").forEach((btn) => {
+    btn.onclick = () => {
+      const p = presets.find((x) => x.id === btn.dataset.presetId);
+      if (!p) return;
+      $("#mm-name").value = p.name;
+      $("#mm-prov").value = p.provider;
+      $("#mm-url").value = p.base_url;
+      $("#mm-mid").value = p.default_model_id;
+      $("#mm-local").checked = !!p.is_local;
+      const exEl = $("#mm-examples");
+      if (exEl) {
+        exEl.innerHTML = (p.examples || []).map((ex) => '<button type="button" class="model-example-chip" data-ex-mid="' + escHtml(ex) + '">' + escHtml(ex) + '</button>').join("");
+        exEl.querySelectorAll("[data-ex-mid]").forEach((cb) => { cb.onclick = () => { $("#mm-mid").value = cb.dataset.exMid; }; });
+      }
+      toast("Preset loaded: " + p.name);
+    };
+  });
   $("#mod-form").onsubmit = async (ev) => {
     ev.preventDefault();
     const payload = { name: $("#mm-name").value, provider: $("#mm-prov").value, base_url: $("#mm-url").value, model_id: $("#mm-mid").value, is_local: $("#mm-local").checked };
@@ -821,7 +953,8 @@ async function init() {
     if (!state.activeChatId) return;
     const mid = $("#chat-model-select").value;
     await api("/api/chats/" + state.activeChatId, { method: "PUT", body: JSON.stringify({ model_id: mid }) });
-    const m = getModel(mid); $("#composer-hint").textContent = "Model: " + (m ? m.name : mid);
+    const m = getModel(mid); $("#composer-hint").textContent = "Model: " + (m ? modelOptionLabel(m) : mid); updateChatModelBadge(mid);
+    syncHeaderModelSelect(mid);
   };
   $("#chat-tools-toggle").onchange = async () => {
     if (!state.activeChatId) return;
@@ -1337,11 +1470,13 @@ function hideToolMarkup(text) {
   t = t.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "");
   const fence = String.fromCharCode(96, 96, 96);
   const re = new RegExp(fence + "(?:tool|json)?\\s*(\\{[\\s\\S]*?\\})\\s*" + fence, "g");
-  t = t.replace(re, (m, body) => /"(tool|name)"\s*:\s*"(read_file|list_dir|web_fetch|web_search|browser_open|audit_url|write_staging_file|package_staging_zip|list_workspace_files|read_workspace_file|write_workspace_file|append_workspace_file|create_csv|create_zip|copy_to_desktop|csv_summary|hostinger_list_staging|hostinger_upload_staging|write_file|run_command)"/.test(body) ? "" : m);
+  t = t.replace(/\[TOOL:\s*mcp__[a-zA-Z0-9_-]+\s*\][\s\S]*?(?:\[\/TOOL\]|$)/gi, "");
+  t = t.replace(re, (m, body) => /"(tool|name)"\s*:\s*"(mcp__[a-zA-Z0-9_-]+|read_file|list_dir|web_fetch|web_search|browser_open|audit_url|write_staging_file|package_staging_zip|list_workspace_files|read_workspace_file|write_workspace_file|append_workspace_file|create_csv|create_zip|copy_to_desktop|csv_summary|hostinger_list_staging|hostinger_upload_staging|write_file|run_command)"/.test(body) ? "" : m);
   return t;
 }
 
 function toolPillIcon(tool) {
+  if (tool && tool.startsWith("mcp__")) return "🔌";
   if (tool === "web_fetch") return "🌐";
   if (tool === "web_search") return "🔎";
   if (tool === "browser_open") return "🧭";
@@ -1839,6 +1974,7 @@ document.addEventListener("DOMContentLoaded", () => {
           toast(res.message || "Switched local model");
           if (state.activeChatId) {
             $("#chat-model-select").value = "local-llama";
+            updateChatModelBadge("local-llama");
             await api("/api/chats/" + state.activeChatId, {
               method: "PUT",
               body: JSON.stringify({ model_id: "local-llama" }),
@@ -1859,8 +1995,9 @@ document.addEventListener("DOMContentLoaded", () => {
           });
         }
         const m = getModel(mid);
-        $("#composer-hint").textContent = "Model: " + (m ? m.name : mid);
-        toast("Active chat model: " + (m ? m.name : mid));
+        $("#composer-hint").textContent = "Model: " + (m ? modelOptionLabel(m) : mid);
+        updateChatModelBadge(mid);
+        toast("Active chat model: " + (m ? modelOptionLabel(m) : mid));
       }
     };
   }
@@ -2056,7 +2193,14 @@ function renderUsage(data) {
   set("#usage-all-tokens", fmtInt(at.total_tokens));
   set("#usage-all-avg", Number(at.avg_tok_s || 0).toFixed(1));
   set("#usage-all-saved", fmtUsd(at.saved_usd));
+  const cs = data.cloud_session || {}, ca = data.cloud_all_time || {};
+  set("#usage-cloud-session", fmtInt(cs.total_tokens) + (cs.total_tokens ? (" (" + fmtInt(cs.input_tokens) + " in / " + fmtInt(cs.output_tokens) + " out)") : ""));
+  set("#usage-cloud-all", fmtInt(ca.total_tokens) + (ca.total_tokens ? (" (" + fmtInt(ca.input_tokens) + " in / " + fmtInt(ca.output_tokens) + " out)") : ""));
   if (data.rates) set("#usage-rates", "Estimate vs $" + data.rates.input_usd_per_m + " / 1M input + $" + data.rates.output_usd_per_m + " / 1M output cloud rates.");
+  const tipCopy = saved > 0
+    ? ("You just kept " + fmtUsd(saved) + " out of a cloud API bill. Local Bot Studio stays free, so if it saved you real money, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support, not tax-deductible).")
+    : "Local Bot Studio stays free with no token fees. If it saves you real money on cloud AI, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support, not tax-deductible).";
+  set("#usage-tip-text", tipCopy);
 }
 
 async function refreshUsage() {
@@ -2102,7 +2246,7 @@ function setBenchStep(id, text, cls) {
 
 function openBenchmark() {
   const m = getModel(activeModelId());
-  $("#bench-model-name").textContent = m ? m.name : "Local model";
+  $("#bench-model-name").textContent = m ? modelOptionLabel(m) : "Local model";
   $("#bench-backdrop").classList.remove("hidden");
 }
 
@@ -2157,7 +2301,7 @@ function drawRigCard(card) {
   };
   ctx.font = "600 26px 'Segoe UI', Inter, Arial, sans-serif";
   ctx.fillStyle = "#dbe4f7";
-  ctx.fillText("Model: " + fit(card.model_name, 640), 60, 200);
+  ctx.fillText("Model: " + fit(stripEndpointText(card.model_name), 640), 60, 200);
   ctx.fillText("GPU: " + fit(card.gpu_name || "N/A", 380), 740, 200);
 
   const tiles = [
@@ -2208,7 +2352,7 @@ function rigStatsText(card) {
   const na = (v, suffix) => (v === null || v === undefined ? "N/A" : v + suffix);
   return [
     "Local Bot Studio by Launch Tavern - Rig Score Card",
-    "Model: " + card.model_name,
+    "Model: " + stripEndpointText(card.model_name),
     "GPU: " + (card.gpu_name || "N/A"),
     "Rig score: " + card.score,
     "Avg tok/s: " + card.avg_tok_s.toFixed(1),
@@ -2324,3 +2468,657 @@ function initBenchmark() {
 }
 
 document.addEventListener("DOMContentLoaded", () => { initUsageTicker(); initBenchmark(); });
+
+
+// ---------------- v1.8.0 Store, MCP Connector Manager & One-Click Browser Setup ----------------
+const storeState = {
+  cat: "all",
+  query: "",
+  catalog: null,
+  browser: null,
+  browserTestResult: null,
+};
+
+async function loadBrowserStatus() {
+  try {
+    const res = await api("/api/browser/status");
+    storeState.browser = res.browser;
+    renderBrowserCards();
+  } catch (_) {}
+}
+
+function browserCardHtml(b) {
+  if (!b) return '<div class="browser-setup-card"><span class="muted">Checking browser status...</span></div>';
+  const pillCls = !b.enabled ? "badge-runtime" : (b.ready ? "badge-runtime badge-connected" : "badge-runtime badge-error");
+  const pillTxt = !b.enabled ? "Paused" : (b.ready ? ("Ready: " + b.engine) : "Needs Setup");
+  const testOut = storeState.browserTestResult
+    ? '<div class="browser-test-out">' + escHtml(storeState.browserTestResult) + '</div>'
+    : "";
+  return (
+    '<div class="browser-setup-card">' +
+      '<div class="browser-setup-top">' +
+        '<div>' +
+          '<div class="store-card-title">Local Browser Engine (Playwright Chromium / Chrome / Edge)</div>' +
+          '<div class="mcp-row-meta">' + escHtml(b.message || "") + '</div>' +
+        '</div>' +
+        '<span class="' + pillCls + '">' + escHtml(pillTxt) + '</span>' +
+      '</div>' +
+      '<div class="browser-setup-controls">' +
+        '<label class="toggle-wrap"><input type="checkbox" class="js-browser-enabled" ' + (b.enabled ? "checked" : "") + ' /><span>Enable Browser Tools for Bots</span></label>' +
+        '<label class="toolbar-label">Mode: ' +
+          '<select class="select-input js-browser-mode" style="width:auto;display:inline-block">' +
+            '<option value="headless"' + (b.mode === "headless" ? " selected" : "") + '>Headless (background)</option>' +
+            '<option value="visible"' + (b.mode === "visible" ? " selected" : "") + '>Visible Browser</option>' +
+          '</select>' +
+        '</label>' +
+        '<button type="button" class="btn btn-sm btn-primary js-browser-install">⬇ Install / Repair Browser</button>' +
+        '<button type="button" class="btn btn-sm btn-secondary js-browser-test">⚡ Test Browser</button>' +
+      '</div>' +
+      '<div class="mcp-row-meta">Safety note: Bots browse public pages read-only in a temporary incognito session with no saved logins or cookies.</div>' +
+      testOut +
+    '</div>'
+  );
+}
+
+function renderBrowserCards() {
+  const htmlStr = browserCardHtml(storeState.browser);
+  const el1 = $("#store-browser-card");
+  const el2 = $("#settings-browser-card");
+  if (el1) el1.innerHTML = htmlStr;
+  if (el2) el2.innerHTML = htmlStr;
+  [el1, el2].forEach((container) => {
+    if (!container) return;
+    const en = container.querySelector(".js-browser-enabled");
+    const md = container.querySelector(".js-browser-mode");
+    const inst = container.querySelector(".js-browser-install");
+    const tst = container.querySelector(".js-browser-test");
+    if (en) en.onchange = async () => {
+      const r = await api("/api/browser/settings", { method: "POST", body: JSON.stringify({ enabled: en.checked }) });
+      storeState.browser = r.browser;
+      renderBrowserCards();
+      toast(en.checked ? "Browser tools enabled" : "Browser tools paused");
+    };
+    if (md) md.onchange = async () => {
+      const r = await api("/api/browser/settings", { method: "POST", body: JSON.stringify({ mode: md.value }) });
+      storeState.browser = r.browser;
+      renderBrowserCards();
+      toast("Browser mode: " + md.value);
+    };
+    if (inst) inst.onclick = async () => {
+      inst.disabled = true;
+      inst.textContent = "Installing Chromium...";
+      try {
+        const r = await api("/api/browser/install", { method: "POST", body: "{}" });
+        storeState.browser = r.browser || r.status;
+        storeState.browserTestResult = r.message || "Browser installed.";
+        toast(r.ok ? "Browser installed and ready" : "Browser install had an issue");
+      } catch (err) {
+        storeState.browserTestResult = "Install error: " + err.message;
+        toast("Browser install failed: " + err.message);
+      }
+      renderBrowserCards();
+    };
+    if (tst) tst.onclick = async () => {
+      tst.disabled = true;
+      tst.textContent = "Testing...";
+      try {
+        const r = await api("/api/browser/test", { method: "POST", body: "{}" });
+        if (r.browser) storeState.browser = r.browser;
+        if (r.ok) {
+          storeState.browserTestResult = "Live Browser Test PASSED (" + r.engine + ", " + r.elapsed_ms + " ms, extracted " + r.chars + " chars): " + (r.excerpt || "").slice(0, 140);
+          toast("Browser test passed!");
+        } else {
+          storeState.browserTestResult = "Browser test failed: " + (r.error || "Unknown error");
+          toast("Browser test failed");
+        }
+      } catch (err) {
+        storeState.browserTestResult = "Browser test error: " + err.message;
+        toast("Browser test error");
+      }
+      renderBrowserCards();
+    };
+  });
+}
+
+async function loadStore() {
+  try {
+    const res = await api("/api/store/catalog");
+    storeState.catalog = res;
+    storeState.browser = res.browser;
+    renderBrowserCards();
+    renderStore();
+  } catch (err) {
+    toast("Could not load Store: " + err.message);
+  }
+}
+
+function _matchesStoreQuery(parts) {
+  const q = (storeState.query || "").trim().toLowerCase();
+  if (!q) return true;
+  return parts.join(" ").toLowerCase().includes(q);
+}
+
+function renderStore() {
+  const catData = storeState.catalog;
+  if (!catData) return;
+  const cat = storeState.cat || "all";
+
+  const instWrap = $("#store-installed-mcp-wrap");
+  const instList = $("#store-installed-mcp-list");
+  const instServers = catData.installed_mcp_servers || [];
+  if (instWrap && instList) {
+    const showInst = instServers.length > 0 && (cat === "all" || cat === "mcp");
+    instWrap.classList.toggle("hidden", !showInst);
+    if (showInst) {
+      $("#store-installed-mcp-count").textContent = instServers.length + " installed";
+      instList.innerHTML = instServers.map((srv) => {
+        const stCls = srv.status === "connected" ? "badge-runtime badge-connected" : (srv.status === "error" ? "badge-runtime badge-error" : "badge-runtime");
+        const stTxt = srv.status === "connected" ? ("Connected (" + srv.tool_count + " tools)") : (srv.status === "error" ? "Error" : "Not tested yet");
+        const targetTxt = srv.transport === "http" ? ("HTTP: " + srv.url) : ("stdio: " + srv.command + " " + (srv.args || []).join(" "));
+        const toolsHtml = (srv.tools || []).length
+          ? '<div class="mcp-row-tools">' + srv.tools.slice(0, 12).map((t) => '<span class="mcp-tool-chip" title="' + escHtml(t.description || "") + '">mcp__' + escHtml(srv.slug) + '__' + escHtml(t.name) + '</span>').join("") + (srv.tools.length > 12 ? '<span class="muted">+' + (srv.tools.length - 12) + ' more</span>' : "") + '</div>'
+          : "";
+        const errHtml = srv.last_error ? '<div class="mcp-row-meta" style="color:var(--danger)">' + escHtml(srv.last_error) + '</div>' : "";
+        return (
+          '<div class="mcp-row" data-mcp-row="' + escHtml(srv.id) + '">' +
+            '<div class="mcp-row-top">' +
+              '<div><strong>🔌 ' + escHtml(srv.name) + '</strong> <span class="badge-runtime">' + escHtml(srv.transport) + '</span></div>' +
+              '<span class="' + stCls + '">' + escHtml(stTxt) + '</span>' +
+            '</div>' +
+            '<div class="mcp-row-meta"><code>' + escHtml(targetTxt) + '</code></div>' +
+            errHtml + toolsHtml +
+            '<div class="mcp-row-actions">' +
+              '<button type="button" class="btn btn-xs btn-primary" data-mcp-test="' + escHtml(srv.id) + '">⚡ Test &amp; Discover Tools</button>' +
+              '<button type="button" class="btn btn-xs btn-secondary" data-mcp-edit="' + escHtml(srv.id) + '">Configure</button>' +
+              '<label class="toggle-wrap"><input type="checkbox" data-mcp-toggle-enabled="' + escHtml(srv.id) + '" ' + (srv.enabled ? "checked" : "") + ' /><span>Enabled</span></label>' +
+              '<label class="toggle-wrap"><input type="checkbox" data-mcp-toggle-auto="' + escHtml(srv.id) + '" ' + (srv.auto_approve_reads ? "checked" : "") + ' /><span>Auto-approve reads</span></label>' +
+              '<button type="button" class="btn btn-xs btn-danger" data-mcp-del="' + escHtml(srv.id) + '">Uninstall</button>' +
+            '</div>' +
+          '</div>'
+        );
+      }).join("");
+    }
+  }
+
+  const bWrap = $("#store-browser-wrap");
+  if (bWrap) {
+    const showBrowser = (cat === "all" || cat === "browser") && _matchesStoreQuery(["browser", "playwright", "chromium", "web", "headless"]);
+    bWrap.classList.toggle("hidden", !showBrowser);
+  }
+
+  const sections = [];
+
+  if (cat === "all" || cat === "mcp") {
+    const items = (catData.mcp_connectors || []).filter((c) => _matchesStoreQuery([c.name, c.description, c.runtime, c.slug]));
+    if (items.length) {
+      sections.push(
+        '<div class="store-section">' +
+          '<div class="store-section-head"><h3>🔌 Curated MCP Connectors</h3><span class="muted">Official open-source Model Context Protocol servers</span></div>' +
+          '<div class="store-grid">' +
+            items.map((c) => {
+              const isCustom = c.transport === "custom";
+              const stBadge = c.installed
+                ? (c.server && c.server.status === "connected"
+                    ? '<span class="badge-runtime badge-connected">Connected (' + c.server.tool_count + ')</span>'
+                    : '<span class="badge-runtime badge-installed">Installed</span>')
+                : "";
+              const actionBtn = isCustom
+                ? '<button type="button" class="btn btn-xs btn-primary" data-store-open-custom="1">Add Custom MCP</button><button type="button" class="btn btn-xs btn-secondary" data-store-open-json="1">Paste JSON</button>'
+                : (c.installed
+                    ? '<button type="button" class="btn btn-xs btn-primary" data-mcp-test="' + escHtml(c.server.id) + '">⚡ Test</button><button type="button" class="btn btn-xs btn-secondary" data-store-config-mcp="' + escHtml(c.id) + '">Configure</button><button type="button" class="btn btn-xs btn-danger" data-mcp-del="' + escHtml(c.server.id) + '">Uninstall</button>'
+                    : '<button type="button" class="btn btn-xs btn-primary" data-store-install-mcp="' + escHtml(c.id) + '">Install</button>');
+              return (
+                '<div class="store-card">' +
+                  '<div class="store-card-top">' +
+                    '<div class="store-card-title-wrap"><span class="store-card-icon">' + escHtml(c.icon) + '</span><span class="store-card-title">' + escHtml(c.name) + '</span></div>' +
+                    '<span class="badge-runtime">' + escHtml(c.runtime) + '</span>' +
+                  '</div>' +
+                  '<div class="store-card-desc">' + escHtml(c.description) + '</div>' +
+                  '<div class="store-card-badges">' + stBadge + '</div>' +
+                  '<div class="store-card-actions">' + actionBtn + '</div>' +
+                '</div>'
+              );
+            }).join("") +
+          '</div>' +
+        '</div>'
+      );
+    }
+  }
+
+  if (cat === "all" || cat === "bots") {
+    const bots = (catData.starter_bots || []).filter((b) => _matchesStoreQuery([b.name, b.role, b.description]));
+    if (bots.length) {
+      sections.push(
+        '<div class="store-section">' +
+          '<div class="store-section-head"><h3>🤖 Starter Bot Templates</h3><span class="muted">One-click specialists added straight to your team</span></div>' +
+          '<div class="store-grid">' +
+            bots.map((b) => (
+              '<div class="store-card">' +
+                '<div class="store-card-top">' +
+                  '<div class="store-card-title-wrap"><span class="store-card-icon">' + escHtml(b.emoji) + '</span><span class="store-card-title">' + escHtml(b.name) + '</span></div>' +
+                  (b.installed ? '<span class="badge-runtime badge-installed">In Team</span>' : '<span class="badge-runtime">Starter Bot</span>') +
+                '</div>' +
+                '<div class="mcp-row-meta">' + escHtml(b.role) + '</div>' +
+                '<div class="store-card-desc">' + escHtml(b.description) + '</div>' +
+                '<div class="store-card-actions">' +
+                  (b.installed
+                    ? '<button type="button" class="btn btn-xs btn-secondary" data-store-open-bot="' + escHtml(b.id) + '">Open Chat</button><button type="button" class="btn btn-xs btn-danger" data-store-uninstall-bot="' + escHtml(b.id) + '">Remove</button>'
+                    : '<button type="button" class="btn btn-xs btn-primary" data-store-install-bot="' + escHtml(b.id) + '">+ Add Bot to Team</button>') +
+                '</div>' +
+              '</div>'
+            )).join("") +
+          '</div>' +
+        '</div>'
+      );
+    }
+  }
+
+  if (cat === "all" || cat === "skills") {
+    const skills = (catData.skills || []).filter((sk) => _matchesStoreQuery([sk.title, sk.description, sk.category]));
+    if (skills.length) {
+      sections.push(
+        '<div class="store-section">' +
+          '<div class="store-section-head"><h3>📚 Skills &amp; Workflow Packs</h3><span class="muted">Added to your Knowledge library so every bot can follow them</span></div>' +
+          '<div class="store-grid">' +
+            skills.map((sk) => (
+              '<div class="store-card">' +
+                '<div class="store-card-top">' +
+                  '<div class="store-card-title-wrap"><span class="store-card-icon">' + escHtml(sk.icon) + '</span><span class="store-card-title">' + escHtml(sk.title) + '</span></div>' +
+                  (sk.installed ? '<span class="badge-runtime badge-installed">Installed</span>' : '<span class="badge-runtime">Skill Pack</span>') +
+                '</div>' +
+                '<div class="store-card-desc">' + escHtml(sk.description) + '</div>' +
+                '<div class="store-card-actions">' +
+                  (sk.installed
+                    ? '<button type="button" class="btn btn-xs btn-danger" data-store-uninstall-skill="' + escHtml(sk.id) + '">Remove Skill</button>'
+                    : '<button type="button" class="btn btn-xs btn-primary" data-store-install-skill="' + escHtml(sk.id) + '">+ Install Skill</button>') +
+                '</div>' +
+              '</div>'
+            )).join("") +
+          '</div>' +
+        '</div>'
+      );
+    }
+  }
+
+  const secEl = $("#store-catalog-sections");
+  if (secEl) {
+    secEl.innerHTML = sections.length ? sections.join("") : '<div class="muted" style="padding:18px 0">No matching Store items found.</div>';
+  }
+}
+
+function openCuratedMcpModal(connector) {
+  const fields = connector.fields || [];
+  const fieldsHtml = fields.map((f) => (
+    '<div class="form-group">' +
+      '<label>' + escHtml(f.label) + (f.required ? " *" : "") + '</label>' +
+      '<input type="' + escHtml(f.type || "text") + '" class="text-input" id="cmcp-f-' + escHtml(f.key) + '" placeholder="' + escHtml(f.placeholder || "") + '" ' + (f.required ? "required" : "") + ' />' +
+    '</div>'
+  )).join("");
+
+  openModal("Install MCP: " + connector.name,
+    '<form id="curated-mcp-form">' +
+      '<p class="muted">' + escHtml(connector.description) + ' (Runtime: ' + escHtml(connector.runtime) + ')</p>' +
+      fieldsHtml +
+      '<div class="form-group"><label class="toggle-wrap"><input type="checkbox" id="cmcp-auto" checked /><span>Auto-approve read-only tools</span></label></div>' +
+      '<div class="card-footer"><span></span><button type="submit" class="btn btn-primary">Save &amp; Install</button></div>' +
+    '</form>'
+  );
+  $("#curated-mcp-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const env = {};
+    const args = (connector.args_template || []).slice();
+    for (const f of fields) {
+      const val = ($("#cmcp-f-" + f.key) && $("#cmcp-f-" + f.key).value || "").trim();
+      if (f.target === "env") {
+        env[f.key] = val;
+      } else if (f.target === "arg") {
+        for (let i = 0; i < args.length; i++) {
+          args[i] = args[i].replace("{" + f.key + "}", val);
+        }
+      }
+    }
+    await api("/api/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify({
+        name: connector.name,
+        slug: connector.slug,
+        transport: connector.transport || "stdio",
+        command: connector.command,
+        args,
+        env,
+        enabled: true,
+        auto_approve_reads: $("#cmcp-auto").checked,
+      }),
+    });
+    closeModal();
+    toast("Installed MCP: " + connector.name);
+    await loadStore();
+  };
+}
+
+function openCustomMcpModal(srv = null) {
+  const isEdit = !!srv;
+  const transport = srv ? srv.transport : "stdio";
+  openModal(isEdit ? ("Configure MCP: " + srv.name) : "Add Custom MCP Server",
+    '<form id="custom-mcp-form">' +
+      '<div class="form-group"><label>Server Name</label><input class="text-input" id="mcp-name" required value="' + escHtml(srv ? srv.name : "") + '" placeholder="e.g. Local Files or Company API" /></div>' +
+      '<div class="form-group"><label>Transport</label><select class="select-input" id="mcp-transport"><option value="stdio"' + (transport === "stdio" ? " selected" : "") + '>stdio (Local Command: npx, uvx, python)</option><option value="http"' + (transport === "http" ? " selected" : "") + '>HTTP / Streamable SSE URL</option></select></div>' +
+      '<div id="mcp-stdio-fields">' +
+        '<div class="form-group"><label>Command</label><input class="text-input" id="mcp-cmd" value="' + escHtml(srv ? srv.command : "npx") + '" placeholder="npx, uvx, python3, node..." /></div>' +
+        '<div class="form-group"><label>Arguments (one per line)</label><textarea class="text-input" id="mcp-args" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-memory">' + escHtml(srv ? (srv.args || []).join("\n") : "") + '</textarea></div>' +
+        '<div class="form-group"><label>Environment Variables (KEY=VALUE, one per line; stored locally &amp; masked)</label><textarea class="text-input" id="mcp-env" rows="2" placeholder="' + ((srv && srv.env_masked && Object.keys(srv.env_masked).length) ? "Saved (leave blank to keep)" : "API_KEY=your_token") + '"></textarea></div>' +
+      '</div>' +
+      '<div id="mcp-http-fields">' +
+        '<div class="form-group"><label>Server URL</label><input class="text-input" id="mcp-url" value="' + escHtml(srv ? srv.url : "") + '" placeholder="https://example.com/mcp" /></div>' +
+        '<div class="form-group"><label>HTTP Headers (Key: Value, one per line)</label><textarea class="text-input" id="mcp-headers" rows="2" placeholder="' + ((srv && srv.headers_masked && Object.keys(srv.headers_masked).length) ? "Saved (leave blank to keep)" : "Authorization: Bearer ...") + '"></textarea></div>' +
+      '</div>' +
+      '<div class="form-group"><label class="toggle-wrap"><input type="checkbox" id="mcp-auto" ' + (!srv || srv.auto_approve_reads ? "checked" : "") + ' /><span>Auto-approve read-only tools</span></label></div>' +
+      '<div class="card-footer"><span></span><button type="submit" class="btn btn-primary">' + (isEdit ? "Save Changes" : "Add MCP Server") + '</button></div>' +
+    '</form>'
+  );
+  const toggleFields = () => {
+    const isHttp = $("#mcp-transport").value === "http";
+    $("#mcp-stdio-fields").classList.toggle("hidden", isHttp);
+    $("#mcp-http-fields").classList.toggle("hidden", !isHttp);
+  };
+  $("#mcp-transport").onchange = toggleFields;
+  toggleFields();
+
+  $("#custom-mcp-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const t = $("#mcp-transport").value;
+    const args = ($("#mcp-args").value || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    const env = {};
+    ($("#mcp-env").value || "").split(/\r?\n/).forEach((line) => {
+      const idx = line.indexOf("=");
+      if (idx > 0) env[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    });
+    const headers = {};
+    ($("#mcp-headers").value || "").split(/\r?\n/).forEach((line) => {
+      const idx = line.indexOf(":");
+      if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    });
+    const payload = {
+      name: $("#mcp-name").value.trim(),
+      transport: t,
+      command: $("#mcp-cmd").value.trim(),
+      args,
+      url: $("#mcp-url").value.trim(),
+      env,
+      headers,
+      enabled: true,
+      auto_approve_reads: $("#mcp-auto").checked,
+    };
+    if (isEdit) await api("/api/mcp/servers/" + srv.id, { method: "PUT", body: JSON.stringify(payload) });
+    else await api("/api/mcp/servers", { method: "POST", body: JSON.stringify(payload) });
+    closeModal();
+    toast(isEdit ? "MCP server updated" : "MCP server added");
+    await loadStore();
+  };
+}
+
+function openMcpJsonImportModal() {
+  const sample = JSON.stringify({
+    mcpServers: {
+      memory: { command: "npx", args: ["-y", "@modelcontextprotocol/server-memory"] }
+    }
+  }, null, 2);
+  openModal("Paste MCP JSON (Cursor / Claude Desktop Format)",
+    '<form id="mcp-json-form">' +
+      '<p class="muted">Paste any standard <code>mcpServers</code> JSON block (stdio command/args or HTTP url).</p>' +
+      '<div class="form-group"><textarea class="text-input" id="mcp-json-input" rows="10" required placeholder="' + escHtml(sample) + '"></textarea></div>' +
+      '<div class="card-footer"><span></span><button type="submit" class="btn btn-primary">Import MCP Servers</button></div>' +
+    '</form>'
+  );
+  $("#mcp-json-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    try {
+      const r = await api("/api/mcp/import", { method: "POST", body: JSON.stringify({ json_text: $("#mcp-json-input").value }) });
+      closeModal();
+      toast("Imported " + (r.count || 0) + " MCP server(s)");
+      await loadStore();
+    } catch (err) {
+      toast("Import error: " + err.message);
+    }
+  };
+}
+
+function initStorePanel() {
+  const pasteBtn = $("#btn-mcp-paste-json");
+  const customBtn = $("#btn-mcp-add-custom");
+  const searchEl = $("#store-search");
+  if (pasteBtn) pasteBtn.onclick = openMcpJsonImportModal;
+  if (customBtn) customBtn.onclick = () => openCustomMcpModal(null);
+  if (searchEl) searchEl.oninput = () => { storeState.query = searchEl.value; renderStore(); };
+  document.querySelectorAll(".store-filter-btn").forEach((b) => {
+    b.onclick = () => {
+      storeState.cat = b.dataset.storeCat || "all";
+      document.querySelectorAll(".store-filter-btn").forEach((x) => x.classList.toggle("active", x === b));
+      renderStore();
+    };
+  });
+
+  const panel = $("#panel-store");
+  if (!panel) return;
+  panel.addEventListener("click", async (e) => {
+    const t = e.target;
+    const openCustom = t.closest("[data-store-open-custom]");
+    if (openCustom) { openCustomMcpModal(null); return; }
+    const openJson = t.closest("[data-store-open-json]");
+    if (openJson) { openMcpJsonImportModal(); return; }
+
+    const instMcp = t.closest("[data-store-install-mcp], [data-store-config-mcp]");
+    if (instMcp) {
+      const cid = instMcp.dataset.storeInstallMcp || instMcp.dataset.storeConfigMcp;
+      const c = (storeState.catalog && storeState.catalog.mcp_connectors || []).find((x) => x.id === cid);
+      if (c) openCuratedMcpModal(c);
+      return;
+    }
+
+    const editMcp = t.closest("[data-mcp-edit]");
+    if (editMcp) {
+      const srv = (storeState.catalog && storeState.catalog.installed_mcp_servers || []).find((x) => x.id === editMcp.dataset.mcpEdit);
+      if (srv) openCustomMcpModal(srv);
+      return;
+    }
+
+    const testMcp = t.closest("[data-mcp-test]");
+    if (testMcp) {
+      const sid = testMcp.dataset.mcpTest;
+      const orig = testMcp.textContent;
+      testMcp.disabled = true;
+      testMcp.textContent = "Testing...";
+      try {
+        const r = await api("/api/mcp/servers/" + sid + "/test", { method: "POST", body: "{}" });
+        if (r.ok) toast("Connected! Discovered " + (r.tools || []).length + " tool(s)");
+        else toast("MCP error: " + (r.error || "Connection failed"));
+      } catch (err) {
+        toast("MCP test failed: " + err.message);
+      }
+      testMcp.disabled = false;
+      testMcp.textContent = orig;
+      await loadStore();
+      return;
+    }
+
+    const delMcp = t.closest("[data-mcp-del]");
+    if (delMcp) {
+      await api("/api/mcp/servers/" + delMcp.dataset.mcpDel, { method: "DELETE" });
+      toast("MCP server uninstalled");
+      await loadStore();
+      return;
+    }
+
+    const instBot = t.closest("[data-store-install-bot]");
+    if (instBot) {
+      await api("/api/store/install-bot", { method: "POST", body: JSON.stringify({ id: instBot.dataset.storeInstallBot }) });
+      toast("Starter bot added to your team");
+      await loadBotsAndModels();
+      await loadStore();
+      return;
+    }
+
+    const uninstBot = t.closest("[data-store-uninstall-bot]");
+    if (uninstBot) {
+      await api("/api/store/uninstall-bot/" + uninstBot.dataset.storeUninstallBot, { method: "DELETE" });
+      toast("Bot removed from team");
+      await loadBotsAndModels();
+      await loadStore();
+      return;
+    }
+
+    const openBot = t.closest("[data-store-open-bot]");
+    if (openBot) {
+      state.activeBotId = openBot.dataset.storeOpenBot;
+      renderBots();
+      await loadChatsForBot(state.activeBotId);
+      switchTab("chat");
+      return;
+    }
+
+    const instSkill = t.closest("[data-store-install-skill]");
+    if (instSkill) {
+      await api("/api/store/install-skill", { method: "POST", body: JSON.stringify({ id: instSkill.dataset.storeInstallSkill }) });
+      toast("Skill installed to Knowledge library");
+      await loadStore();
+      return;
+    }
+
+    const uninstSkill = t.closest("[data-store-uninstall-skill]");
+    if (uninstSkill) {
+      await api("/api/store/uninstall-skill/" + uninstSkill.dataset.storeUninstallSkill, { method: "DELETE" });
+      toast("Skill removed");
+      await loadStore();
+      return;
+    }
+  });
+
+  panel.addEventListener("change", async (e) => {
+    const t = e.target;
+    if (t.dataset && t.dataset.mcpToggleEnabled) {
+      await api("/api/mcp/servers/" + t.dataset.mcpToggleEnabled, { method: "PUT", body: JSON.stringify({ enabled: t.checked }) });
+      toast(t.checked ? "MCP server enabled" : "MCP server disabled");
+      await loadStore();
+    } else if (t.dataset && t.dataset.mcpToggleAuto) {
+      await api("/api/mcp/servers/" + t.dataset.mcpToggleAuto, { method: "PUT", body: JSON.stringify({ auto_approve_reads: t.checked }) });
+      toast(t.checked ? "Auto-approve reads ON" : "All calls require approval");
+      await loadStore();
+    }
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => { initStorePanel(); });
+
+
+// ---------------- v1.8.0 Local Knowledge Base ----------------
+function kbHighlight(text, query) {
+  let out = escHtml(text || "");
+  const terms = String(query || "").split(/[^\p{L}\p{N}_]+/u).filter((t) => t.length > 1).slice(0, 12);
+  for (const t of terms) {
+    const safe = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    try { out = out.replace(new RegExp("(" + safe + ")", "gi"), "<mark>$1</mark>"); } catch (_) {}
+  }
+  return out;
+}
+
+async function loadKbDocs() {
+  const list = $("#kbdocs-list");
+  if (!list) return;
+  try {
+    const d = await api("/api/kb/documents");
+    const stats = $("#kbdocs-stats");
+    if (stats) stats.textContent = (d.total_documents || 0) + " documents · " + (d.total_pages || 0) + " pages · " + (d.total_chunks || 0) + " chunks · " + (d.fts5 ? "FTS5 full-text search ready" : "FTS5 unavailable, using fallback search") + (d.pypdf ? "" : " · optional: pip install pypdf for complex PDFs");
+    const emb = $("#kbdocs-embeddings");
+    if (emb) emb.checked = !!d.embeddings_enabled;
+    const docs = d.documents || [];
+    if (!docs.length) { list.innerHTML = '<div class="muted">No documents indexed yet. Drop files above or index a folder.</div>'; return; }
+    list.innerHTML = docs.map((doc) => '<div class="kbdocs-item">' +
+      '<span class="kbdocs-name">' + escHtml(doc.filename) + '</span>' +
+      '<span class="pill kbdocs-type">' + escHtml(String(doc.file_type || "").toUpperCase()) + '</span>' +
+      '<span class="muted">' + (doc.page_count || 0) + (doc.page_count === 1 ? " page" : " pages") + '</span>' +
+      '<span class="muted">' + (doc.chunk_count || 0) + (doc.chunk_count === 1 ? " chunk" : " chunks") + '</span>' +
+      '<button type="button" class="btn btn-xs btn-danger" data-kbdoc-remove="' + escHtml(doc.id) + '">Remove</button>' +
+      '</div>').join("");
+  } catch (e) {
+    list.innerHTML = '<div class="muted">Could not load documents: ' + escHtml(e.message) + '</div>';
+  }
+}
+
+function kbSetStatus(text) { const el = $("#kbdocs-status"); if (el) el.textContent = text || ""; }
+
+async function kbUploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  kbSetStatus("Indexing " + files.length + (files.length === 1 ? " file..." : " files..."));
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f, f.name);
+  try {
+    const res = await fetch("/api/kb/upload", { method: "POST", body: fd });
+    const d = await res.json().catch(() => ({}));
+    const failed = (d.results || []).filter((r) => !r.ok);
+    kbSetStatus("Indexed " + (d.indexed || 0) + " of " + files.length + "." + (failed.length ? " " + failed.map((r) => r.filename + ": " + r.error).join(" | ") : ""));
+  } catch (e) {
+    kbSetStatus("Upload failed: " + e.message);
+  }
+  await loadKbDocs();
+}
+
+async function kbIndexFolder() {
+  const inp = $("#kbdocs-folder-input");
+  const folder = (inp && inp.value || "").trim();
+  if (!folder) { kbSetStatus("Enter a folder path first."); return; }
+  kbSetStatus("Indexing folder...");
+  try {
+    const d = await api("/api/kb/index-folder", { method: "POST", body: JSON.stringify({ path: folder }) });
+    const folderErrors = (d.errors || []).filter((r) => r && r.error);
+    kbSetStatus("Indexed " + (d.indexed || 0) + " files from the folder" + (d.failed ? ", " + d.failed + " could not be read" : "") + "." + (folderErrors.length ? " " + folderErrors.map((r) => (r.filename ? r.filename + ": " : "") + r.error).join(" | ") : ""));
+  } catch (e) {
+    kbSetStatus("Folder index failed: " + e.message);
+  }
+  await loadKbDocs();
+}
+
+async function kbSearch() {
+  const q = ($("#kbdocs-search-input") && $("#kbdocs-search-input").value || "").trim();
+  const box = $("#kbdocs-results");
+  if (!box) return;
+  if (!q) { box.innerHTML = ""; return; }
+  box.innerHTML = '<div class="muted">Searching...</div>';
+  try {
+    const d = await api("/api/kb/search", { method: "POST", body: JSON.stringify({ query: q, limit: 8 }) });
+    const rs = d.results || [];
+    if (!rs.length) { box.innerHTML = '<div class="muted">No matching passages found.</div>'; return; }
+    box.innerHTML = rs.map((r) => '<div class="kbdocs-result">' +
+      '<div class="kbdocs-cite">' + kbHighlight(r.filename, q) + ' <span class="pill">p. ' + escHtml(String(r.page_num)) + '</span> <span class="muted">score ' + escHtml(String(r.score)) + '</span></div>' +
+      '<div class="kbdocs-snippet">' + kbHighlight(r.snippet, q) + '</div></div>').join("");
+  } catch (e) {
+    box.innerHTML = '<div class="muted">Search failed: ' + escHtml(e.message) + '</div>';
+  }
+}
+
+function initKbDocs() {
+  const drop = $("#kbdocs-drop");
+  if (!drop) return;
+  const input = $("#kbdocs-file-input");
+  input.addEventListener("change", () => { kbUploadFiles(input.files); input.value = ""; });
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("dragover"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("dragover"); }));
+  drop.addEventListener("drop", (e) => { if (e.dataTransfer && e.dataTransfer.files) kbUploadFiles(e.dataTransfer.files); });
+  $("#kbdocs-folder-btn").onclick = kbIndexFolder;
+  $("#kbdocs-folder-input").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); kbIndexFolder(); } });
+  $("#kbdocs-search-btn").onclick = kbSearch;
+  $("#kbdocs-search-input").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); kbSearch(); } });
+  $("#kbdocs-embeddings").onchange = async (e) => {
+    try { await api("/api/kb/settings", { method: "POST", body: JSON.stringify({ embeddings_enabled: e.target.checked }) }); toast(e.target.checked ? "Local embeddings boost ON" : "Local embeddings boost OFF"); } catch (err) { toast(err.message); }
+  };
+  $("#kbdocs-list").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-kbdoc-remove]");
+    if (!btn) return;
+    try { await api("/api/kb/documents/" + btn.dataset.kbdocRemove, { method: "DELETE" }); kbSetStatus("Removed document."); } catch (err) { kbSetStatus(err.message); }
+    await loadKbDocs();
+  });
+  $$(".subtab-btn").forEach((b) => { if (b.dataset.subtab === "kbdocs") b.addEventListener("click", loadKbDocs); });
+  $$(".nav-btn").forEach((b) => { if (b.dataset.tab === "knowledge") b.addEventListener("click", loadKbDocs); });
+}
+
+document.addEventListener("DOMContentLoaded", () => { initKbDocs(); });

@@ -15,7 +15,7 @@
           <span class="brand-icon">⚡</span>
           <div>
             <div class="brand-title">Local Bot Studio</div>
-            <div class="brand-sub">by Launch Tavern · v1.7.0</div>
+            <div class="brand-sub">by Launch Tavern · v1.8.0</div>
           </div>
         </div>
         <button class="btn btn-sm btn-ghost" id="btn-new-bot" title="Create New Bot">+ Bot</button>
@@ -23,6 +23,7 @@
 
       <nav class="nav-tabs" aria-label="Workspace sections">
         <button class="nav-btn active" data-tab="chat">💬 Chat</button>
+        <button class="nav-btn" data-tab="store">🛍️ Store</button>
         <button class="nav-btn" data-tab="tasks">✅ Tasks <span class="badge" id="nav-tasks-badge">0</span></button>
         <button class="nav-btn" data-tab="knowledge">📚 Knowledge</button>
         <button class="nav-btn" data-tab="routines">⏱️ Routines</button>
@@ -47,7 +48,7 @@
           <button type="button" class="btn btn-xs btn-ghost archived-toggle-btn hidden" id="btn-toggle-archived">🗄 Archived (0)</button>
         </div>
       </div>
-      <div class="sidebar-credit">Built by <a href="https://launchtavern.com/local-bot-studio" target="_blank" rel="noopener">Launch Tavern</a></div>
+      <div class="sidebar-credit">Built by <a href="https://launchtavern.com/local-bot-studio" target="_blank" rel="noopener noreferrer">Launch Tavern</a> · <a href="https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e" target="_blank" rel="noopener noreferrer" id="sidebar-tip-link">Tip the Tavern</a></div>
     </aside>
 
     <!-- Main Workspace -->
@@ -68,14 +69,20 @@
               <div class="usage-pop-title">Speed &amp; Cloud Savings</div>
               <div class="usage-pop-grid">
                 <span>Last generation</span><strong id="usage-last">--</strong>
-                <span>Session tokens</span><strong id="usage-session-tokens">0</strong>
-                <span>Session avg tok/s</span><strong id="usage-session-avg">0</strong>
+                <span>Local session tokens</span><strong id="usage-session-tokens">0</strong>
+                <span>Local avg tok/s</span><strong id="usage-session-avg">0</strong>
                 <span>Session saved</span><strong id="usage-session-saved">$0.00</strong>
-                <span>All-time tokens</span><strong id="usage-all-tokens">0</strong>
+                <span>Local all-time tokens</span><strong id="usage-all-tokens">0</strong>
                 <span>All-time avg tok/s</span><strong id="usage-all-avg">0</strong>
                 <span>All-time saved</span><strong id="usage-all-saved">$0.00</strong>
+                <span>Cloud API (session)</span><strong id="usage-cloud-session">0</strong>
+                <span>Cloud API (all-time)</span><strong id="usage-cloud-all">0</strong>
               </div>
               <div class="usage-pop-note" id="usage-rates">Estimate vs $3 / 1M input + $15 / 1M output cloud rates.</div>
+              <div class="usage-tip-box" id="usage-tip-box">
+                <div class="usage-tip-text" id="usage-tip-text">Local Bot Studio stays free with no token fees. If it saves you real money on cloud AI, toss a few bucks in the tip jar to help Launch Tavern ship new updates (optional support, not tax-deductible).</div>
+                <a href="https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e" target="_blank" rel="noopener noreferrer" class="btn btn-xs btn-primary usage-tip-btn" id="btn-tip-popover">☕ Tip the Tavern</a>
+              </div>
               <button type="button" class="btn btn-xs btn-secondary" id="btn-usage-reset">Reset counters</button>
             </div>
           </div>
@@ -111,11 +118,12 @@
           <div class="toolbar-group">
             <label for="chat-model-select" class="toolbar-label">Model:</label>
             <select id="chat-model-select" class="select-input"></select>
+            <span class="pill pill-local" id="chat-model-badge">Local</span>
           </div>
           <div class="toolbar-group">
-            <label class="toggle-wrap" title="Allow bot to use read_file, list_dir, web_fetch, and approval-gated write_file / run_command">
+            <label class="toggle-wrap" title="Allow bot to use local tools, browser tools, and connected MCP server tools">
               <input type="checkbox" id="chat-tools-toggle" />
-              <span>Enable Local Tools</span>
+              <span>Enable Tools &amp; MCP</span>
             </label>
           </div>
           <div class="toolbar-group">
@@ -178,7 +186,7 @@
           ></textarea>
           <div class="composer-actions">
             <div class="composer-left-controls">
-              <span class="composer-hint" id="composer-hint">Default: Local llama-server (127.0.0.1:8080)</span>
+              <span class="composer-hint" id="composer-hint">Default: [Local] llama-server</span>
               <span class="mic-status hidden" id="mic-status">● Listening…</span>
               <label class="toggle-wrap mic-autosend-wrap" title="Automatically send message after you pause speaking">
                 <input type="checkbox" id="mic-autosend-toggle" />
@@ -192,6 +200,53 @@
             </div>
           </div>
         </form>
+      </section>
+
+      <!-- TAB: STORE -->
+      <section class="tab-panel" id="panel-store">
+        <div class="panel-header store-header">
+          <div>
+            <h2>🛍️ Store &amp; MCP Connectors</h2>
+            <p class="muted">Install MCP connectors, set up the local browser, and add starter bots or skills in one click.</p>
+          </div>
+          <p class="store-submit-note muted">
+            <a class="store-submit-link" id="store-submit-link" href="https://github.com/launchtavern/local-bot-studio/issues/new?title=Store+Submission%3A+&amp;labels=store-submission" target="_blank" rel="noopener noreferrer">Submit to Store</a>
+            <span>Built a useful MCP connector, starter bot, or skill? Submit it on GitHub for review.</span>
+          </p>
+          <div class="panel-actions store-header-actions">
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-mcp-paste-json">📋 Paste MCP JSON</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-mcp-add-custom">🔌 + Custom MCP</button>
+          </div>
+        </div>
+
+        <div class="store-controls">
+          <div class="store-filters" id="store-filters" role="tablist" aria-label="Store categories">
+            <button type="button" class="store-filter-btn active" data-store-cat="all">All</button>
+            <button type="button" class="store-filter-btn" data-store-cat="mcp">MCP Connectors</button>
+            <button type="button" class="store-filter-btn" data-store-cat="browser">Browser &amp; Web</button>
+            <button type="button" class="store-filter-btn" data-store-cat="bots">Starter Bots</button>
+            <button type="button" class="store-filter-btn" data-store-cat="skills">Skills &amp; Routines</button>
+          </div>
+          <input type="search" id="store-search" class="text-input store-search-input" placeholder="Search connectors, bots, skills..." aria-label="Search Store" />
+        </div>
+
+        <div id="store-installed-mcp-wrap" class="store-section hidden">
+          <div class="store-section-head">
+            <h3>Installed MCP Servers</h3>
+            <span class="muted" id="store-installed-mcp-count"></span>
+          </div>
+          <div class="mcp-installed-list" id="store-installed-mcp-list"></div>
+        </div>
+
+        <div id="store-browser-wrap" class="store-section">
+          <div class="store-section-head">
+            <h3>🌐 One-Click Browser Setup</h3>
+            <span class="muted">Let bots open live JavaScript pages, tables, and prices locally</span>
+          </div>
+          <div id="store-browser-card"></div>
+        </div>
+
+        <div id="store-catalog-sections"></div>
       </section>
 
       <!-- TAB: TASKS -->
@@ -233,6 +288,7 @@
           </div>
           <div class="subtabs">
             <button class="subtab-btn active" data-subtab="kb">Business Knowledge</button>
+            <button class="subtab-btn" data-subtab="kbdocs" id="subtab-kbdocs">Local Knowledge Base</button>
             <button class="subtab-btn" data-subtab="shared-mem">Shared Memory</button>
             <button class="subtab-btn" data-subtab="bot-mem">Per-Bot Memory</button>
           </div>
@@ -244,6 +300,43 @@
             <button class="btn btn-primary btn-sm" id="btn-add-knowledge">+ Add Knowledge Block</button>
           </div>
           <div class="cards-stack" id="knowledge-list"></div>
+        </div>
+
+        <!-- Subtab: Local Knowledge Base (v1.8.0) -->
+        <div class="subtab-panel" id="subpanel-kbdocs">
+          <div class="card kbdocs-intro">
+            <div class="card-title">Local Knowledge Base</div>
+            <p class="muted">Drop in PDFs, Markdown, CSV, JSON, HTML, or text files. Everything is indexed locally with SQLite full-text search, with zero Docker and zero cloud services. Bots can search it with citations like [filename, p. 2].</p>
+            <div class="kbdocs-stats" id="kbdocs-stats">Loading...</div>
+          </div>
+          <div class="kbdocs-drop" id="kbdocs-drop" tabindex="0" role="button" aria-label="Drop files to index">
+            <div class="kbdocs-drop-title">Drop PDFs, Markdown, CSV, or text files here</div>
+            <div class="muted">or</div>
+            <label class="btn btn-primary btn-sm" for="kbdocs-file-input">Choose Files</label>
+            <input type="file" id="kbdocs-file-input" class="hidden" multiple accept=".pdf,.txt,.md,.markdown,.csv,.tsv,.json,.log,.py,.js,.html,.htm,.xml" />
+          </div>
+          <div class="card kbdocs-folder">
+            <label for="kbdocs-folder-input"><strong>Index Local Folder</strong></label>
+            <div class="kbdocs-folder-row">
+              <input type="text" id="kbdocs-folder-input" class="text-input" placeholder="Folder path, for example C:\Documents\Manuals or /home/user/manuals" />
+              <button type="button" class="btn btn-primary" id="kbdocs-folder-btn">Index Folder</button>
+            </div>
+            <p class="muted">Indexes every supported file in the folder and its subfolders, including hundreds of PDFs in one click.</p>
+          </div>
+          <div class="card kbdocs-search">
+            <label for="kbdocs-search-input"><strong>Search the Knowledge Base</strong></label>
+            <div class="kbdocs-folder-row">
+              <input type="search" id="kbdocs-search-input" class="text-input" placeholder="Try a question or keyword..." />
+              <button type="button" class="btn btn-primary" id="kbdocs-search-btn">Search</button>
+            </div>
+            <label class="toggle-wrap kbdocs-embed-toggle"><input type="checkbox" id="kbdocs-embeddings" /><span>Optional: boost results with local embeddings (needs an embedding model on your local server)</span></label>
+            <div id="kbdocs-results" class="kbdocs-results"></div>
+          </div>
+          <div class="card">
+            <div class="card-title">Indexed Documents</div>
+            <div id="kbdocs-status" class="muted"></div>
+            <div class="kbdocs-list" id="kbdocs-list"></div>
+          </div>
         </div>
 
         <!-- Subtab: Shared Memory -->
@@ -287,6 +380,43 @@
           </div>
           <button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button>
         </div>
+        <!-- v1.8.0 Appearance -->
+        <div class="card" id="appearance-card" style="margin-bottom:16px">
+          <h3>Appearance</h3>
+          <div class="appearance-grid">
+            <div class="form-group">
+              <label for="settings-theme-select">App Color Theme</label>
+              <select class="select-input" id="settings-theme-select">
+                <option value="dark">Dark (default)</option>
+                <option value="light">Light</option>
+                <option value="midnight">Midnight (deep navy blue)</option>
+                <option value="forest">Forest (slate and emerald)</option>
+                <option value="amber">Amber (warm charcoal and gold)</option>
+                <option value="high-contrast">High Contrast (black and white)</option>
+              </select>
+              <div class="theme-swatches" id="theme-swatches">
+                <button type="button" class="theme-swatch" data-theme-pick="dark"><span class="theme-dot" style="background:#0f1117"></span>Dark</button>
+                <button type="button" class="theme-swatch" data-theme-pick="light"><span class="theme-dot" style="background:#f5f7fb"></span>Light</button>
+                <button type="button" class="theme-swatch" data-theme-pick="midnight"><span class="theme-dot" style="background:#070d1f"></span>Midnight</button>
+                <button type="button" class="theme-swatch" data-theme-pick="forest"><span class="theme-dot" style="background:#10b981"></span>Forest</button>
+                <button type="button" class="theme-swatch" data-theme-pick="amber"><span class="theme-dot" style="background:#f0b429"></span>Amber</button>
+                <button type="button" class="theme-swatch" data-theme-pick="high-contrast"><span class="theme-dot" style="background:#000;border-color:#fff"></span>High Contrast</button>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="settings-temp-color-select">Temperature Readout Color</label>
+              <select class="select-input" id="settings-temp-color-select">
+                <option value="auto">Auto (green, amber, red by temperature)</option>
+                <option value="high-contrast">High Contrast (bold white or black, red when hot)</option>
+                <option value="cyan">Cyan</option>
+                <option value="amber">Amber / Gold</option>
+                <option value="green">Matrix Green</option>
+              </select>
+              <p class="muted">Choose how the GPU and CPU temperature sensors are colored so they are easy to read at a glance.</p>
+            </div>
+          </div>
+        </div>
+
         <!-- v1.5 Local GGUF & Optional Cloud Model Card -->
         <div class="card cloud-config-card" id="cloud-config-card" style="margin-bottom:16px">
           <div class="integration-head" style="margin-bottom:10px">
@@ -314,6 +444,14 @@
 
         <div class="integrations-section" id="integrations-section">
           <div class="panel-header" style="margin-top:24px">
+          <div>
+            <h2>🌐 Browser Setup &amp; Control</h2>
+            <p class="muted">Check Chromium / Playwright status, install in one click, and control browser tools for bots.</p>
+          </div>
+        </div>
+        <div id="settings-browser-card" style="margin-bottom:20px"></div>
+
+        <div class="panel-header" style="margin-top:24px">
             <div>
               <h2>Staging &amp; Integrations</h2>
               <p class="muted">Staging-only connections. Live production domains, deletes, and WordPress Replace are hard-blocked.</p>
