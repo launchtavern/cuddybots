@@ -6,6 +6,8 @@ Runs on **Windows**, **macOS (Apple Silicon and Intel)**, and **Linux**.
 
 [**Download the v2.0.0 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v2.0.0.zip) (1,047.1 KB / 1,072,251 bytes) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
 
+**Feedback & Support:** [GitHub Issues](https://github.com/launchtavern/local-bot-studio/issues) | [support@launchtavern.com](mailto:support@launchtavern.com)
+
 - **Version:** `2.0.0` (30 files)
 - **Exact Size:** `1,072,251` bytes (`1,047.1 KB`)
 - **SHA-256:** `c4240d84954df79cf562b671dae1b943adfb579e8e528d5c60fe9c3ab521380a`
@@ -99,6 +101,10 @@ Local Bot Studio needs **Python 3.10 or newer**. Download and unpack the ZIP, th
 - **Hugging Face Space:** [huggingface.co/spaces/launchtavern/local-bot-studio](https://huggingface.co/spaces/launchtavern/local-bot-studio)
 - **SourceForge:** [sourceforge.net/projects/local-bot-studio](https://sourceforge.net/projects/local-bot-studio/)
 - **Releases:** [github.com/launchtavern/local-bot-studio/releases](https://github.com/launchtavern/local-bot-studio/releases)
+
+## Feedback & Support
+
+Feedback and bug reports are welcome. Found a bug, have a feature idea, or need help getting started? Open a ticket on [GitHub Issues](https://github.com/launchtavern/local-bot-studio/issues) or email [support@launchtavern.com](mailto:support@launchtavern.com). Downloads and details are on the official [Launch Tavern Local Bot Studio page](https://launchtavern.com/local-bot-studio/).
 
 ## License
 
