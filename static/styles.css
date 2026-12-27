@@ -1424,3 +1424,29 @@ html, body {
   .vram-bar-wrap { width: 24px; }
   .gpu-rec-btn { font-size: 11.5px; padding: 4px 8px; }
 }
+
+/* v1.9.0: 320px phones. The composer row could not fit the Auto-send label beside the attach,
+   Speak and Send buttons, so the label slid under the paperclip icon. Stack the controls instead. */
+@media (max-width: 360px) {
+  .composer-actions {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .composer-left-controls {
+    flex: 1 1 100%;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .composer-right-controls {
+    flex: 1 1 100%;
+    min-width: 0;
+    margin-left: 0;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .mic-autosend-wrap {
+    white-space: normal;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
