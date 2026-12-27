@@ -1,10 +1,12 @@
+> **Quick update in progress.** Refreshed download returning shortly. If you already downloaded v1.9.0, check back shortly for the refreshed build.
+
 # Local Bot Studio v1.9.0 by Launch Tavern
 
 **Skip the blank chat box.** Local Bot Studio is a free, MIT open-source AI studio that runs on your own computer. It opens with **3 pre-made specialist bots** ready to work, a **built-in Bot Store**, a **custom bot builder**, and **real tools** for web search, files, and documents. Add **What Fits My GPU?** model picks, a **Side-by-Side Model Arena**, and **live GPU and CPU stats**. Your chats, files, and settings stay on your machine. No account and no subscription.
 
 Runs on **Windows**, **macOS (Apple Silicon and Intel)**, and **Linux**.
 
-[**Download the v1.9.0 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v1.9.0.zip) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
+[Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
 
 For the exact current ZIP size and SHA-256 checksum, see the [latest GitHub release](https://github.com/launchtavern/local-bot-studio/releases/latest) or [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/).
 
@@ -99,7 +101,7 @@ Local Bot Studio needs **Python 3.10 or newer**. Download and unpack the ZIP, th
 
 ## Download v1.9.0
 
-- **Direct ZIP:** [local-bot-studio-v1.9.0.zip](https://launchtavern.com/downloads/local-bot-studio-v1.9.0.zip) (MIT License)
+
 - **Official page:** [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/)
 - **Hugging Face Space:** [huggingface.co/spaces/launchtavern/local-bot-studio](https://huggingface.co/spaces/launchtavern/local-bot-studio)
 - **SourceForge:** [sourceforge.net/projects/local-bot-studio](https://sourceforge.net/projects/local-bot-studio/)
