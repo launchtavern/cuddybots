@@ -5,7 +5,7 @@ title Local Bot Studio
 
 if not exist ".venv\Scripts\python.exe" (
   echo  First run: setting up Local Bot Studio...
-  call install.bat
+  call "%~dp0install.bat" --no-pause
 )
 if not exist ".venv\Scripts\python.exe" (
   echo  Setup did not finish. Please run install.bat and try again.
@@ -15,14 +15,14 @@ if not exist ".venv\Scripts\python.exe" (
 
 rem Make sure the PDF reader is present in an older .venv created before pypdf was included.
 ".venv\Scripts\python.exe" -c "import pypdf" >nul 2>nul
-if errorlevel 1 ".venv\Scripts\python.exe" -m pip install -r requirements.txt >nul 2>nul
+if errorlevel 1 ".venv\Scripts\python.exe" -m pip install -r "requirements.txt" >nul 2>nul
 
 call ".venv\Scripts\activate.bat"
 if not defined BOT_STUDIO_PORT set "BOT_STUDIO_PORT=8765"
 
 echo  Starting Local Bot Studio on http://127.0.0.1:%BOT_STUDIO_PORT%
-start "" "http://127.0.0.1:%BOT_STUDIO_PORT%"
-python server.py
+start /b "" ".venv\Scripts\python.exe" -c "import os,time,urllib.request,webbrowser; u='http://127.0.0.1:'+os.environ.get('BOT_STUDIO_PORT','8765'); exec('for _ in range(80):\n try:\n  if urllib.request.urlopen(u+\'/api/health\',timeout=1).status==200: webbrowser.open(u); break\n except Exception: time.sleep(0.25)')" >nul 2>nul
+".venv\Scripts\python.exe" "server.py"
 
 echo.
 echo  Local Bot Studio has stopped.

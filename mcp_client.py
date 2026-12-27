@@ -61,8 +61,28 @@ def parse_qualified_tool_name(qualified: str) -> Tuple[Optional[str], Optional[s
     return rest[:idx], rest[idx + 2:]
 
 
+MUTATING_TOOL_TOKENS = frozenset("""
+send delete del remove rm drop write create update post put patch exec execute run deploy publish
+forward reply draft pay buy purchase order book cancel transfer grant revoke modify edit set add
+insert append kill reset wipe upload move rename trash archive spam mark submit checkout charge refund
+""".split())
+
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def tool_name_tokens(name: str) -> list:
+    """Split a tool name on _, -, ., /, whitespace and camelCase boundaries, lowercased."""
+    raw = str(name or "").strip()
+    spaced = _CAMEL_BOUNDARY_RE.sub(" ", raw)
+    return [t.lower() for t in re.split(r"[\s_\-./:]+", spaced) if t]
+
+
 def is_read_only_tool(tool_meta: dict) -> bool:
     if not isinstance(tool_meta, dict):
+        return False
+    # Any mutating / side-effect verb in the tool name always requires approval,
+    # regardless of annotations.readOnlyHint or read-only prefixes.
+    if any(tok in MUTATING_TOOL_TOKENS for tok in tool_name_tokens(tool_meta.get("name") or "")):
         return False
     ann = tool_meta.get("annotations")
     if isinstance(ann, dict) and "readOnlyHint" in ann:
@@ -274,6 +294,48 @@ def _parse_http_jsonrpc_body(raw_bytes: bytes, content_type: str, target_id: Opt
         raise McpClientError(f"Invalid JSON from HTTP MCP server: {e}")
 
 
+def _check_mcp_url_ssrf(url: str) -> Optional[str]:
+    import ipaddress
+    import socket
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except Exception:
+        return "Blocked: invalid MCP URL."
+    if parts.scheme not in ("http", "https"):
+        return "Blocked: HTTP MCP server URL must start with http:// or https://."
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        return "Blocked: MCP URL has no host."
+    if host in ("169.254.169.254", "metadata.google.internal", "metadata"):
+        return f"Blocked: cloud metadata address '{host}' is not allowed for MCP."
+    allow_local = os.environ.get("BOT_STUDIO_ALLOW_LOCAL_MCP", "") == "1"
+    try:
+        infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except Exception:
+        infos = []
+    for info in infos:
+        ip_str = info[4][0].split("%")[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return f"Blocked: MCP host '{host}' resolves to a restricted address ({ip})."
+        if not allow_local and (ip.is_private or ip.is_loopback or ip.is_reserved):
+            return f"Blocked: MCP host '{host}' resolves to a local/private address ({ip})."
+    return None
+
+
+class _SafeMcpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        reason = _check_mcp_url_ssrf(newurl)
+        if reason:
+            raise urllib.error.URLError(reason)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def call_http_mcp(
     url: str,
     headers_in: Optional[Dict[str, str]],
@@ -285,6 +347,9 @@ def call_http_mcp(
     target = (url or "").strip()
     if not target or not re.match(r"^https?://", target, re.I):
         raise McpClientError("HTTP MCP server URL must start with http:// or https://")
+    ssrf_err = _check_mcp_url_ssrf(target)
+    if ssrf_err:
+        raise McpClientError(ssrf_err)
 
     base_headers = {
         "Content-Type": "application/json",
@@ -306,7 +371,8 @@ def call_http_mcp(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=max(5, int(timeout or 25))) as resp:
+            opener = urllib.request.build_opener(_SafeMcpRedirectHandler())
+            with opener.open(req, timeout=max(5, int(timeout or 25))) as resp:
                 sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or session_id
                 ctype = resp.headers.get("Content-Type") or ""
                 body = resp.read(2_000_000)

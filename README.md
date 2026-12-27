@@ -4,9 +4,9 @@
 
 Runs on **Windows**, **macOS (Apple Silicon and Intel)**, and **Linux**.
 
-[**Download the v1.9.0 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v1.9.0.zip) (983 KB, 1,006,866 bytes) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
+[**Download the v1.9.0 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v1.9.0.zip) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
 
-SHA-256 of the v1.9.0 ZIP: `6f460ffe54d622aea544546a2ab9c0583a10381ca25ec0ebe368a87d5da8ece6`
+For the exact current ZIP size and SHA-256 checksum, see the [latest GitHub release](https://github.com/launchtavern/local-bot-studio/releases/latest) or [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/).
 
 ## 3 pre-made specialist bots, ready out of the box
 
@@ -78,6 +78,8 @@ Optional paid cloud models work with your own API key: OpenAI, Anthropic Claude,
 
 Local Bot Studio needs **Python 3.10 or newer**. Download and unpack the ZIP, then follow the steps for your system.
 
+**Important:** Use Extract All (or unzip) to unpack the ZIP into a regular folder first. Do not run `start.bat`, `install.bat`, or the other launchers from inside the ZIP preview window, because the app cannot start from there.
+
 ### Windows
 
 1. Install Python 3.10 or newer from [python.org](https://www.python.org/downloads/) if needed. On the first installer screen, tick **Add python.exe to PATH**.
@@ -97,7 +99,7 @@ Local Bot Studio needs **Python 3.10 or newer**. Download and unpack the ZIP, th
 
 ## Download v1.9.0
 
-- **Direct ZIP:** [local-bot-studio-v1.9.0.zip](https://launchtavern.com/downloads/local-bot-studio-v1.9.0.zip) (983 KB, 1,006,866 bytes, MIT License)
+- **Direct ZIP:** [local-bot-studio-v1.9.0.zip](https://launchtavern.com/downloads/local-bot-studio-v1.9.0.zip) (MIT License)
 - **Official page:** [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/)
 - **Hugging Face Space:** [huggingface.co/spaces/launchtavern/local-bot-studio](https://huggingface.co/spaces/launchtavern/local-bot-studio)
 - **SourceForge:** [sourceforge.net/projects/local-bot-studio](https://sourceforge.net/projects/local-bot-studio/)

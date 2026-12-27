@@ -47,7 +47,41 @@ DEFAULT_STAGING_PATTERNS = ["staging.*", "*.staging.*", "dev.*", "preview.*", "p
 WPSTAGING_EXTRA_PATTERNS = ["*.stackstaging.com", "*.temp-dns.com", "*-staging.*"]
 
 PROJECT_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
-SENSITIVE_NAME_FRAGMENTS = (".env", "id_rsa", "id_ed25519", ".ssh", "credentials", "secrets", ".mail-secrets")
+SENSITIVE_NAME_FRAGMENTS = (
+    ".env", "wp-config.php", ".htaccess", "id_rsa", "id_ed25519", "id_ecdsa",
+    ".ssh", "credentials", "secrets", ".mail-secrets", "bot_studio.db", "audit.jsonl",
+    ".netrc", ".npmrc", ".pypirc",
+)
+SENSITIVE_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks", ".sqlite", ".sqlite3", ".db")
+DOUBLE_EXT_EXEC_RE = re.compile(
+    r"\.(?:php[0-9]?|phtml|phar|pht|shtml|asp|aspx|jsp|cgi|pl|sh|bash|bat|cmd|exe|dll|vbs|ps1)\.[a-z0-9]{1,8}$",
+    re.I,
+)
+WP_UPLOADS_EXEC_EXTS = {
+    ".php", ".php3", ".php4", ".php5", ".php7", ".phtml", ".phar", ".pht",
+    ".sh", ".bash", ".py", ".pl", ".cgi", ".exe", ".bat", ".cmd", ".ps1", ".htaccess",
+}
+DANGEROUS_PHP_RE = re.compile(
+    r"<\?(?:php|=)?[\s\S]{0,4000}?(?:\b(?:eval|system|shell_exec|passthru|exec|popen|proc_open|assert|create_function|base64_decode)\s*\(|\$_(?:POST|GET|REQUEST|COOKIE|SERVER)\b)",
+    re.I,
+)
+RAW_PHP_TAG_RE = re.compile(r"<\?(?:php\b|=)", re.I)
+BUNDLE_EXCLUDED_DIRS = {"__pycache__", "node_modules", ".git", "venv", ".venv"}
+BUNDLE_EXCLUDED_EXTS = {".bak", ".old", ".orig", ".swp", ".key", ".pem", ".p12", ".pfx", ".db", ".sqlite", ".sqlite3", ".zip"}
+BUNDLE_EXCLUDED_NAMES = {"wp-config.php", "wp-config-sample.php", ".htaccess", "bot_studio.db", "audit.jsonl"}
+HOSTINGER_BLOCKED_OPS = (
+    "delete", "destroy", "remove", "cancel", "uninstall", "unlink",
+    "drop", "wipe", "reset", "replace", "dns", "ssl", "cert",
+    "database", "db_", "mysql", "sql", "admin", "user_create",
+    "plugin_install", "live",
+)
+PHP_ERROR_PATTERNS = (
+    re.compile(r"fatal\s+error\s*:", re.I),
+    re.compile(r"parse\s+error\s*:", re.I),
+    re.compile(r"uncaught\s+(?:error|exception)\s*:", re.I),
+    re.compile(r"there\s+has\s+been\s+a\s+critical\s+error\s+on\s+this\s+website", re.I),
+    re.compile(r"error\s+establishing\s+a\s+database\s+connection", re.I),
+)
 
 AI_CLICHE_PATTERNS = [
     r"\bdelve(?:s|d|ing)?\b",
@@ -91,6 +125,52 @@ def validate_project_slug(project: str):
     return p, None
 
 
+def _is_sensitive_filename(path_str: str) -> bool:
+    low = (path_str or "").lower().replace("\\", "/")
+    for frag in SENSITIVE_NAME_FRAGMENTS:
+        if frag in low:
+            return True
+    name = low.rsplit("/", 1)[-1]
+    for ext in SENSITIVE_EXTENSIONS:
+        if name.endswith(ext):
+            return True
+    return False
+
+
+def _is_bundle_excluded(rel: Path) -> bool:
+    parts = rel.parts
+    if any(p.startswith(".") or p.lower() in BUNDLE_EXCLUDED_DIRS for p in parts):
+        return True
+    name_low = rel.name.lower()
+    if name_low in BUNDLE_EXCLUDED_NAMES:
+        return True
+    if ".local." in name_low or name_low.endswith(".local"):
+        return True
+    if rel.suffix.lower() in BUNDLE_EXCLUDED_EXTS:
+        return True
+    if _is_sensitive_filename(rel.as_posix()):
+        return True
+    return False
+
+
+def _check_upload_or_write_safety(rel_path: str, content: str = "") -> str:
+    norm = (rel_path or "").strip().replace("\\", "/").lower()
+    name = norm.rsplit("/", 1)[-1]
+    if _is_sensitive_filename(norm):
+        return "Blocked: sensitive or protected WordPress/config filenames are not allowed."
+    if DOUBLE_EXT_EXEC_RE.search(name):
+        return f"Blocked: double-extension executable filename '{name}' is not allowed."
+    if "wp-content/uploads/" in norm or norm.startswith("uploads/"):
+        ext = Path(name).suffix.lower()
+        if ext in WP_UPLOADS_EXEC_EXTS or name.startswith("."):
+            return f"Blocked: executable or hidden file '{name}' is not allowed inside wp-content/uploads/."
+    if content and DANGEROUS_PHP_RE.search(str(content)):
+        return "Blocked: raw PHP code execution / injection payload is not allowed."
+    if content and RAW_PHP_TAG_RE.search(str(content)):
+        return "Blocked: raw PHP code (<?php or <?= tags) is not allowed in staged, workspace, or uploaded files."
+    return ""
+
+
 def _safe_resolve(root: Path, rel_path: str):
     raw = (rel_path or "").strip()
     if not raw:
@@ -103,12 +183,20 @@ def _safe_resolve(root: Path, rel_path: str):
     parts = [p for p in norm.split("/") if p]
     if not parts or any(p in (".", "..") for p in parts):
         return None, "Blocked: path traversal ('..') is not allowed."
-    low = norm.lower()
-    for frag in SENSITIVE_NAME_FRAGMENTS:
-        if frag in low:
-            return None, "Blocked: sensitive filenames are not allowed."
+    if _is_sensitive_filename(norm):
+        return None, "Blocked: sensitive filenames are not allowed."
     root_res = root.resolve()
-    target = (root_res / Path(*parts)).resolve()
+    raw_target = root_res / Path(*parts)
+    if raw_target.is_symlink():
+        try:
+            resolved_link = raw_target.resolve()
+        except Exception:
+            return None, "Blocked: invalid symlink."
+        if _is_sensitive_filename(str(resolved_link)):
+            return None, "Blocked: symlink points to a sensitive file."
+    target = raw_target.resolve()
+    if _is_sensitive_filename(str(target)):
+        return None, "Blocked: resolved path targets a sensitive file."
     try:
         target.relative_to(root_res)
     except ValueError:
@@ -128,9 +216,12 @@ def write_staging_file(project: str, rel_path: str, content: str, host: str = "l
     target, err = _safe_resolve(proj_dir, rel_path)
     if err:
         return err
+    text = str(content if content is not None else "")
+    safety_err = _check_upload_or_write_safety(rel_path, text)
+    if safety_err:
+        return safety_err
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        text = str(content if content is not None else "")
         target.write_text(text, encoding="utf-8")
         rel_clean = target.relative_to(proj_dir.resolve()).as_posix()
         preview_root = f"http://{host}:{port}/preview/{slug}/"
@@ -244,9 +335,9 @@ def package_staging_zip(project: str, host: str = "localhost", port: int = 8765)
                 if not fp.is_file():
                     continue
                 rel = fp.relative_to(proj_dir)
-                if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+                if _is_bundle_excluded(rel):
                     continue
-                if fp.suffix.lower() == ".zip":
+                if _check_upload_or_write_safety(rel.as_posix()):
                     continue
                 zf.write(fp, arcname=rel.as_posix())
                 files_added += 1
@@ -371,6 +462,9 @@ def append_workspace_file(rel_path: str, content: str) -> str:
     target, err = _safe_resolve(WORKSPACE_DIR, rel_path)
     if err:
         return err
+    safety_err = _check_upload_or_write_safety(rel_path, str(content or ""))
+    if safety_err:
+        return safety_err
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as fh:
@@ -458,7 +552,10 @@ def create_zip(rel_path: str, source_paths) -> str:
             for f in files_to_add:
                 if f.resolve() == target.resolve():
                     continue
-                arc = f.relative_to(root).as_posix()
+                rel_p = f.relative_to(root)
+                if _is_bundle_excluded(rel_p):
+                    continue
+                arc = rel_p.as_posix()
                 if arc in seen_arc:
                     continue
                 seen_arc.add(arc)
@@ -501,9 +598,12 @@ def write_workspace_file(rel_path: str, content: str) -> str:
     target, err = _resolve_workspace_or_staging(rel_path, allow_staging_read=False)
     if err:
         return err
+    text = str(content if content is not None else "")
+    safety_err = _check_upload_or_write_safety(rel_path, text)
+    if safety_err:
+        return safety_err
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        text = str(content if content is not None else "")
         target.write_text(text, encoding="utf-8")
         rel_clean = target.relative_to(WORKSPACE_DIR.resolve()).as_posix()
         return f"Wrote {len(text)} chars to workspace/{rel_clean}"
@@ -646,13 +746,19 @@ def validate_hostinger_upload_args(args: dict):
     project = str(args.get("project") or "").strip()
     domain = _norm_host(str(args.get("domain") or ""))
     remote_path = str(args.get("remote_path") or "").strip()
-    # Hard-block any delete/remove/replace attempt in args
-    raw_blob = json.dumps(args).lower()
-    for word in ("remove_archive", "delete", "destroy", "wipe", "unlink"):
-        if word in raw_blob and args.get("operation", "").lower().find(word) >= 0:
-            return False, f"Blocked by staging-only policy: destructive operation '{word}' is hard-blocked."
-    if any(w in remote_path.lower() for w in HOSTINGER_FORBIDDEN_WORDS):
+    # Hard-block any destructive, live, DNS, SSL, DB, or admin operation in args
+    op_low = str(args.get("operation") or "").strip().lower()
+    if op_low:
+        for word in HOSTINGER_BLOCKED_OPS:
+            if word in op_low:
+                return False, f"Blocked by staging-only policy: operation '{op_low}' ({word}) is hard-blocked without explicit HITL."
+    rp_low = remote_path.lower().replace("\\", "/")
+    if ".." in rp_low or "public_html" in rp_low or "wp-config" in rp_low or ".htaccess" in rp_low or "wp-admin" in rp_low:
+        return False, f"Blocked by staging-only policy: remote_path '{remote_path}' targets a protected or live production path."
+    if any(w in rp_low for w in HOSTINGER_FORBIDDEN_WORDS):
         return False, "Blocked by staging-only policy: destructive path/action is hard-blocked."
+    if args.get("plugin_url") or args.get("install_plugin"):
+        return False, "Blocked by staging-only policy: unverified plugin URL installation is hard-blocked."
     slug, err = validate_project_slug(project)
     if err:
         return False, err
@@ -915,6 +1021,52 @@ def hostinger_upload_staging(args: dict):
     if not ok_u:
         return False, f"Hostinger staging upload failed: {res}"
     return True, f"Uploaded staging/{project} ({pkg.get('files_packaged', 0)} files) to {domain}.\n{res[:1500]}"
+
+
+def verify_staging_url(url: str, check_public_url_fn=None, allow_local: bool = False, timeout: int = 12) -> dict:
+    """Post-deploy verification: checks HTTP status and scans body for PHP/WordPress fatal errors."""
+    target = (url or "").strip()
+    if not target or not re.match(r"^https?://", target, re.I):
+        return {"ok": False, "url": target, "error": "Invalid staging URL."}
+    if not allow_local and check_public_url_fn is not None:
+        pub_err = check_public_url_fn(target)
+        if pub_err:
+            return {"ok": False, "url": target, "error": pub_err}
+    req = urllib.request.Request(
+        target,
+        headers={"User-Agent": "LocalBotStudio-Verifier/1.9", "Accept": "text/html,*/*;q=0.8"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(3, int(timeout or 12))) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read(200_000).decode("utf-8", errors="replace")
+            if status >= 400:
+                return {"ok": False, "status": status, "url": target, "error": f"HTTP {status} error on staging URL."}
+            if len((body or "").strip()) < 20:
+                return {
+                    "ok": False,
+                    "status": status,
+                    "url": target,
+                    "error": f"WSOD detected: staging URL returned HTTP {status} with a blank or nearly empty body ({len((body or '').strip())} bytes).",
+                }
+            for pat in PHP_ERROR_PATTERNS:
+                m = pat.search(body)
+                if m:
+                    start = max(0, m.start() - 40)
+                    excerpt = re.sub(r"<[^>]+>", " ", body[start:m.end() + 160])
+                    excerpt = re.sub(r"\s+", " ", excerpt).strip()[:220]
+                    return {
+                        "ok": False,
+                        "status": status,
+                        "url": target,
+                        "error": f"PHP/WordPress runtime error detected: {excerpt}",
+                    }
+            return {"ok": True, "status": status, "url": target}
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "status": e.code, "url": target, "error": f"HTTP {e.code} {e.reason}"}
+    except Exception as e:
+        return {"ok": False, "status": 0, "url": target, "error": f"Verification request failed: {e}"}
 
 
 # ---------------- WordPress Staging Safety & Config ----------------

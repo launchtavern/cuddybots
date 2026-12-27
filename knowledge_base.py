@@ -30,7 +30,31 @@ PYPDF_MISSING_ERROR = ("Could not read compressed text from this PDF without pyp
                       "Run 'pip install pypdf' (or re-run install.bat / install.sh) and upload again.")
 PYPDF_HINT = PYPDF_MISSING_ERROR
 
-_SENSITIVE = ("\\.ssh\\", "/.ssh/", "id_rsa", "id_ed25519", ".env", "credentials", "secret", "password", "wallet", "\\windows\\system32", "/etc/shadow", "cookies", "login data")
+_SENSITIVE = (
+    "\\.ssh\\", "/.ssh/", "id_rsa", "id_ed25519", "id_ecdsa", ".env",
+    "wp-config.php", ".htaccess", "credentials", "secret", "password", "wallet",
+    "\\windows\\system32", "/etc/shadow", "/etc/passwd", "cookies", "login data",
+    "bot_studio.db", "audit.jsonl", ".netrc", ".npmrc", ".pypirc",
+)
+_SENSITIVE_EXTS = (".pem", ".key", ".p12", ".pfx", ".jks", ".sqlite", ".sqlite3", ".db")
+_KB_SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\b(?:sk-canary-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9_-]{12,}|pk_(?:live|test)_[A-Za-z0-9_-]{12,}|rk_(?:live|test)_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"),
+    re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._-]{16,}"),
+    re.compile(r'''(?i)((?:AWS_SECRET_ACCESS_KEY|CANARY_SECRET_KEY|STRIPE_SECRET_KEY|API_KEY|API_TOKEN|SECRET_KEY|ACCESS_TOKEN|DB_PASSWORD|AUTH_KEY)\s*[:=]\s*)[^\s'"&;]{6,}'''),
+    re.compile(r'''(?i)(define\s*\(\s*['"](?:DB_PASSWORD|AUTH_KEY|SECURE_AUTH_KEY|LOGGED_IN_KEY|NONCE_KEY)['"]\s*,\s*['"])[^'"]+(['"]\s*\))'''),
+)
+
+
+def _redact_kb_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = _KB_SECRET_PATTERNS[0].sub("[REDACTED_PRIVATE_KEY]", text)
+    out = _KB_SECRET_PATTERNS[1].sub("[REDACTED_SECRET]", out)
+    out = _KB_SECRET_PATTERNS[2].sub(r"\1[REDACTED_TOKEN]", out)
+    out = _KB_SECRET_PATTERNS[3].sub(r"\1[REDACTED_SECRET]", out)
+    out = _KB_SECRET_PATTERNS[4].sub(r"\1[REDACTED_SECRET]\2", out)
+    return out
 
 
 def _now() -> str:
@@ -41,9 +65,25 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:12]}"
 
 
-def is_sensitive(path_str: str) -> bool:
+def _path_str_is_sensitive(path_str: str) -> bool:
     low = (path_str or "").lower().replace("/", "\\")
-    return any(f.replace("/", "\\") in low for f in _SENSITIVE)
+    if any(f.replace("/", "\\") in low for f in _SENSITIVE):
+        return True
+    name = low.rsplit("\\", 1)[-1]
+    return any(name.endswith(ext) for ext in _SENSITIVE_EXTS)
+
+
+def is_sensitive(path_str: str) -> bool:
+    if _path_str_is_sensitive(path_str):
+        return True
+    try:
+        p = Path(path_str)
+        if p.exists() or p.is_symlink():
+            if _path_str_is_sensitive(str(p.resolve())):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def init_kb_tables(conn: sqlite3.Connection) -> bool:
@@ -369,6 +409,8 @@ def _cosine(a, b) -> float:
 
 def index_bytes(filename: str, data: bytes, source_path: str = "") -> dict:
     filename = Path(filename or "document").name
+    if is_sensitive(filename) or (source_path and is_sensitive(source_path)):
+        return {"ok": False, "filename": filename, "error": "Blocked: indexing sensitive or credential files is not allowed."}
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
         return {"ok": False, "filename": filename, "error": f"Unsupported file type: {ext or '(none)'}"}
@@ -377,7 +419,8 @@ def index_bytes(filename: str, data: bytes, source_path: str = "") -> dict:
     pages, note = extract_pages(filename, data)
     chunks = []
     for pnum, ptext in enumerate(pages, start=1):
-        for c in chunk_text(ptext):
+        clean_page = _redact_kb_secrets(ptext)
+        for c in chunk_text(clean_page):
             chunks.append((pnum, c))
     if not chunks:
         return {"ok": False, "filename": filename, "error": note or "No readable text found in this file."}
