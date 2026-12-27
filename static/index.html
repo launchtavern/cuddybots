@@ -2,11 +2,21 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Local Bot Studio</title>
-  <link rel="stylesheet" href="/styles.css?v=190b" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/styles.css?v=200" />
 </head>
 <body>
+  <div class="update-notice-banner hidden" id="update-notice-banner" role="status" aria-live="polite">
+    <span class="update-notice-text" id="update-notice-text"></span>
+    <a class="update-notice-link hidden" id="update-notice-link" href="https://launchtavern.com/local-bot-studio/" target="_blank" rel="noopener noreferrer">Get the update</a>
+    <button type="button" class="btn btn-xs btn-ghost update-notice-dismiss" id="btn-dismiss-update-notice" aria-label="Dismiss update notice" title="Dismiss">&times;</button>
+  </div>
   <div class="app-shell">
     <!-- Sidebar -->
     <aside class="sidebar" id="sidebar">
@@ -15,7 +25,7 @@
           <span class="brand-icon">⚡</span>
           <div>
             <div class="brand-title">Local Bot Studio</div>
-            <div class="brand-sub">by Launch Tavern · v1.9.0</div>
+            <div class="brand-sub">by Launch Tavern · v2.0.0</div>
           </div>
         </div>
         <button class="btn btn-sm btn-ghost" id="btn-new-bot" title="Create New Bot">+ Bot</button>
@@ -69,6 +79,7 @@
             <span id="vram-label">VRAM --</span>
           </button>
           <button type="button" class="btn btn-sm btn-secondary gpu-rec-btn" id="btn-gpu-rec" title="Auto-detect your VRAM and RAM and get top 3 fast model commands">🎮 What Fits My GPU?</button>
+          <button type="button" class="btn btn-sm btn-secondary ollama-models-btn" id="btn-ollama-models" title="1-click Ollama model downloader with live VRAM fit badges">📦 Models</button>
           <div class="usage-wrap" id="usage-wrap">
             <button type="button" class="usage-pill" id="usage-pill" title="Live generation speed and estimated cloud API dollars saved" aria-haspopup="true" aria-expanded="false"><span class="usage-icon">⚡</span><span id="usage-label">-- tok/s · Saved $0.00</span></button>
             <div class="usage-popover hidden" id="usage-popover" role="dialog" aria-label="Token speed and savings">
@@ -159,6 +170,7 @@
           </div>
           <div class="toolbar-group toolbar-export">
             <button type="button" class="btn btn-xs btn-secondary" id="btn-export-md" title="Download chat as Markdown">⬇ Export .md</button>
+            <button type="button" class="btn btn-xs btn-secondary" id="btn-export-json" title="Download chat as JSON">⬇ Export .json</button>
             <button type="button" class="btn btn-xs btn-secondary" id="btn-export-print" title="Print or Save as PDF">🖨 Print / PDF</button>
           </div>
         </div>
@@ -194,14 +206,19 @@
           </select>
         </div>
 
+        <!-- v2.0.0 Remote HITL Tool-Approval Sticky Banner -->
+        <div class="mobile-hitl-banner hidden" id="mobile-hitl-banner" role="alert" aria-live="polite"></div>
+
         <div class="attach-chip-row hidden" id="attach-chip-row"></div>
         <input type="file" id="attach-file-input" class="hidden" multiple accept=".csv,.tsv,.txt,.md,.html,.htm,.css,.js,.json,.xml,.yaml,.yml,.sql,.py,.ps1,.log,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif" />
 
         <form class="composer" id="chat-form">
+          <!-- v2.0.0 Slash Commands Popover -->
+          <div class="slash-cmd-popover hidden" id="slash-cmd-popover" role="listbox" aria-label="Slash commands"></div>
           <textarea
             id="chat-input"
             rows="2"
-            placeholder="Message your bot... (Use @BotName to ask a teammate, Enter to send, Shift+Enter for new line)"
+            placeholder="Message your bot... (Type / for slash commands, @BotName for a teammate, Enter to send)"
           ></textarea>
           <div class="composer-actions">
             <div class="composer-left-controls">
@@ -216,6 +233,7 @@
               <button type="button" class="btn btn-secondary btn-attach" id="btn-attach" title="Attach a file (or drag and drop files onto the chat)">📎</button>
               <button type="button" class="btn btn-secondary btn-mic" id="btn-mic" title="Click to dictate with your microphone">🎤 Speak</button>
               <button type="submit" class="btn btn-primary" id="btn-send">Send</button>
+              <button type="button" class="btn btn-stop hidden" id="btn-stop" title="Stop generating">&#9632; Stop</button>
             </div>
           </div>
         </form>
@@ -494,7 +512,7 @@
             <h2>Models &amp; Connections</h2>
             <p class="muted">Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server, plus optional BYOK cloud keys.</p>
           </div>
-          <div class="panel-actions"><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-gpu-rec">🎮 What Fits My GPU?</button><button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button></div>
+          <div class="panel-actions"><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-ollama-models">📦 Ollama Models</button><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-gpu-rec">🎮 What Fits My GPU?</button><button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button></div>
         </div>
         <!-- v1.8.0 Appearance -->
         <div class="card" id="appearance-card" style="margin-bottom:16px">
@@ -529,6 +547,67 @@
                 <option value="green">Matrix Green</option>
               </select>
               <p class="muted">Choose how the GPU and CPU temperature sensors are colored so they are easy to read at a glance.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- v2.0.0 Mobile Control (PWA + QR Code Pairing) -->
+        <div class="card mobile-control-card" id="mobile-control-card" style="margin-bottom:16px">
+          <div class="integration-head" style="margin-bottom:10px">
+            <div>
+              <h3>📱 Mobile Control (PWA + QR Code Pairing)</h3>
+              <div class="muted" style="font-size:12px">Control your local bots from your phone on Home Wi-Fi or Tailscale with zero cloud relay. OFF by default (localhost-only).</div>
+            </div>
+            <label class="toggle-wrap">
+              <input type="checkbox" id="mobile-cfg-enabled" />
+              <span>Enable Mobile Access</span>
+            </label>
+          </div>
+
+          <div id="mobile-restart-notice" class="mobile-notice hidden">
+            <strong>Restart required to listen on LAN/Tailscale:</strong> Mobile Access is saved as ON. Restart Local Bot Studio so it binds to your local network interface (0.0.0.0) instead of localhost-only.
+          </div>
+
+          <div id="mobile-control-body" class="mobile-control-body hidden">
+            <div class="mobile-control-grid">
+              <div class="mobile-qr-col">
+                <div class="mobile-qr-box" id="mobile-qr-box" aria-label="Local SVG QR Code"></div>
+                <div class="muted" style="font-size:11.5px;text-align:center;margin-top:6px">Scan with your phone camera, then tap <strong>Add to Home Screen</strong>.</div>
+              </div>
+              <div class="mobile-info-col">
+                <div class="form-group">
+                  <label>Network Mode</label>
+                  <div class="mobile-net-toggle" role="group" aria-label="Network mode">
+                    <button type="button" class="subtab-btn active" id="btn-mobile-net-lan" data-net-mode="lan">🏠 Home Wi-Fi (LAN)</button>
+                    <button type="button" class="subtab-btn" id="btn-mobile-net-ts" data-net-mode="tailscale">🔒 Tailscale</button>
+                  </div>
+                  <div class="muted" id="mobile-net-ips" style="font-size:12px;margin-top:4px"></div>
+                </div>
+
+                <div class="form-group">
+                  <label>6-Digit Pairing PIN</label>
+                  <div class="mobile-pin-row">
+                    <code class="mobile-pin-code" id="mobile-pin-code">------</code>
+                    <button type="button" class="btn btn-xs btn-secondary" id="btn-mobile-rotate">↻ New Code</button>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label for="mobile-pair-url">Pairing URL</label>
+                  <div class="mobile-url-row">
+                    <input type="text" id="mobile-pair-url" class="text-input" readonly value="" />
+                    <button type="button" class="btn btn-xs btn-secondary" id="btn-mobile-copy-url">Copy</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="mobile-devices-section">
+              <div class="mobile-devices-head">
+                <h4>Paired Devices (<span id="mobile-devices-count">0</span>)</h4>
+                <button type="button" class="btn btn-xs btn-danger" id="btn-mobile-revoke-all">Revoke All Phones</button>
+              </div>
+              <div id="mobile-devices-list" class="mobile-devices-list"></div>
             </div>
           </div>
         </div>
@@ -725,15 +804,96 @@
 
         <div class="gpu-rec-models-grid" id="gpu-rec-models"></div>
 
-        <div class="gpu-rec-compat muted" id="gpu-rec-compat">
-          Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.
+        <div class="gpu-rec-compat muted" id="gpu-rec-compat" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+          <span>Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.</span>
+          <button type="button" class="btn btn-xs btn-primary" id="btn-gpu-rec-open-ollama">📦 Open 1-Click Ollama Downloader</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- v2.0.0 1-Click Ollama Model Downloader Modal -->
+  <div class="modal-backdrop hidden" id="ollama-models-backdrop">
+    <div class="modal-card ollama-models-modal" id="ollama-models-modal" role="dialog" aria-label="Ollama Model Downloader">
+      <div class="modal-header">
+        <h3>📦 Ollama Model Downloader</h3>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-ollama-refresh" title="Refresh Ollama models">↻ Refresh</button>
+          <button type="button" class="btn btn-xs btn-ghost" id="ollama-models-close" title="Close">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="ollama-status-bar" id="ollama-status-bar">Checking local Ollama server...</div>
+
+        <!-- Live Streaming Pull Progress -->
+        <div class="ollama-pull-box hidden" id="ollama-pull-box">
+          <div class="ollama-pull-head">
+            <strong id="ollama-pull-title">Downloading model...</strong>
+            <button type="button" class="btn btn-xs btn-danger" id="btn-ollama-pull-cancel">Cancel</button>
+          </div>
+          <div class="ollama-progress-track">
+            <div class="ollama-progress-fill" id="ollama-progress-fill" style="width:0%"></div>
+          </div>
+          <div class="ollama-pull-meta">
+            <span id="ollama-pull-status-text">Preparing...</span>
+            <span id="ollama-pull-bytes">0%</span>
+          </div>
+        </div>
+
+        <!-- Custom Tag Pull -->
+        <form class="ollama-custom-form" id="ollama-custom-form">
+          <input type="text" id="ollama-custom-tag" class="text-input" placeholder="Pull any Ollama tag (e.g. qwen2.5:7b, llama3.2:3b, deepseek-r1:14b)" autocomplete="off" />
+          <button type="submit" class="btn btn-sm btn-primary" id="btn-ollama-custom-pull">⬇ Pull Model</button>
+        </form>
+
+        <!-- Installed Models -->
+        <div class="ollama-section-head">
+          <h4>Installed Models (<span id="ollama-installed-count">0</span>)</h4>
+        </div>
+        <div class="ollama-installed-list" id="ollama-installed-list"></div>
+
+        <!-- Curated Catalog -->
+        <div class="ollama-section-head" style="margin-top:16px">
+          <h4>Popular Local Models</h4>
+          <div class="ollama-cat-pills" id="ollama-cat-pills" role="group" aria-label="Model categories">
+            <button type="button" class="subtab-btn active" data-cat="All">All</button>
+            <button type="button" class="subtab-btn" data-cat="General">General</button>
+            <button type="button" class="subtab-btn" data-cat="Coding">Coding</button>
+            <button type="button" class="subtab-btn" data-cat="Reasoning">Reasoning</button>
+            <button type="button" class="subtab-btn" data-cat="Vision">Vision</button>
+          </div>
+        </div>
+        <div class="ollama-catalog-grid" id="ollama-catalog-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- v2.0.0 Mobile Pairing Lock Screen Modal (shown to unauthenticated remote devices) -->
+  <div class="modal-backdrop hidden" id="mobile-auth-backdrop">
+    <div class="modal-card mobile-auth-modal" id="mobile-auth-modal" role="dialog" aria-label="Pair Mobile Device">
+      <div class="modal-header">
+        <h3>📱 Pair This Phone</h3>
+      </div>
+      <div class="modal-body">
+        <p class="muted" style="margin-top:0">Enter the 6-digit pairing PIN shown in <strong>Settings &rarr; Mobile Control</strong> on your PC, or scan the QR code.</p>
+        <form id="mobile-pair-form">
+          <div class="form-group">
+            <label for="mobile-pair-pin-input">6-Digit Pairing PIN</label>
+            <input type="text" id="mobile-pair-pin-input" class="text-input mobile-pin-input" inputmode="numeric" maxlength="6" placeholder="000000" required />
+          </div>
+          <div class="form-group">
+            <label for="mobile-pair-label-input">Device Name (optional)</label>
+            <input type="text" id="mobile-pair-label-input" class="text-input" maxlength="60" placeholder="e.g. My iPhone" />
+          </div>
+          <div id="mobile-pair-error" class="mobile-pair-error hidden"></div>
+          <button type="submit" class="btn btn-primary" style="width:100%" id="btn-mobile-pair-submit">Pair &amp; Unlock</button>
+        </form>
       </div>
     </div>
   </div>
 
   <div class="toast-wrap" id="toast-wrap"></div>
 
-  <script src="/app.js?v=190b"></script>
+  <script src="/app.js?v=200"></script>
 </body>
 </html>

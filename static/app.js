@@ -35,11 +35,16 @@ function toast(msg) {
 }
 
 async function api(url, opts = {}) {
+  // Always send Content-Type: application/json on JSON API calls (opts.headers can no longer drop it).
+  const { headers: callerHeaders, ...restOpts } = opts || {};
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
+    ...restOpts,
+    headers: { "Content-Type": "application/json", ...(callerHeaders || {}) },
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data && data.auth_required && typeof showMobileAuthModal === "function") {
+    showMobileAuthModal();
+  }
   if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
   return data;
 }
@@ -530,8 +535,28 @@ async function sendChatMessage(e) {
   renderAttachChips();
   $("#empty-chat").style.display = "none";
   state.streaming = true;
+  const streamChatId = state.activeChatId;
+  const abortController = new AbortController();
+  let stoppedByUser = false;
+  state.streamAbort = abortController;
+  state.stopStream = () => {
+    if (stoppedByUser) return;
+    stoppedByUser = true;
+    try {
+      fetch("/api/chats/" + encodeURIComponent(streamChatId) + "/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        keepalive: true,
+      }).catch(() => {});
+    } catch (_) {}
+    try { abortController.abort(); } catch (_) {}
+  };
   $("#btn-send").disabled = true;
   $("#btn-send").textContent = "Thinking...";
+  $("#btn-send").classList.add("hidden");
+  const stopBtnEl = $("#btn-stop");
+  if (stopBtnEl) { stopBtnEl.classList.remove("hidden"); stopBtnEl.disabled = false; }
 
   const list = $("#messages-list");
   list.insertAdjacentHTML("beforeend", renderMessageHtml({ role: "user", content: text }));
@@ -542,11 +567,22 @@ async function sendChatMessage(e) {
   scrollChatBottom();
 
   let acc = "";
+  let streamError = null;
+  const renderStreamErrorHtml = (errPayload) => {
+    const msg = (errPayload && errPayload.error) ? String(errPayload.error) : String(errPayload || "Unknown error");
+    const isOff = !!(errPayload && errPayload.offline);
+    const btn = isOff
+      ? ' <button type="button" class="btn btn-sm btn-secondary lbs-switch-model-btn" style="margin-left:8px;vertical-align:middle">Switch Model</button>'
+      : "";
+    return '<div class="stream-error-banner" role="alert" style="color:var(--danger);font-weight:500;line-height:1.45">' +
+      (isOff ? "<strong>Model server offline:</strong> " : "") + escHtml(msg) + btn + "</div>";
+  };
   try {
-    const res = await fetch("/api/chats/" + encodeURIComponent(state.activeChatId) + "/stream", {
+    const res = await fetch("/api/chats/" + encodeURIComponent(streamChatId) + "/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: text, model_id: modelId, tools_enabled: toolsEnabled, handoff_bot_id: handoffBotId, reasoning_effort: getThinkingMode() }),
+      signal: abortController.signal,
     });
     if (!res.ok) throw new Error("Stream error HTTP " + res.status);
     const reader = res.body.getReader();
@@ -585,19 +621,64 @@ async function sendChatMessage(e) {
         } else if (ev === "stats") {
           renderUsage(payload);
         } else if (ev === "error") {
-          if (rowEl) rowEl.querySelector(".stream-bubble").innerHTML = '<span style="color:var(--danger)">' + escHtml(payload.error) + "</span>";
+          streamError = payload;
+          if (rowEl) rowEl.querySelector(".stream-bubble").innerHTML = renderStreamErrorHtml(payload);
         }
       }
     }
-    await loadMessages(state.activeChatId);
-    if ($("#chat-tts-toggle") && $("#chat-tts-toggle").checked && acc.trim()) { speakText(acc); }
+    // A user Stop must keep the partial bubble already on screen. Reloading here
+    // races the server save and can wipe that partial until the next page load.
+    if (!stoppedByUser) await loadMessages(streamChatId);
+    if (stoppedByUser) {
+      // handled in finally
+    } else if (streamError) {
+      const listEl = $("#messages-list");
+      const errRowId = "err-" + Date.now();
+      listEl.insertAdjacentHTML("beforeend",
+        '<div class="msg-row assistant error-notice" id="' + errRowId + '"><div class="msg-meta"><span>' +
+        escHtml((activeBot ? activeBot.emoji + " " + activeBot.name : "Bot")) +
+        '</span></div><div class="msg-bubble">' + renderStreamErrorHtml(streamError) + "</div></div>");
+      const swBtn = document.querySelector("#" + errRowId + " .lbs-switch-model-btn");
+      if (swBtn) {
+        swBtn.onclick = () => {
+          const sel = $("#chat-model-select") || $("#header-model-select");
+          if (sel) { sel.focus(); sel.scrollIntoView({ behavior: "smooth", block: "center" }); }
+        };
+      }
+      scrollChatBottom();
+    } else if ($("#chat-tts-toggle") && $("#chat-tts-toggle").checked && acc.trim()) {
+      speakText(acc);
+    }
   } catch (err) {
-    const rowEl = document.getElementById(streamId);
-    if (rowEl) rowEl.querySelector(".stream-bubble").innerHTML = '<span style="color:var(--danger)">' + escHtml(err.message) + "</span>";
+    const aborted = stoppedByUser || (err && (err.name === "AbortError" || /abort/i.test(String(err.message || ""))));
+    if (aborted) {
+      stoppedByUser = true;
+    } else {
+      const rowEl = document.getElementById(streamId);
+      if (rowEl) rowEl.querySelector(".stream-bubble").innerHTML = renderStreamErrorHtml({ error: err.message });
+    }
   } finally {
     state.streaming = false;
+    state.streamAbort = null;
+    state.stopStream = null;
     $("#btn-send").disabled = false;
     $("#btn-send").textContent = "Send";
+    $("#btn-send").classList.remove("hidden");
+    const stopBtnDone = $("#btn-stop");
+    if (stopBtnDone) stopBtnDone.classList.add("hidden");
+    if (stoppedByUser) {
+      // Keep the streamed partial assistant bubble in the DOM and add the Stopped note.
+      // Do not call loadMessages() here: abort happens before the server finishes
+      // saving the partial reply, so an early reload replaces it with the older history.
+      const listEl = $("#messages-list");
+      if (listEl && state.activeChatId === streamChatId) {
+        listEl.insertAdjacentHTML("beforeend",
+          '<div class="msg-row assistant stopped-notice"><div class="msg-bubble stream-stopped-note">Stopped</div></div>');
+        scrollChatBottom();
+      }
+      const inp = $("#chat-input");
+      if (inp) { try { inp.focus(); } catch (_) {} }
+    }
   }
 }
 
@@ -947,7 +1028,15 @@ async function init() {
     $$(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === "subpanel-" + b.dataset.subtab));
   });
   $("#chat-form").onsubmit = sendChatMessage;
+  const stopBtnInit = $("#btn-stop");
+  if (stopBtnInit) stopBtnInit.onclick = (e) => {
+    e.preventDefault();
+    if (state.streaming && typeof state.stopStream === "function") state.stopStream();
+  };
   $("#chat-input").addEventListener("keydown", (e) => {
+    if (window.__slashPopoverOpen && (e.key === "Enter" || e.key === "Tab" || e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Escape")) {
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#chat-form").requestSubmit(); }
   });
   $("#chat-model-select").onchange = async () => {
@@ -3623,7 +3712,7 @@ function drawArenaCard(result) {
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v1.9.0  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.0.0  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 
@@ -3720,3 +3809,877 @@ document.addEventListener("DOMContentLoaded", () => {
   initGpuRecommender();
   initArena();
 });
+
+
+// ---------------- v2.0.0 Mobile Control PWA, Ollama Model Downloader, Export JSON & Slash Commands ----------------
+
+const SLASH_COMMANDS = [
+  {
+    cmd: "/summarize",
+    desc: "Structured summary with key takeaways and action items",
+    template: "Summarize the following clearly with:\n1. Executive Summary (2-3 sentences)\n2. Key Takeaways (bullets)\n3. Action Items & Owners\n\nContent:\n",
+  },
+  {
+    cmd: "/code",
+    desc: "Clean implementation with explanation and edge-case checks",
+    template: "Write clean, production-ready code for the task below. Include a brief explanation, error handling, and edge-case tests.\n\nTask:\n",
+  },
+  {
+    cmd: "/compare",
+    desc: "Side-by-side comparison table with pros, cons, and pick",
+    template: "Create a structured side-by-side comparison table with pros, cons, pricing/effort, and a clear recommendation.\n\nOptions to compare:\n",
+  },
+  {
+    cmd: "/audit",
+    desc: "Technical, security, and quality audit with prioritized fixes",
+    template: "Run a thorough audit of the item below. List issues by severity (Critical, High, Medium, Low) with exact, actionable fixes.\n\nTarget to audit:\n",
+  },
+  {
+    cmd: "/seo",
+    desc: "SEO & AEO content brief with keywords, H2 outline, and FAQs",
+    template: "Create a writer-ready SEO & AEO content brief including: primary & secondary keywords, search intent, H2/H3 outline, direct-answer intro, and 4 FAQ questions.\n\nTopic:\n",
+  },
+];
+
+window.__slashPopoverOpen = false;
+let slashSelectedIdx = 0;
+let slashFiltered = [];
+
+function initSlashCommands() {
+  const input = $("#chat-input");
+  const pop = $("#slash-cmd-popover");
+  if (!input || !pop) return;
+
+  function closePopover() {
+    window.__slashPopoverOpen = false;
+    pop.classList.add("hidden");
+    pop.innerHTML = "";
+    slashFiltered = [];
+    slashSelectedIdx = 0;
+  }
+
+  function applySlashItem(item) {
+    if (!item) return;
+    input.value = item.template;
+    closePopover();
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+
+  function renderPopover(query) {
+    const q = query.toLowerCase();
+    slashFiltered = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+    if (!slashFiltered.length) {
+      closePopover();
+      return;
+    }
+    if (slashSelectedIdx >= slashFiltered.length) slashSelectedIdx = 0;
+    window.__slashPopoverOpen = true;
+    pop.classList.remove("hidden");
+    pop.innerHTML = slashFiltered
+      .map(
+        (c, idx) =>
+          '<button type="button" class="slash-cmd-item' +
+          (idx === slashSelectedIdx ? " active" : "") +
+          '" role="option" data-slash-idx="' +
+          idx +
+          '"><span class="slash-cmd-name">' +
+          escHtml(c.cmd) +
+          '</span><span class="slash-cmd-desc">' +
+          escHtml(c.desc) +
+          "</span></button>"
+      )
+      .join("");
+  }
+
+  input.addEventListener("input", () => {
+    const val = input.value;
+    if (val.startsWith("/") && !val.includes("\n") && !val.includes(" ")) {
+      renderPopover(val);
+    } else if (window.__slashPopoverOpen) {
+      closePopover();
+    }
+  });
+
+  input.addEventListener("keydown", (e) => {
+    if (!window.__slashPopoverOpen || !slashFiltered.length) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      slashSelectedIdx = (slashSelectedIdx + 1) % slashFiltered.length;
+      renderPopover(input.value);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      slashSelectedIdx = (slashSelectedIdx - 1 + slashFiltered.length) % slashFiltered.length;
+      renderPopover(input.value);
+    } else if (e.key === "Enter" || e.key === "Tab") {
+      e.preventDefault();
+      e.stopPropagation();
+      applySlashItem(slashFiltered[slashSelectedIdx]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closePopover();
+    }
+  });
+
+  pop.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-slash-idx]");
+    if (!btn) return;
+    const idx = parseInt(btn.dataset.slashIdx, 10);
+    if (!isNaN(idx) && slashFiltered[idx]) {
+      applySlashItem(slashFiltered[idx]);
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (window.__slashPopoverOpen && !pop.contains(e.target) && e.target !== input) {
+      closePopover();
+    }
+  });
+}
+
+// Export Chat as JSON
+async function exportChatJson() {
+  if (!state.activeChatId) {
+    toast("Open a chat to export first.");
+    return;
+  }
+  try {
+    const res = await fetch("/api/chats/" + encodeURIComponent(state.activeChatId) + "/export?format=json");
+    if (!res.ok) throw new Error("Export failed (HTTP " + res.status + ")");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "local-bot-studio-chat-" + state.activeChatId + ".json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Exported chat as JSON");
+  } catch (e) {
+    toast("Export JSON failed: " + e.message);
+  }
+}
+
+// ---------------- Mobile Control PWA + QR Pairing + Remote HITL Banner ----------------
+
+function showMobileAuthModal() {
+  const bd = $("#mobile-auth-backdrop");
+  if (bd) bd.classList.remove("hidden");
+}
+
+function hideMobileAuthModal() {
+  const bd = $("#mobile-auth-backdrop");
+  if (bd) bd.classList.add("hidden");
+}
+
+async function initMobileAuthFlow() {
+  // Register safe network-first Service Worker for PWA installability
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  // Handle QR pairing token in URL (?pair=...)
+  const params = new URLSearchParams(window.location.search);
+  const pairTok = (params.get("pair") || "").trim();
+  if (pairTok) {
+    try {
+      const cleanUrl = window.location.pathname + (window.location.hash || "");
+      window.history.replaceState({}, document.title, cleanUrl);
+    } catch (_) {}
+    try {
+      const r = await fetch("/api/mobile/pair", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: pairTok }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok) {
+        hideMobileAuthModal();
+        toast("Phone paired successfully!");
+        window.location.reload();
+        return;
+      } else {
+        showMobileAuthModal();
+        const errEl = $("#mobile-pair-error");
+        if (errEl) {
+          errEl.textContent = data.error || "QR code expired. Enter the 6-digit PIN instead.";
+          errEl.classList.remove("hidden");
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Check remote auth status
+  try {
+    const r = await fetch("/api/mobile/auth-status");
+    const st = await r.json().catch(() => ({}));
+    if (st && st.ok && !st.is_localhost && !st.authenticated) {
+      showMobileAuthModal();
+    }
+  } catch (_) {}
+
+  // Wire PIN pairing form
+  const form = $("#mobile-pair-form");
+  if (form) {
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const pin = ($("#mobile-pair-pin-input") && $("#mobile-pair-pin-input").value || "").trim();
+      const label = ($("#mobile-pair-label-input") && $("#mobile-pair-label-input").value || "").trim();
+      const errEl = $("#mobile-pair-error");
+      const btn = $("#btn-mobile-pair-submit");
+      if (errEl) errEl.classList.add("hidden");
+      if (btn) btn.disabled = true;
+      try {
+        const r = await fetch("/api/mobile/pair", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin, label }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (r.ok && data.ok) {
+          hideMobileAuthModal();
+          toast("Device paired!");
+          window.location.reload();
+        } else {
+          if (errEl) {
+            errEl.textContent = data.error || "Pairing failed.";
+            errEl.classList.remove("hidden");
+          }
+        }
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = "Connection error: " + err.message;
+          errEl.classList.remove("hidden");
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+  }
+}
+
+function renderMobileControlStatus(st) {
+  if (!st || !st.ok) return;
+  const remoteAdmin = st.is_localhost === false || st.pairing_secrets_local_only === true;
+  const card = $("#mobile-control-card");
+  if (card) {
+    card.querySelectorAll("#mobile-cfg-enabled, #btn-mobile-net-lan, #btn-mobile-net-ts, #btn-mobile-rotate, #btn-mobile-copy-url, #btn-mobile-revoke-all").forEach((el) => {
+      el.disabled = remoteAdmin;
+    });
+    let note = card.querySelector("#mobile-localhost-only-note");
+    if (remoteAdmin && !note) {
+      note = document.createElement("div");
+      note.id = "mobile-localhost-only-note";
+      note.className = "mobile-notice";
+      note.textContent = "Mobile Control settings and pairing codes can only be changed on the PC itself.";
+      card.appendChild(note);
+    }
+    if (note) note.classList.toggle("hidden", !remoteAdmin);
+  }
+  const chk = $("#mobile-cfg-enabled");
+  const body = $("#mobile-control-body");
+  const notice = $("#mobile-restart-notice");
+  if (chk) chk.checked = !!st.enabled;
+  if (body) body.classList.toggle("hidden", !st.enabled);
+  if (notice) notice.classList.toggle("hidden", !st.restart_required);
+
+  const btnLan = $("#btn-mobile-net-lan");
+  const btnTs = $("#btn-mobile-net-ts");
+  if (btnLan) btnLan.classList.toggle("active", st.network_mode !== "tailscale");
+  if (btnTs) {
+    btnTs.classList.toggle("active", st.network_mode === "tailscale");
+    btnTs.disabled = !st.tailscale_detected;
+    btnTs.title = st.tailscale_detected
+      ? ("Use Tailscale IP: " + st.tailscale_ip)
+      : "Tailscale not detected on this PC";
+  }
+
+  const ipsEl = $("#mobile-net-ips");
+  if (ipsEl) {
+    const lanTxt = st.lan_ip ? ("LAN: " + st.lan_ip) : "LAN: not detected";
+    const tsTxt = st.tailscale_ip ? ("Tailscale: " + st.tailscale_ip) : "Tailscale: not detected";
+    ipsEl.textContent = lanTxt + "  |  " + tsTxt;
+  }
+
+  const qrBox = $("#mobile-qr-box");
+  if (qrBox) {
+    qrBox.innerHTML = st.qr_svg || '<div class="muted">Enable Mobile Access to generate a local QR code.</div>';
+  }
+  const pinEl = $("#mobile-pin-code");
+  if (pinEl) pinEl.textContent = st.pairing_pin || "------";
+  const urlInp = $("#mobile-pair-url");
+  if (urlInp) urlInp.value = st.pair_url || "";
+
+  const devs = st.devices || [];
+  const cntEl = $("#mobile-devices-count");
+  if (cntEl) cntEl.textContent = String(devs.length);
+  const listEl = $("#mobile-devices-list");
+  if (listEl) {
+    if (!devs.length) {
+      listEl.innerHTML = '<div class="muted" style="font-size:12px">No phones paired yet.</div>';
+    } else {
+      listEl.innerHTML = devs
+        .map(
+          (d) =>
+            '<div class="mobile-device-row"><div><strong>' +
+            escHtml(d.label || "Paired Phone") +
+            '</strong> <span class="muted">(' +
+            escHtml(d.ip_address || "LAN") +
+            ')</span><div class="muted" style="font-size:11px">Paired: ' +
+            escHtml((d.paired_at || "").replace("T", " ").slice(0, 19)) +
+            " · Last seen: " +
+            escHtml((d.last_seen || "").replace("T", " ").slice(0, 19)) +
+            '</div></div>' +
+            (remoteAdmin ? "" : '<button type="button" class="btn btn-xs btn-secondary" data-revoke-device="' +
+            escHtml(d.id) +
+            '">Revoke</button>') +
+            "</div>"
+        )
+        .join("");
+    }
+  }
+}
+
+async function refreshMobileControlStatus() {
+  try {
+    const st = await api("/api/mobile/status");
+    renderMobileControlStatus(st);
+  } catch (_) {}
+}
+
+function initMobileControlPanel() {
+  const chk = $("#mobile-cfg-enabled");
+  if (chk) {
+    chk.onchange = async () => {
+      try {
+        const st = await api("/api/mobile/config", {
+          method: "POST",
+          body: JSON.stringify({ enabled: chk.checked }),
+        });
+        renderMobileControlStatus(st);
+        toast(chk.checked ? "Mobile Access enabled" : "Mobile Access turned OFF");
+      } catch (e) {
+        toast("Could not update Mobile Access: " + e.message);
+      }
+    };
+  }
+
+  const setMode = async (mode) => {
+    try {
+      const st = await api("/api/mobile/config", {
+        method: "POST",
+        body: JSON.stringify({ network_mode: mode }),
+      });
+      renderMobileControlStatus(st);
+    } catch (e) {
+      toast("Network mode error: " + e.message);
+    }
+  };
+  const btnLan = $("#btn-mobile-net-lan");
+  if (btnLan) btnLan.onclick = () => setMode("lan");
+  const btnTs = $("#btn-mobile-net-ts");
+  if (btnTs) btnTs.onclick = () => setMode("tailscale");
+
+  const btnRot = $("#btn-mobile-rotate");
+  if (btnRot) {
+    btnRot.onclick = async () => {
+      try {
+        const st = await api("/api/mobile/rotate", { method: "POST", body: "{}" });
+        renderMobileControlStatus(st);
+        toast("Generated new QR code and 6-digit PIN");
+      } catch (e) {
+        toast("Rotate failed: " + e.message);
+      }
+    };
+  }
+
+  const btnCopy = $("#btn-mobile-copy-url");
+  if (btnCopy) {
+    btnCopy.onclick = async () => {
+      const val = ($("#mobile-pair-url") && $("#mobile-pair-url").value) || "";
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        toast("Pairing URL copied");
+      } catch (_) {
+        const inp = $("#mobile-pair-url");
+        if (inp) { inp.select(); document.execCommand("copy"); }
+        toast("Pairing URL copied");
+      }
+    };
+  }
+
+  const btnRevAll = $("#btn-mobile-revoke-all");
+  if (btnRevAll) {
+    btnRevAll.onclick = async () => {
+      try {
+        const r = await api("/api/mobile/revoke-all", { method: "POST", body: "{}" });
+        if (r.status) renderMobileControlStatus(r.status);
+        toast("Revoked all paired phones (" + (r.revoked_count || 0) + ")");
+      } catch (e) {
+        toast("Revoke failed: " + e.message);
+      }
+    };
+  }
+
+  const devList = $("#mobile-devices-list");
+  if (devList) {
+    devList.addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-revoke-device]");
+      if (!btn) return;
+      const devId = btn.dataset.revokeDevice;
+      try {
+        await api("/api/mobile/devices/" + encodeURIComponent(devId), { method: "DELETE" });
+        await refreshMobileControlStatus();
+        toast("Device revoked");
+      } catch (err) {
+        toast("Revoke failed: " + err.message);
+      }
+    });
+  }
+
+  refreshMobileControlStatus();
+}
+
+// Remote HITL Sticky Tool-Approval Banner
+async function refreshRemoteHitlBanner() {
+  const banner = $("#mobile-hitl-banner");
+  if (!banner) return;
+  try {
+    const r = await api("/api/approvals");
+    const pending = (r.approvals || []).filter((a) => a.status === "pending");
+    if (!pending.length) {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+      return;
+    }
+    const top = pending[0];
+    banner.classList.remove("hidden");
+    banner.innerHTML =
+      '<div><strong>⚠️ Approval Needed (' +
+      pending.length +
+      "):</strong> <code>" +
+      escHtml(top.tool_name || "tool") +
+      "</code></div>" +
+      '<div class="mobile-hitl-actions">' +
+      '<button type="button" class="btn btn-xs btn-primary" data-hitl-approve="' +
+      escHtml(top.id) +
+      '">✓ Approve</button>' +
+      '<button type="button" class="btn btn-xs btn-danger" data-hitl-deny="' +
+      escHtml(top.id) +
+      '">✕ Deny</button>' +
+      "</div>";
+  } catch (_) {}
+}
+
+function initRemoteHitlBanner() {
+  const banner = $("#mobile-hitl-banner");
+  if (!banner) return;
+  banner.addEventListener("click", async (e) => {
+    const appBtn = e.target.closest("[data-hitl-approve]");
+    const denBtn = e.target.closest("[data-hitl-deny]");
+    if (!appBtn && !denBtn) return;
+    const aid = appBtn ? appBtn.dataset.hitlApprove : denBtn.dataset.hitlDeny;
+    const decision = appBtn ? "approve" : "deny";
+    try {
+      await api("/api/approvals/" + encodeURIComponent(aid) + "/" + decision, {
+        method: "POST",
+        body: "{}",
+      });
+      toast(decision === "approve" ? "Tool approved" : "Tool denied");
+      refreshRemoteHitlBanner();
+      if (state.activeChatId && typeof loadChatMessages === "function") {
+        loadChatMessages(state.activeChatId);
+      }
+    } catch (err) {
+      toast("Approval action failed: " + err.message);
+    }
+  });
+  refreshRemoteHitlBanner();
+  setInterval(refreshRemoteHitlBanner, 5000);
+}
+
+// ---------------- 1-Click Ollama Model Downloader + VRAM Fit Badges ----------------
+
+const ollamaUiState = {
+  data: null,
+  category: "All",
+  pollTimer: null,
+};
+
+function renderOllamaPullBox(pull) {
+  const box = $("#ollama-pull-box");
+  if (!box) return;
+  if (!pull || (!pull.active && !pull.error && !pull.done && !pull.cancelled)) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const titleEl = $("#ollama-pull-title");
+  const fillEl = $("#ollama-progress-fill");
+  const stEl = $("#ollama-pull-status-text");
+  const bytesEl = $("#ollama-pull-bytes");
+  const cancelBtn = $("#btn-ollama-pull-cancel");
+
+  if (titleEl) titleEl.textContent = (pull.active ? "Downloading " : "") + (pull.model || "model");
+  if (fillEl) fillEl.style.width = (pull.percent || 0) + "%";
+  if (stEl) stEl.textContent = pull.error ? ("Error: " + pull.error) : (pull.status || "");
+  if (bytesEl) {
+    bytesEl.textContent = pull.total_bytes > 0
+      ? (pull.completed_label + " / " + pull.total_label + " (" + pull.percent + "%)")
+      : ((pull.percent || 0) + "%");
+  }
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", !pull.active);
+}
+
+function startOllamaPullPolling() {
+  if (ollamaUiState.pollTimer) clearInterval(ollamaUiState.pollTimer);
+  ollamaUiState.pollTimer = setInterval(async () => {
+    try {
+      const r = await api("/api/ollama/pull/status");
+      const p = r.active_pull;
+      renderOllamaPullBox(p);
+      if (!p || !p.active) {
+        clearInterval(ollamaUiState.pollTimer);
+        ollamaUiState.pollTimer = null;
+        if (p && p.done) {
+          toast("Downloaded " + p.model + " successfully!");
+          loadOllamaModelsModal();
+        }
+      }
+    } catch (_) {
+      clearInterval(ollamaUiState.pollTimer);
+      ollamaUiState.pollTimer = null;
+    }
+  }, 800);
+}
+
+function renderOllamaCatalog() {
+  const grid = $("#ollama-catalog-grid");
+  if (!grid || !ollamaUiState.data) return;
+  const cat = ollamaUiState.category;
+  const items = (ollamaUiState.data.catalog || []).filter(
+    (m) => cat === "All" || m.category === cat
+  );
+  const online = !!ollamaUiState.data.ollama_online;
+  grid.innerHTML = items
+    .map((m) => {
+      const fit = m.fit || { tier: "fits_great", label: "Fits Great", reason: "" };
+      const btnHtml = m.installed
+        ? '<button type="button" class="btn btn-xs btn-primary" data-ollama-use="' + escHtml(m.tag) + '">Use Now</button>'
+        : '<button type="button" class="btn btn-xs btn-secondary" data-ollama-pull="' + escHtml(m.tag) + '"' + (online ? "" : " disabled") + '>⬇ Pull</button>';
+      return (
+        '<div class="ollama-cat-card">' +
+        '<div class="ollama-cat-top">' +
+        '<div><strong>' + escHtml(m.name) + '</strong> <span class="muted" style="font-size:11.5px"><code>' + escHtml(m.tag) + '</code></span></div>' +
+        '<span class="fit-badge ' + escHtml(fit.tier) + '" title="' + escHtml(fit.reason) + '">' + escHtml(fit.label) + "</span>" +
+        "</div>" +
+        '<div class="muted" style="font-size:12px">' + escHtml(m.description) + "</div>" +
+        '<div class="ollama-cat-actions">' +
+        '<span class="muted" style="font-size:11.5px">' + escHtml(m.category) + " · " + escHtml(m.size_label) + " · ~" + m.vram_gb + " GB VRAM</span>" +
+        btnHtml +
+        "</div></div>"
+      );
+    })
+    .join("");
+}
+
+async function loadOllamaModelsModal() {
+  const statusBar = $("#ollama-status-bar");
+  if (statusBar) {
+    statusBar.className = "ollama-status-bar";
+    statusBar.textContent = "Checking local Ollama server...";
+  }
+  try {
+    const data = await api("/api/ollama/models");
+    ollamaUiState.data = data;
+    if (statusBar) {
+      if (data.ollama_online) {
+        statusBar.className = "ollama-status-bar online";
+        const hwTxt = data.gpu_vram_gb > 0
+          ? ("GPU VRAM: " + data.gpu_vram_gb + " GB")
+          : ("CPU Mode · System RAM: " + (data.system_ram_gb || "?") + " GB");
+        statusBar.textContent = "Ollama Connected (" + data.ollama_url + ")  |  " + hwTxt;
+      } else {
+        statusBar.className = "ollama-status-bar offline";
+        statusBar.textContent = data.error || "Ollama is not running locally. Start Ollama to pull models with 1 click.";
+      }
+    }
+
+    const inst = data.installed || [];
+    const cntEl = $("#ollama-installed-count");
+    if (cntEl) cntEl.textContent = String(inst.length);
+    const listEl = $("#ollama-installed-list");
+    if (listEl) {
+      if (!inst.length) {
+        listEl.innerHTML = '<div class="muted" style="font-size:12.5px">' +
+          (data.ollama_online ? "No Ollama models installed yet. Click Pull on any model below." : "Start Ollama locally to see installed models.") +
+          "</div>";
+      } else {
+        listEl.innerHTML = inst
+          .map((m) => {
+            const fit = m.fit || { tier: "fits_great", label: "Fits Great", reason: "" };
+            const meta = [m.size_label, m.parameter_size, m.quant, m.family].filter(Boolean).join(" · ");
+            const modDate = (m.modified_at || "").slice(0, 10);
+            return (
+              '<div class="ollama-installed-row">' +
+              '<div><strong>' + escHtml(m.name) + '</strong> <span class="fit-badge ' + escHtml(fit.tier) + '" title="' + escHtml(fit.reason) + '">' + escHtml(fit.label) + '</span>' +
+              '<div class="muted" style="font-size:11.5px">' + escHtml(meta) + (modDate ? (" · Updated " + escHtml(modDate)) : "") + "</div></div>" +
+              '<div style="display:flex;gap:6px">' +
+              '<button type="button" class="btn btn-xs btn-primary" data-ollama-use="' + escHtml(m.name) + '">Use Now</button>' +
+              '<button type="button" class="btn btn-xs btn-danger" data-ollama-delete="' + escHtml(m.name) + '">Delete</button>' +
+              "</div></div>"
+            );
+          })
+          .join("");
+      }
+    }
+
+    renderOllamaCatalog();
+    if (data.active_pull && data.active_pull.active) {
+      renderOllamaPullBox(data.active_pull);
+      startOllamaPullPolling();
+    } else {
+      renderOllamaPullBox(null);
+    }
+  } catch (e) {
+    if (statusBar) {
+      statusBar.className = "ollama-status-bar offline";
+      statusBar.textContent = "Could not load Ollama models: " + e.message;
+    }
+  }
+}
+
+function openOllamaModelsModal() {
+  const bd = $("#ollama-models-backdrop");
+  if (!bd) return;
+  bd.classList.remove("hidden");
+  loadOllamaModelsModal();
+}
+
+function closeOllamaModelsModal() {
+  const bd = $("#ollama-models-backdrop");
+  if (bd) bd.classList.add("hidden");
+}
+
+function initOllamaModelsModal() {
+  const openers = ["#btn-ollama-models", "#btn-settings-ollama-models", "#btn-gpu-rec-open-ollama"];
+  openers.forEach((sel) => {
+    const el = $(sel);
+    if (el) {
+      el.onclick = () => {
+        const gpuBd = $("#gpu-rec-backdrop");
+        if (gpuBd) gpuBd.classList.add("hidden");
+        openOllamaModelsModal();
+      };
+    }
+  });
+
+  const closeBtn = $("#ollama-models-close");
+  if (closeBtn) closeBtn.onclick = closeOllamaModelsModal;
+  const bd = $("#ollama-models-backdrop");
+  if (bd) {
+    bd.addEventListener("click", (e) => {
+      if (e.target === bd) closeOllamaModelsModal();
+    });
+  }
+  const refBtn = $("#btn-ollama-refresh");
+  if (refBtn) refBtn.onclick = loadOllamaModelsModal;
+
+  const pills = $("#ollama-cat-pills");
+  if (pills) {
+    pills.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-cat]");
+      if (!btn) return;
+      ollamaUiState.category = btn.dataset.cat;
+      $$("#ollama-cat-pills [data-cat]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderOllamaCatalog();
+    });
+  }
+
+  async function triggerPull(tag) {
+    if (!tag) return;
+    try {
+      const r = await api("/api/ollama/pull", {
+        method: "POST",
+        body: JSON.stringify({ model: tag }),
+      });
+      if (!r.ok) {
+        toast(r.error || "Could not start pull");
+        return;
+      }
+      renderOllamaPullBox(r.active_pull);
+      startOllamaPullPolling();
+      toast("Started downloading " + tag);
+    } catch (e) {
+      toast("Pull error: " + e.message);
+    }
+  }
+
+  const customForm = $("#ollama-custom-form");
+  if (customForm) {
+    customForm.onsubmit = (e) => {
+      e.preventDefault();
+      const inp = $("#ollama-custom-tag");
+      const tag = (inp && inp.value || "").trim();
+      if (!tag) return;
+      triggerPull(tag);
+    };
+  }
+
+  const cancelBtn = $("#btn-ollama-pull-cancel");
+  if (cancelBtn) {
+    cancelBtn.onclick = async () => {
+      try {
+        const r = await api("/api/ollama/pull/cancel", { method: "POST", body: "{}" });
+        renderOllamaPullBox(r.active_pull);
+        toast("Download cancelled");
+      } catch (e) {
+        toast("Cancel failed: " + e.message);
+      }
+    };
+  }
+
+  const modalEl = $("#ollama-models-modal");
+  if (modalEl) {
+    modalEl.addEventListener("click", async (e) => {
+      const pullBtn = e.target.closest("[data-ollama-pull]");
+      if (pullBtn) {
+        triggerPull(pullBtn.dataset.ollamaPull);
+        return;
+      }
+      const delBtn = e.target.closest("[data-ollama-delete]");
+      if (delBtn) {
+        const tag = delBtn.dataset.ollamaDelete;
+        if (!window.confirm("Delete installed Ollama model '" + tag + "' from disk?")) return;
+        try {
+          const r = await api("/api/ollama/delete", {
+            method: "POST",
+            body: JSON.stringify({ model: tag }),
+          });
+          if (r.ok) {
+            toast("Deleted " + tag);
+            loadOllamaModelsModal();
+          } else {
+            toast(r.error || "Delete failed");
+          }
+        } catch (err) {
+          toast("Delete failed: " + err.message);
+        }
+        return;
+      }
+      const useBtn = e.target.closest("[data-ollama-use]");
+      if (useBtn) {
+        const tag = useBtn.dataset.ollamaUse;
+        try {
+          const r = await api("/api/ollama/use", {
+            method: "POST",
+            body: JSON.stringify({ model: tag, chat_id: state.activeChatId || "" }),
+          });
+          if (r.ok && r.model_id) {
+            // Refresh the model list without reloading chats (which would reset the selection).
+            try {
+              const mRes = await api("/api/models");
+              state.models = mRes.models || [];
+              populateModelSelects();
+            } catch (e) {}
+            const sel = $("#chat-model-select");
+            if (sel) {
+              sel.value = r.model_id;
+              if (sel.value !== r.model_id && r.model) {
+                state.models.push(r.model);
+                populateModelSelects();
+                sel.value = r.model_id;
+              }
+              if (typeof updateChatModelBadge === "function") updateChatModelBadge(r.model_id);
+            }
+            if (typeof syncHeaderModelSelect === "function") syncHeaderModelSelect(r.model_id);
+            const hint = $("#composer-hint");
+            if (hint) {
+              const m = getModel(r.model_id);
+              hint.textContent = "Model: " + (m ? modelOptionLabel(m) : ("Ollama: " + tag));
+            }
+            const activeChat = (state.chats || []).find((c) => c.id === state.activeChatId);
+            if (activeChat) activeChat.model_id = r.model_id;
+            closeOllamaModelsModal();
+            toast("Switched active model to Ollama: " + tag);
+          } else {
+            toast((r && r.error) || "Could not switch model");
+          }
+        } catch (err) {
+          toast("Could not switch model: " + err.message);
+        }
+      }
+    });
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const expJson = $("#btn-export-json");
+  if (expJson) expJson.onclick = exportChatJson;
+  initSlashCommands();
+  initMobileAuthFlow();
+  initMobileControlPanel();
+  initRemoteHitlBanner();
+  initOllamaModelsModal();
+});
+
+
+// Read-only update / notice check: runs once on startup and stays silent on any failure.
+function safeUpdateDownloadUrl(value) {
+  try {
+    const u = new URL(String(value || ""), window.location.href);
+    if (u.protocol !== "https:" || u.username || u.password) return "";
+    return u.href;
+  } catch (_) {
+    return "";
+  }
+}
+
+function renderUpdateNotice(data) {
+  const banner = document.getElementById("update-notice-banner");
+  if (!banner || !data || typeof data !== "object") return;
+  const notice = typeof data.notice === "string" ? data.notice.trim() : "";
+  const updateAvailable = data.update_available === true;
+  if (!updateAvailable && !notice) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const parts = [];
+  if (updateAvailable && data.latest_version) parts.push("Local Bot Studio v" + String(data.latest_version) + " is available.");
+  if (notice) parts.push(notice);
+  if (!parts.length) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const textEl = document.getElementById("update-notice-text");
+  if (textEl) textEl.textContent = parts.join(" ");
+  const link = document.getElementById("update-notice-link");
+  if (link) {
+    const safe = safeUpdateDownloadUrl(data.download_url);
+    if (safe) {
+      link.href = safe;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.classList.remove("hidden");
+    } else {
+      link.removeAttribute("href");
+      link.classList.add("hidden");
+    }
+  }
+  const dismiss = document.getElementById("btn-dismiss-update-notice");
+  if (dismiss) dismiss.onclick = () => banner.classList.add("hidden");
+  banner.classList.remove("hidden");
+}
+
+async function checkForAppUpdate() {
+  try {
+    const res = await fetch("/api/update-check", { method: "GET", cache: "no-store", credentials: "same-origin" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderUpdateNotice(data);
+  } catch (_) {
+    // Offline or unreachable: show nothing.
+  }
+}
+
+window.addEventListener("DOMContentLoaded", () => { checkForAppUpdate(); });

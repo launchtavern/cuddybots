@@ -1450,3 +1450,594 @@ html, body {
     max-width: 100%;
   }
 }
+
+
+/* ---------------- v2.0.0 Mobile Control PWA, Ollama Downloader & Slash Commands ---------------- */
+
+.mobile-notice {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+
+.mobile-control-grid {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.mobile-qr-box {
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  min-height: 196px;
+}
+
+.mobile-qr-box svg {
+  width: 100%;
+  max-width: 196px;
+  height: auto;
+  display: block;
+}
+
+.mobile-net-toggle {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mobile-pin-row,
+.mobile-url-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.mobile-pin-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 4px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--bg-2, rgba(255,255,255,0.06));
+  border: 1px solid var(--border);
+}
+
+.mobile-devices-section {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.mobile-devices-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.mobile-devices-head h4 {
+  margin: 0;
+  font-size: 13.5px;
+}
+
+.mobile-devices-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mobile-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-2, rgba(255,255,255,0.04));
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+
+.mobile-auth-modal {
+  max-width: 400px;
+  width: 92vw;
+}
+
+.mobile-pin-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 22px;
+  letter-spacing: 6px;
+  text-align: center;
+}
+
+.mobile-pair-error {
+  color: #f87171;
+  font-size: 12.5px;
+  margin-bottom: 10px;
+}
+
+/* Remote HITL Sticky Banner */
+.mobile-hitl-banner {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 0 12px 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.mobile-hitl-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Slash Commands Popover */
+.composer {
+  position: relative;
+}
+
+.slash-cmd-popover {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 6px);
+  background: var(--panel, #181c24);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+  z-index: 60;
+  max-height: 250px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.slash-cmd-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.slash-cmd-item:hover,
+.slash-cmd-item.active {
+  background: rgba(56, 189, 248, 0.16);
+}
+
+.slash-cmd-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  color: var(--accent, #38bdf8);
+  flex-shrink: 0;
+}
+
+.slash-cmd-desc {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Ollama Model Downloader Modal */
+.ollama-models-modal {
+  max-width: 820px;
+  width: 94vw;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.ollama-models-modal .modal-body {
+  overflow-y: auto;
+}
+
+.ollama-status-bar {
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+  background: var(--bg-2, rgba(255,255,255,0.05));
+  border: 1px solid var(--border);
+}
+
+.ollama-status-bar.online {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.10);
+}
+
+.ollama-status-bar.offline {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.10);
+}
+
+.ollama-pull-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+  margin-bottom: 12px;
+}
+
+.ollama-pull-head,
+.ollama-pull-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.ollama-progress-track {
+  height: 8px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  overflow: hidden;
+  margin: 8px 0;
+}
+
+.ollama-progress-fill {
+  height: 100%;
+  background: var(--accent, #38bdf8);
+  transition: width 0.25s ease;
+}
+
+.ollama-custom-form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.ollama-custom-form .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ollama-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.ollama-section-head h4 {
+  margin: 0;
+  font-size: 13.5px;
+}
+
+.ollama-cat-pills {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ollama-installed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ollama-installed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-2, rgba(255,255,255,0.04));
+  flex-wrap: wrap;
+}
+
+.ollama-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ollama-cat-card {
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-2, rgba(255,255,255,0.04));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ollama-cat-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ollama-cat-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.fit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.fit-badge.fits_great {
+  background: rgba(34, 197, 94, 0.18);
+  color: #4ade80;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+}
+
+.fit-badge.tight_fit {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.fit-badge.too_large {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+/* Mobile-first responsive polish (320px-430px) */
+@media (max-width: 720px) {
+  .mobile-control-grid {
+    grid-template-columns: 1fr;
+  }
+  .ollama-catalog-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .composer {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+    background: var(--panel, #141820);
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+  .ollama-custom-form {
+    flex-direction: column;
+  }
+  .ollama-models-btn {
+    font-size: 11.5px;
+    padding: 4px 8px;
+  }
+  .toolbar-export {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+}
+
+/* v2.0.0 mobile fixes: compact top bar, 44px tap targets, wrapped chat toolbar (phones <= 600px) */
+@media (max-width: 600px) {
+  .topbar {
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 2px 8px;
+    row-gap: 2px;
+    column-gap: 6px;
+  }
+  .topbar-left { flex: 1 1 auto; min-width: 0; gap: 6px; }
+  .topbar-title-wrap { min-width: 0; }
+  .topbar-title {
+    font-size: 15px;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+  .topbar-right {
+    flex: 0 1 auto;
+    width: auto;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  /* Desktop-only top bar controls move into the sidebar drawer on phones */
+  .topbar-right > #vram-pill,
+  .topbar-right > #btn-gpu-rec,
+  .topbar-right > #usage-wrap,
+  .topbar-right > #btn-benchmark,
+  .topbar-right > .header-model-wrap,
+  .topbar-right > .header-thinking-wrap,
+  .topbar-right > #local_srv-pill,
+  .topbar-right > #btn-files-toggle,
+  .topbar-right > #btn-activity-toggle,
+  .topbar-right > #btn-theme {
+    display: none !important;
+  }
+  .topbar #gpu-pill {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    padding: 4px 8px;
+    max-width: 150px;
+    overflow: hidden;
+  }
+  .topbar #gpu-pill #gpu-label { flex-wrap: nowrap; white-space: nowrap; gap: 4px; }
+  .topbar #gpu-pill .sensor-meta,
+  .topbar #gpu-pill .sensor-sep { display: none; }
+  .topbar #btn-ollama-models {
+    min-height: 36px;
+    padding: 4px 10px;
+    white-space: nowrap;
+  }
+
+  /* 44px minimum tap targets */
+  #btn-mobile-menu,
+  #btn-send,
+  #btn-attach,
+  #btn-mic,
+  #mobile-hitl-banner button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  #btn-mobile-menu { padding: 4px 8px; font-size: 18px; }
+
+  /* Chat toolbar wraps instead of clipping past the right edge */
+  .chat-toolbar {
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    overflow-y: visible;
+    gap: 6px 10px;
+    padding: 4px 8px;
+    min-height: 0;
+    max-width: 100%;
+  }
+  .chat-toolbar .toolbar-group {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .chat-toolbar .toolbar-export { margin-left: 0; gap: 4px; }
+  .chat-toolbar select { max-width: 100%; min-width: 0; }
+  .chat-toolbar .toolbar-group label,
+  .chat-toolbar .toolbar-group span { white-space: nowrap; }
+}
+
+
+/* v2.0.0 phone chat space: single-row top bar, one-line GPU banner, inline model picker so the message feed stays tall */
+@media (max-width: 600px) {
+  .topbar { flex-wrap: nowrap; }
+  .topbar-left { flex: 1 1 auto; min-width: 0; }
+  .topbar-right { flex: 0 0 auto; width: auto; }
+  .topbar #gpu-pill { max-width: 120px; padding: 4px 6px; gap: 4px; }
+
+  .gpu-rec-banner { flex-wrap: nowrap; padding: 4px 8px; gap: 6px; }
+  .gpu-rec-banner-main { flex: 1 1 auto; min-width: 0; gap: 6px; }
+  .gpu-rec-banner-text { flex-wrap: nowrap; min-width: 0; }
+  .gpu-rec-banner-text strong { white-space: nowrap; }
+  #gpu-rec-banner-sub { display: none; }
+  .gpu-rec-banner-actions { flex-shrink: 0; }
+
+  .chat-toolbar .toolbar-group:first-child { flex: 1 1 100%; flex-wrap: nowrap; }
+  .chat-toolbar #chat-model-select { flex: 1 1 auto; width: auto; min-width: 0; }
+}
+
+@media (max-width: 380px) {
+  .topbar #gpu-pill .gpu-icon { display: none; }
+  .topbar #gpu-pill { max-width: 104px; }
+  .topbar-title { font-size: 14px; }
+}
+
+/* v2.0.0 phone top bar: keep the compact GPU pill contents inside the pill (no spill into the title or Models) */
+@media (max-width: 600px) {
+  .topbar #gpu-pill { overflow: hidden; flex: 0 1 auto; min-width: 0; }
+  .topbar #gpu-pill #gpu-label { overflow: hidden; min-width: 0; }
+  .topbar #gpu-pill .sensor-sep ~ .sensor-block { display: none; }
+  .topbar #gpu-pill .sensor-block { gap: 4px; flex: 0 0 auto; }
+  .topbar #gpu-pill .sensor-temp { flex: 0 0 auto; }
+}
+
+
+/* Read-only update / notice banner */
+body { display: flex; flex-direction: column; }
+body > .app-shell { flex: 1 1 auto; height: auto; min-height: 0; }
+.update-notice-banner {
+  flex: 0 0 auto;
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 8px 16px;
+  background: rgba(79, 140, 255, 0.14);
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+}
+.update-notice-text { flex: 1 1 auto; min-width: 0; }
+#update-notice-link,
+.update-notice-link {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+#update-notice-link:hover,
+#update-notice-link:focus-visible { color: var(--text); text-decoration-thickness: 2px; }
+#update-notice-link:visited { color: var(--text); }
+.update-notice-dismiss { font-size: 16px; line-height: 1; min-width: 32px; min-height: 32px; }
+@media (max-width: 600px) {
+  .update-notice-banner { padding: 6px 10px; gap: 8px; font-size: 12.5px; }
+  .update-notice-dismiss,
+  #btn-dismiss-update-notice,
+  #btn-gpu-rec-banner-dismiss {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  /* Keep the 44px tap target without shrinking the phone chat feed:
+     the taller dismiss button overlaps the banner padding instead of growing the banner. */
+  #btn-gpu-rec-banner-dismiss {
+    margin-top: -9px;
+    margin-bottom: -9px;
+    position: relative;
+    z-index: 1;
+  }
+}
+@media print { .update-notice-banner { display: none !important; } }
+
+
+/* Stop button shown while a reply is streaming */
+#btn-stop {
+  background: var(--danger, #dc2626);
+  color: #fff;
+  border: 1px solid var(--danger, #dc2626);
+  font-weight: 600;
+  cursor: pointer;
+}
+#btn-stop:hover { filter: brightness(1.08); }
+.stream-stopped-note {
+  margin-top: 6px;
+  font-size: 12px;
+  opacity: 0.7;
+  font-style: italic;
+}
+@media (max-width: 600px) {
+  #btn-stop { min-height: 44px; min-width: 44px; }
+}
