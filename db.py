@@ -313,6 +313,17 @@ def init_db() -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS mobile_devices (
+            id TEXT PRIMARY KEY,
+            label TEXT NOT NULL DEFAULT 'Paired Phone',
+            token_hash TEXT NOT NULL,
+            paired_at TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            ip_address TEXT NOT NULL DEFAULT '',
+            user_agent TEXT NOT NULL DEFAULT '',
+            revoked INTEGER NOT NULL DEFAULT 0
+        );
         """
     )
 

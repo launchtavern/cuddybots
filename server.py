@@ -9,7 +9,9 @@ import mimetypes
 import os
 import platform
 import re
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import concurrent.futures
@@ -17,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import http.client
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,16 +31,20 @@ import staging_tools
 import mcp_client
 import store_catalog
 import knowledge_base
+import mobile_auth
+import ollama_manager
 
 # Windows: never let child console programs (nvidia-smi, netstat, tasklist, taskkill,
 # llama-server, tool commands) pop up or flash a console window.
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "1.9.0"
+APP_VERSION = "2.0.0"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
+HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
 HOST = os.environ.get("BOT_STUDIO_HOST", "127.0.0.1")
+ACTIVE_BIND_HOST = HOST
 PORT = int(os.environ.get("BOT_STUDIO_PORT", "8765"))
 
 # Optional built-in llama-server launcher. Leave unset to simply connect to a llama-server
@@ -1086,6 +1093,223 @@ def _thermal_level(temp, warm, hot):
     return "ok"
 
 
+# Windows display adapter class GUID (note the trailing "be10318").
+_WIN_DISPLAY_CLASS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+_WIN_SKIP_ADAPTERS = ("microsoft basic display", "remote display", "virtual", "basic render", "parsec", "spacedesk")
+
+
+def _reg_memory_bytes(value) -> int:
+    """Normalize a registry memory value (QWORD int, DWORD int, or raw bytes) to bytes."""
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            b = bytes(value)
+            if len(b) >= 8:
+                return int.from_bytes(b[:8], "little", signed=False)
+            if len(b) >= 4:
+                return int.from_bytes(b[:4], "little", signed=False)
+            return 0
+        if isinstance(value, int):
+            return value if value > 0 else 0
+        return 0
+    except Exception:
+        return 0
+
+
+def list_windows_display_adapters(winreg_mod=None) -> list:
+    """Read display adapters from the Windows registry. Returns [{name, vram_bytes}]. Never raises."""
+    adapters = []
+    try:
+        if winreg_mod is None:
+            if os.name != "nt":
+                return []
+            import winreg as winreg_mod  # type: ignore
+        root = winreg_mod.OpenKey(winreg_mod.HKEY_LOCAL_MACHINE, _WIN_DISPLAY_CLASS)
+    except Exception:
+        return []
+    try:
+        idx = 0
+        misses = 0
+        while idx < 64 and misses < 4:
+            sub = f"{idx:04d}"
+            idx += 1
+            try:
+                key = winreg_mod.OpenKey(root, sub)
+            except Exception:
+                misses += 1
+                continue
+            misses = 0
+            try:
+                try:
+                    name = str(winreg_mod.QueryValueEx(key, "DriverDesc")[0] or "").strip()
+                except Exception:
+                    name = ""
+                mem = 0
+                for vname in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                    try:
+                        mem = _reg_memory_bytes(winreg_mod.QueryValueEx(key, vname)[0])
+                    except Exception:
+                        mem = 0
+                    if mem > 0:
+                        break
+                if name:
+                    adapters.append({"name": name, "vram_bytes": mem})
+            finally:
+                try:
+                    winreg_mod.CloseKey(key)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    finally:
+        try:
+            winreg_mod.CloseKey(root)
+        except Exception:
+            pass
+    return adapters
+
+
+def pick_windows_discrete_gpu(adapters: list) -> dict:
+    """Pick the real GPU with the largest dedicated VRAM, skipping virtual/basic adapters."""
+    best = {}
+    for a in adapters or []:
+        name = str(a.get("name") or "")
+        low = name.lower()
+        if not name or any(skip in low for skip in _WIN_SKIP_ADAPTERS):
+            continue
+        mem = int(a.get("vram_bytes") or 0)
+        if mem <= 0:
+            continue
+        if not best or mem > int(best.get("vram_bytes") or 0):
+            best = {"name": name, "vram_bytes": mem}
+    return best
+
+
+_adl_state = {"tried": False, "dll": None, "ctx": None, "count": 0, "alloc_cb": None, "keep": []}
+
+
+def _read_amd_adl_windows() -> dict:
+    """Live AMD GPU edge temperature, utilization and power on Windows via atiadlxx.dll. Never raises."""
+    out = {"temp_c": None, "temp_hotspot_c": None, "util_pct": None, "power_w": None}
+    if os.name != "nt":
+        return out
+    try:
+        import ctypes
+        import struct
+
+        st = _adl_state
+        if not st["tried"]:
+            st["tried"] = True
+            dll = None
+            for dll_name in ("atiadlxx.dll", "atiadlxy.dll"):
+                try:
+                    dll = ctypes.WinDLL(dll_name)
+                    break
+                except Exception:
+                    dll = None
+            if dll is None:
+                return out
+            alloc_type = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_int)
+
+            def _alloc(size):
+                buf = ctypes.create_string_buffer(max(1, int(size)))
+                st["keep"].append(buf)
+                if len(st["keep"]) > 64:
+                    del st["keep"][:32]
+                return ctypes.addressof(buf)
+
+            st["alloc_cb"] = alloc_type(_alloc)
+            dll.ADL2_Main_Control_Create.argtypes = [alloc_type, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+            dll.ADL2_Main_Control_Create.restype = ctypes.c_int
+            dll.ADL2_Adapter_NumberOfAdapters_Get.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            dll.ADL2_Adapter_NumberOfAdapters_Get.restype = ctypes.c_int
+            dll.ADL2_New_QueryPMLogData_Get.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+            dll.ADL2_New_QueryPMLogData_Get.restype = ctypes.c_int
+            ctx = ctypes.c_void_p()
+            if dll.ADL2_Main_Control_Create(st["alloc_cb"], 1, ctypes.byref(ctx)) != 0:
+                return out
+            n = ctypes.c_int(0)
+            dll.ADL2_Adapter_NumberOfAdapters_Get(ctx, ctypes.byref(n))
+            st["dll"], st["ctx"], st["count"] = dll, ctx, int(n.value)
+        if st["dll"] is None or st["ctx"] is None or st["count"] <= 0:
+            return out
+        size = 4 + 256 * 8
+        buf = ctypes.create_string_buffer(size)
+        for i in range(st["count"] - 1, -1, -1):
+            ctypes.memset(buf, 0, size)
+            struct.pack_into("<I", buf, 0, size)
+            if st["dll"].ADL2_New_QueryPMLogData_Get(st["ctx"], i, buf) != 0:
+                continue
+
+            def sensor(idx):
+                supported, value = struct.unpack_from("<ii", buf, 4 + idx * 8)
+                return value if supported else None
+
+            edge = sensor(8)       # ADL_PMLOG_TEMPERATURE_EDGE
+            hotspot = sensor(27)   # ADL_PMLOG_TEMPERATURE_HOTSPOT
+            activity = sensor(19)  # ADL_PMLOG_INFO_ACTIVITY_GFX
+            power = sensor(23)     # ADL_PMLOG_ASIC_POWER
+            if edge is None or not (0 < edge < 125):
+                continue
+            out["temp_c"] = int(edge)
+            if hotspot is not None and 0 < hotspot < 130:
+                out["temp_hotspot_c"] = int(hotspot)
+            if activity is not None and 0 <= activity <= 100:
+                out["util_pct"] = int(activity)
+            if power is not None and 0 <= power < 2000:
+                out["power_w"] = round(float(power), 1)
+            return out
+    except Exception:
+        return out
+    return out
+
+
+def _read_windows_registry_gpu() -> dict:
+    """Windows fallback GPU detection (AMD, Intel, or NVIDIA without nvidia-smi) via the registry."""
+    if os.name != "nt":
+        return {}
+    try:
+        best = pick_windows_discrete_gpu(list_windows_display_adapters())
+        if not best:
+            return {}
+        name = best["name"]
+        low = name.lower()
+        if "amd" in low or "radeon" in low or "ati " in low:
+            vendor = "amd"
+        elif "nvidia" in low or "geforce" in low or "quadro" in low:
+            vendor = "nvidia"
+        elif "intel" in low or "arc" in low:
+            vendor = "intel"
+        else:
+            vendor = "other"
+        total_mb = int(round(best["vram_bytes"] / (1024.0 * 1024.0)))
+        m = re.search(r"((?:RX|Radeon Pro|Arc)\s*[A-Z]?\d{3,4}(?:\s*(?:XTX|XT|GRE))?)", name, re.I)
+        if m:
+            short = m.group(1).strip()
+        else:
+            short = name.replace("AMD ", "").replace("NVIDIA ", "").replace("GeForce ", "")[:18]
+        info = {
+            "vendor": vendor,
+            "name": name,
+            "short_name": short,
+            "temp_c": None,
+            "vram_used_mb": None,
+            "vram_total_mb": total_mb,
+            "util_pct": None,
+            "power_w": None,
+            "source": "windows_registry",
+        }
+        if vendor == "amd":
+            live = _read_amd_adl_windows()
+            for k in ("temp_c", "util_pct", "power_w"):
+                if live.get(k) is not None:
+                    info[k] = live[k]
+            if live.get("temp_hotspot_c") is not None:
+                info["temp_hotspot_c"] = live["temp_hotspot_c"]
+        return info
+    except Exception:
+        return {}
+
+
 def get_hardware_status(force_fresh: bool = False) -> dict:
     """Zero-crash hardware snapshot, cached for 3 seconds unless force_fresh is True."""
     if not force_fresh:
@@ -1094,7 +1318,7 @@ def get_hardware_status(force_fresh: bool = False) -> dict:
                 return _hw_cache["data"]
     gpu = {}
     try:
-        gpu = _read_nvidia() or _read_amd_linux() or _read_amd_rocm() or _read_apple_silicon()
+        gpu = _read_nvidia() or _read_amd_linux() or _read_amd_rocm() or _read_apple_silicon() or _read_windows_registry_gpu()
     except Exception:
         gpu = {}
     try:
@@ -1145,6 +1369,7 @@ def get_hardware_status(force_fresh: bool = False) -> dict:
             "vram_pct": round((used_mb / total_mb) * 100.0, 1) if (used_mb is not None and total_mb and total_mb > 0) else None,
             "util_pct": gpu.get("util_pct"),
             "power_w": gpu.get("power_w"),
+            "temp_hotspot_c": gpu.get("temp_hotspot_c"),
             "thermal": gpu_level,
         },
         "cpu": {
@@ -1604,7 +1829,7 @@ def check_writing_quality(text: str) -> dict:
     if em_cnt:
         issues.append(f"Contains {em_cnt} em dash character(s). Replace with commas, periods, or parentheses.")
 
-    en_cnt = raw.count("–")
+    en_cnt = raw.count("\u2013")
     if en_cnt:
         issues.append(f"Contains {en_cnt} en dash character(s). Replace with a plain hyphen or rewrite.")
 
@@ -1695,10 +1920,15 @@ _IGNORED_DOMAINS = {
     "127.0.0.1", "0.0.0.0", "schema.org", "w3.org",
 }
 _PAGE_OR_SEO_INTENT_RE = re.compile(
-    r"\b(?:seo|keywords?|meta\s*tags?|meta\s*description|title\s*tag|headings?|h1|h2|audit|"
-    r"competitor|positioning|messaging|homepage|home\s*page|landing\s*page|summarize|summary|"
-    r"read\s+(?:the\s+)?page|about\s+page|contact\s+page|privacy\s+policy|terms|sitemap|robots\.txt|"
-    r"copywriting|headline|value\s*prop)\b",
+    r"\b(?:seo|aeo|keywords?|meta\s*tags?|meta\s*description|title\s*tag|headings?|h1|h2|audit|"
+    r"rank(?:ing|s)?|better\s+rank|schema|structured\s+data|canonical|on[\s-]?page|"
+    r"competitor|positioning|messaging|homepage|home\s*page|landing\s*page|front\s*page|"
+    r"index\s*page|index\.html|one[\s-]?page|single[\s-]?page|web\s*page|webpage|"
+    r"html|css|template|layout|redesign|wireframe|mockup|hero\s*section|"
+    r"summarize|summary|read\s+(?:the\s+)?page|about\s+page|contact\s+page|privacy\s+policy|"
+    r"terms|sitemap|robots\.txt|copywriting|headline|value\s*prop)\b"
+    r"|\b(?:build|create|design|write|redesign|code|generate|make|rebuild|revamp|inspect|review|look\s+over)\b"
+    r".{0,48}\b(?:page|site|website|web\s*site|html|css|template|layout|design|index|homepage|landing)\b",
     re.I,
 )
 _PRODUCT_PRICE_INTENT_RE = re.compile(
@@ -1708,12 +1938,18 @@ _PRODUCT_PRICE_INTENT_RE = re.compile(
 
 
 def is_page_or_seo_intent(user_text: str) -> bool:
-    """True when the user wants page HTML/SEO/meta/headings/copy analysis rather than a store product search."""
+    """True when the user wants page HTML/design/SEO/meta/headings/copy analysis rather than a store product search."""
     t = user_text or ""
     if not _PAGE_OR_SEO_INTENT_RE.search(t):
         return False
-    # If they explicitly ask for product pricing AND not SEO/keywords/meta/audit, treat as product search.
-    if _PRODUCT_PRICE_INTENT_RE.search(t) and not re.search(r"\b(?:seo|keywords?|meta|headings?|audit|positioning|messaging)\b", t, re.I):
+    # If they explicitly ask for product pricing AND not HTML/page-building/SEO/keywords/meta/audit/rank, treat as product search.
+    if _PRODUCT_PRICE_INTENT_RE.search(t) and not re.search(
+        r"\b(?:seo|aeo|keywords?|meta|headings?|audit|rank(?:ing|s)?|positioning|messaging|"
+        r"html|css|index\s*page|index\.html|one[\s-]?page|single[\s-]?page|landing\s*page|"
+        r"homepage|home\s*page|template|layout|redesign|wireframe|mockup)\b",
+        t,
+        re.I,
+    ):
         return False
     return True
 
@@ -2619,7 +2855,7 @@ def web_fetch(url: str, max_chars: int = WEB_TEXT_LIMIT) -> str:
     if not _sterm and "/search" in (_sp.path or "").lower():
         _sterm = next(((_sq.get(k) or [""])[0].strip() for k in ("q", "query", "keyword") if (_sq.get(k) or [""])[0].strip()), "")
     _skip = ("google.com", "bing.com", "duckduckgo.com", "yahoo.com", "amazon.com", "ebay.com")
-    if _sterm and _shost and not any(_shost == d or _shost.endswith("." + d) for d in _skip):
+    if _sterm and _shost and not is_page_or_seo_intent(_sterm) and not any(_shost == d or _shost.endswith("." + d) for d in _skip):
         try:
             _sout = _store_api_search(_shost, _sterm)
         except Exception:
@@ -3234,6 +3470,338 @@ def _web_search_multi_domain(query: str, max_results: int = 8):
     return combined[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(combined) > WEB_TEXT_LIMIT else "")
 
 
+
+def _parse_amazon_search_results(page_html: str, max_results: int = 8) -> list:
+    """Parse Amazon search result cards into (title, price, url) tuples."""
+    out = []
+    seen = set()
+    blocks = re.split(r'(?=<div[^>]+data-component-type="s-search-result")', page_html or "")[1:]
+    for b in blocks:
+        asin_m = re.search(r'data-asin="([A-Z0-9]{10})"', b)
+        if not asin_m:
+            continue
+        asin = asin_m.group(1)
+        if asin in seen:
+            continue
+        h2 = re.search(r'(?is)<h2[^>]*>(.*?)</h2>', b)
+        title = html.unescape(re.sub(r"<[^>]+>", "", h2.group(1))).strip() if h2 else ""
+        title = re.sub(r"\s+", " ", title)
+        if not title:
+            continue
+        price = ""
+        pm = re.search(r'<span class="a-offscreen">\s*([^<]+?)\s*</span>', b)
+        if pm:
+            price = html.unescape(pm.group(1)).strip()
+        sponsored = bool(re.search(r'(?i)puis-sponsored-label|aria-label="Sponsored|>Sponsored<', b[:6000]))
+        seen.add(asin)
+        out.append({"title": title, "price": price, "url": f"https://www.amazon.com/dp/{asin}", "sponsored": sponsored})
+    return out
+
+
+def _parse_ebay_search_results(page_html: str) -> list:
+    """Parse eBay search result cards into listing dicts (title, price, url)."""
+    out = []
+    seen = set()
+    text = page_html or ""
+    blocks = re.split(r'(?=<li[^>]+class="[^"]*s-(?:item|card)[ "])', text)[1:]
+    for b in blocks:
+        lm = re.search(r'href="(https://(?:www\.)?ebay\.com/itm/(?:[^"/?#]+/)?(\d{9,}))', b)
+        if not lm:
+            continue
+        item_id = lm.group(2)
+        if item_id in seen:
+            continue
+        tm = re.search(r'(?is)class="[^"]*s-(?:item|card)__title[^"]*"[^>]*>(.*?)</(?:div|span|h3)>', b)
+        title = html.unescape(re.sub(r"<[^>]+>", " ", tm.group(1))).strip() if tm else ""
+        title = re.sub(r"\s+", " ", title)
+        title = re.sub(r"(?i)^New Listing", "", title).strip()
+        if not title or title.lower() in ("shop on ebay",):
+            continue
+        pm = re.search(r'(?is)class="[^"]*s-(?:item|card)__price[^"]*"[^>]*>(.*?)</span>', b)
+        price = html.unescape(re.sub(r"<[^>]+>", "", pm.group(1))).strip() if pm else ""
+        seen.add(item_id)
+        out.append({"title": title, "price": price, "url": f"https://www.ebay.com/itm/{item_id}"})
+    return out
+
+
+def _ebay_price_from_text(*parts: str) -> str:
+    blob = " ".join(p for p in parts if p)
+    m = re.search(r"(?:US\s*)?\$\s?\d[\d,]*(?:\.\d{1,2})?", blob)
+    return m.group(0).replace(" ", "") if m else ""
+
+
+def _ebay_item_url(url: str) -> str:
+    """Return a canonical eBay item or catalog URL, or empty if this is not a listing."""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except Exception:
+        return ""
+    host = (parts.hostname or "").lower()
+    if not (host == "ebay.com" or host.endswith(".ebay.com") or re.search(r"(^|\.)ebay\.[a-z.]+", host)):
+        return ""
+    path = parts.path or ""
+    m = re.search(r"/(itm|p)/(?:[^/]+/)?(\d{6,})", path, re.I)
+    if not m:
+        return ""
+    kind, item_id = m.group(1).lower(), m.group(2)
+    # Keep the public host that the search result named, without tracking parameters.
+    return f"https://{host}/{kind}/{item_id}"
+
+
+def _decode_bing_href(href: str) -> str:
+    import base64
+    href = html.unescape(href or "").strip()
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+    u = (qs.get("u") or [""])[0]
+    if u.startswith("a1"):
+        b64 = u[2:] + "=" * (-len(u[2:]) % 4)
+        try:
+            href = base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+    return href
+
+
+def _parse_bing_ebay_listings(text: str) -> list:
+    """Decode Bing HTML b_algo cards into individual eBay item listings."""
+    out = []
+    seen = set()
+    for blk in re.findall(r'(?is)<li class="b_algo".*?</li>', text or ""):
+        h = re.search(r'(?is)<h2.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', blk)
+        if not h:
+            continue
+        href = _ebay_item_url(_decode_bing_href(h.group(1)))
+        if not href or href in seen:
+            continue
+        title = _strip_tags(h.group(2))
+        title = re.sub(r"\s+", " ", title).strip()
+        title = re.sub(r"\s*[-|]\s*eBay\s*$", "", title, flags=re.I).strip()
+        pm = re.search(r'(?is)<p[^>]*>(.*?)</p>', blk)
+        snip = _strip_tags(pm.group(1))[:220] if pm else ""
+        if not title:
+            continue
+        seen.add(href)
+        out.append({"title": title, "price": _ebay_price_from_text(title, snip), "url": href, "snippet": snip})
+    return out
+
+
+def _parse_ddg_lite_ebay_listings(text: str) -> list:
+    """Decode DuckDuckGo lite/html links (uddg=) into individual eBay item listings."""
+    out = []
+    seen = set()
+    body = text or ""
+    if "anomaly" in body.lower() and "uddg=" not in body:
+        return out
+
+    def clean_href(href: str) -> str:
+        href = html.unescape(href or "").strip()
+        if href.startswith("//"):
+            href = "https:" + href
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+        if "uddg" in qs:
+            href = qs["uddg"][0]
+        return href
+
+    # Pair each result link with nearby snippet text when the lite layout provides it.
+    rows = re.split(r'(?i)<tr[\s>]', body)
+    chunks = rows if len(rows) > 2 else [body]
+    anchors = []
+    for idx, chunk in enumerate(chunks):
+        for m in re.finditer(r'(?is)<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', chunk):
+            href = _ebay_item_url(clean_href(m.group(1)))
+            if not href:
+                continue
+            title = _strip_tags(m.group(2))
+            snip = ""
+            window = chunk + (chunks[idx + 1] if idx + 1 < len(chunks) else "")
+            sm = re.search(r'(?is)class="[^"]*result-snippet[^"]*"[^>]*>(.*?)</(?:td|div|span)>', window)
+            if sm:
+                snip = _strip_tags(sm.group(1))[:220]
+            anchors.append((title, href, snip))
+    if not anchors:
+        for m in re.finditer(r'(?is)<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', body):
+            href = _ebay_item_url(clean_href(m.group(1)))
+            if href:
+                anchors.append((_strip_tags(m.group(2)), href, ""))
+    for title, href, snip in anchors:
+        if href in seen:
+            continue
+        title = re.sub(r"\s+", " ", title or "").strip()
+        title = re.sub(r"\s*[-|]\s*eBay\s*$", "", title, flags=re.I).strip()
+        if not title:
+            continue
+        seen.add(href)
+        out.append({"title": title, "price": _ebay_price_from_text(title, snip), "url": href, "snippet": snip})
+    return out
+
+
+def _parse_bing_shop_ebay_listings(text: str) -> list:
+    """Read eBay offers embedded in Bing Shopping's public results page."""
+    import json as _json
+    out = []
+    seen = set()
+    body = text or ""
+    for m in re.finditer(r'"CustomData":("(?:\\.|[^"\\])*")', body):
+        try:
+            raw = _json.loads(m.group(1))
+            data = _json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        href = _ebay_item_url(str(data.get("PageUrl") or ""))
+        if not href or href in seen:
+            continue
+        title = html.unescape(str(data.get("ToolTip") or "")).strip()
+        title = re.sub(r"\s+", " ", title)
+        price = html.unescape(str(data.get("Price") or "")).strip()
+        if not title:
+            continue
+        seen.add(href)
+        out.append({"title": title, "price": price or _ebay_price_from_text(title), "url": href, "snippet": ""})
+    return out
+
+
+def _format_ebay_listings(terms: str, items: list, source: str, max_results: int = 8) -> str:
+    lines = [f"Search results for: ebay.com {terms}".strip(), f"Live ebay.com listings (from {source}):"]
+    for i, it in enumerate(items[:max_results], 1):
+        price = it.get("price") or "price not shown"
+        lines.append(f"{i}. {it['title']}\n   Price: {price}\n   {it['url']}")
+        snip = (it.get("snippet") or "").strip()
+        if snip and snip not in it.get("title", ""):
+            lines.append(f"   {snip}")
+    return "\n".join(lines)
+
+
+def _ebay_public_search_fallback(terms: str, max_results: int = 8):
+    """Find individual eBay listings through public search pages when eBay itself returns 403.
+
+    Requests are sequential and polite. No bot-check or captcha is bypassed.
+    """
+    terms = (terms or "").strip()
+    if not terms:
+        return None
+    # Bing Shopping lists merchant offers, including direct ebay.com/itm URLs and prices.
+    shop_q = terms if re.search(r"\bebay\b", terms, re.I) else (terms + " ebay")
+    final_url, ctype, text, err = _http_get_public("https://www.bing.com/shop?q=" + urllib.parse.quote_plus(shop_q), max_bytes=4_000_000)
+    if not err and text:
+        items = _parse_bing_shop_ebay_listings(text)
+        priced = [it for it in items if it.get("price")]
+        items = priced or items
+        if items:
+            return _format_ebay_listings(terms, items, "Bing Shopping", max_results=max_results)
+
+    # Bing HTML: b_algo links wrap the destination as u=a1<base64url>.
+    bing_q = "ebay.com/itm " + terms
+    final_url, ctype, text, err = _http_get_public("https://www.bing.com/search?q=" + urllib.parse.quote_plus(bing_q))
+    if not err and text:
+        items = _parse_bing_ebay_listings(text)
+        if items:
+            return _format_ebay_listings(terms, items, "Bing", max_results=max_results)
+
+    # DuckDuckGo lite, one polite GET. A 202 challenge is left alone.
+    time.sleep(1.2)
+    final_url, ctype, text, err = _http_get_public("https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote_plus("ebay.com/itm " + terms))
+    if not err and text:
+        items = _parse_ddg_lite_ebay_listings(text)
+        if items:
+            return _format_ebay_listings(terms, items, "DuckDuckGo", max_results=max_results)
+    return None
+
+
+def _amazon_item_url(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except Exception:
+        return ""
+    host = (parts.hostname or "").lower()
+    if not (host == "amazon.com" or host.endswith(".amazon.com")):
+        return ""
+    m = re.search(r"/(?:dp|gp/product)/([A-Z0-9]{10})", parts.path or "", re.I)
+    if not m:
+        return ""
+    return "https://www.amazon.com/dp/" + m.group(1).upper()
+
+
+def _parse_bing_shop_amazon_listings(text: str) -> list:
+    """Read Amazon offers embedded in Bing Shopping's public results page."""
+    import json as _json
+    out = []
+    seen = set()
+    for m in re.finditer(r'"CustomData":("(?:\\.|[^"\\])*")', text or ""):
+        try:
+            raw = _json.loads(m.group(1))
+            data = _json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        href = _amazon_item_url(str(data.get("PageUrl") or ""))
+        if not href or href in seen:
+            continue
+        title = html.unescape(str(data.get("ToolTip") or "")).strip()
+        title = re.sub(r"\s+", " ", title)
+        price = html.unescape(str(data.get("Price") or "")).strip()
+        if not title:
+            continue
+        seen.add(href)
+        out.append({"title": title, "price": price, "url": href})
+    return out
+
+
+def _amazon_public_search_fallback(terms: str, max_results: int = 8):
+    """Use Bing Shopping's public offers when Amazon returns a bot interstitial."""
+    terms = (terms or "").strip()
+    if not terms:
+        return None
+    shop_q = terms if re.search(r"\bamazon\b", terms, re.I) else (terms + " amazon")
+    final_url, ctype, text, err = _http_get_public(
+        "https://www.bing.com/shop?q=" + urllib.parse.quote_plus(shop_q), max_bytes=4_000_000
+    )
+    if err or not text:
+        return None
+    items = _parse_bing_shop_amazon_listings(text)
+    priced = [it for it in items if it.get("price")]
+    items = priced or items
+    if not items:
+        return None
+    lines = [f"Search results for: amazon.com {terms}".strip(), "Live amazon.com listings (from Bing Shopping):"]
+    for i, it in enumerate(items[:max_results], 1):
+        price = it.get("price") or "price not shown"
+        lines.append(f"{i}. {it['title']}\n   Price: {price}\n   {it['url']}")
+    return "\n".join(lines)
+
+
+def _marketplace_direct_search(dom: str, terms: str, max_results: int = 8):
+    """Fetch the marketplace's own public search results page and return priced listings.
+
+    Returns (text, status) where status is 'ok', 'blocked', or 'empty'.
+    """
+    q = urllib.parse.quote_plus((terms or "").strip())
+    if dom == "amazon.com":
+        url = f"https://www.amazon.com/s?k={q}"
+    elif dom == "ebay.com":
+        url = f"https://www.ebay.com/sch/i.html?_nkw={q}"
+    else:
+        return None, "unsupported"
+    final_url, ctype, text, err = _http_get_public(url)
+    if err or not text:
+        return None, "blocked"
+    low = text[:20000].lower()
+    if "captcha" in low and "s-search-result" not in text and "/itm/" not in text:
+        return None, "blocked"
+    items = _parse_amazon_search_results(text) if dom == "amazon.com" else _parse_ebay_search_results(text)
+    items = [it for it in items if it.get("price")] or items
+    if not items:
+        return None, "empty"
+    lines = [f"Search results for: {dom} {terms}".strip(), f"Live {dom} listings (from {url}):"]
+    for i, it in enumerate(items[:max_results], 1):
+        price = it.get("price") or "price not shown"
+        tag = " (sponsored)" if it.get("sponsored") else ""
+        lines.append(f"{i}. {it['title']}{tag}\n   Price: {price}\n   {it['url']}")
+    return "\n".join(lines), "ok"
+
+
 def web_search(query: str, max_results: int = 8) -> str:
     query = (query or "").strip()
     if not query:
@@ -3265,15 +3833,17 @@ def web_search(query: str, max_results: int = 8) -> str:
 
     sections = []
 
-    # 1. If targeting a non-marketplace store domain for products (not SEO/page inspection),
+    page_seo_q = is_page_or_seo_intent(query) or is_page_or_seo_intent(terms)
+
+    # 1. If targeting a non-marketplace store domain for products (not SEO/page inspection/HTML building),
     # query its live Shopify/WooCommerce Store API first for exact prices and URLs.
-    if dom and dom not in _MARKETPLACE_DOMAINS and not is_page_or_seo_intent(terms):
+    if dom and dom not in _MARKETPLACE_DOMAINS and not page_seo_q:
         store = _store_api_search(dom, terms)
         if store:
             sections.append(store)
 
-    # 2. If targeting a domain for SEO/page info, fetch the page directly.
-    if dom and is_page_or_seo_intent(terms):
+    # 2. If targeting a domain for SEO/page info/HTML building, fetch the page directly.
+    if dom and page_seo_q:
         fetched = web_fetch(f"https://{dom}/")
         if fetched and not fetched.startswith("Error"):
             sections.append(fetched)
@@ -3282,6 +3852,21 @@ def web_search(query: str, max_results: int = 8) -> str:
         # Marketplace search: use clean product keywords plus the marketplace name, and keep only
         # on-domain listing hits. Never fall back to off-domain or generic homepage results.
         clean_terms = _clean_marketplace_terms(terms) or terms
+        if dom in ("amazon.com", "ebay.com") and not page_seo_q:
+            direct, dstatus = _marketplace_direct_search(dom, clean_terms, max_results=max_results)
+            if direct:
+                direct += f"\n\nDirect {dom} lookup: {_site_lookup_link(dom, clean_terms)}"
+                return direct[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(direct) > WEB_TEXT_LIMIT else "")
+            if dom == "amazon.com":
+                fallback = _amazon_public_search_fallback(clean_terms, max_results=max_results)
+                if fallback:
+                    fallback += f"\n\nDirect {dom} lookup: {_site_lookup_link(dom, clean_terms)}"
+                    return fallback[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(fallback) > WEB_TEXT_LIMIT else "")
+            if dom == "ebay.com":
+                fallback = _ebay_public_search_fallback(clean_terms, max_results=max_results)
+                if fallback:
+                    fallback += f"\n\nDirect {dom} lookup: {_site_lookup_link(dom, clean_terms)}"
+                    return fallback[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(fallback) > WEB_TEXT_LIMIT else "")
         brand_kw = dom.split(".")[0]
         candidates = []
         queries = []
@@ -3595,7 +4180,7 @@ CODING_OR_DRAFTING_RE = re.compile(
 )
 
 EXPLICIT_LIVE_WEB_RE = re.compile(
-    r"\b(?:go\s+to|go\s+here|visit|open|check|look\s+at|look\s+up|search|find|fetch|browse|audit|compare|spy\s+on|scrape)\b",
+    r"\b(?:go\s+to|go\s+here|visit|open|check|look\s+at|look\s+over|look\s+up|search|find|fetch|browse|audit|compare|spy\s+on|scrape)\b",
     re.I,
 )
 
@@ -3980,6 +4565,61 @@ def current_thinking_mode() -> str:
     return normalize_thinking_mode(mode if mode else load_thinking_mode())
 
 
+# v2.0.0: some local OpenAI-compatible servers (for example Ollama running qwen2.5)
+# reject "reasoning_effort" with HTTP 400 "<model> does not support thinking".
+# Remember those (base_url, model_id) pairs so later turns skip the field with no extra round trip.
+_non_thinking_models: set = set()
+_non_thinking_lock = threading.Lock()
+_THINKING_KEYS = ("reasoning_effort", "think", "thinking")
+
+
+def _thinking_cache_key(model_row):
+    try:
+        return (str(model_row["base_url"] or "").rstrip("/").lower(), str(model_row["model_id"] or ""))
+    except Exception:
+        return None
+
+
+def _model_is_local(model_row) -> bool:
+    try:
+        return bool(model_row["is_local"])
+    except Exception:
+        return False
+
+
+def is_known_non_thinking_model(model_row) -> bool:
+    key = _thinking_cache_key(model_row)
+    if key is None:
+        return False
+    with _non_thinking_lock:
+        return key in _non_thinking_models
+
+
+def mark_non_thinking_model(model_row) -> None:
+    key = _thinking_cache_key(model_row)
+    if key is None:
+        return
+    with _non_thinking_lock:
+        _non_thinking_models.add(key)
+
+
+def strip_thinking_controls(payload: dict) -> None:
+    for k in _THINKING_KEYS:
+        payload.pop(k, None)
+
+
+def is_thinking_unsupported_error(status_code, body) -> bool:
+    """True for HTTP 400/422 bodies saying the model does not support thinking or reasoning_effort."""
+    try:
+        code = int(status_code)
+    except Exception:
+        return False
+    if code not in (400, 422):
+        return False
+    low = str(body or "").lower()
+    return ("does not support thinking" in low) or ("reasoning_effort" in low) or ("thinking" in low) or ("think" in low)
+
+
 def apply_local_thinking(payload: dict, model_row) -> None:
     """Attach verified llama-server thinking controls. Skip cloud/external models."""
     try:
@@ -3987,6 +4627,9 @@ def apply_local_thinking(payload: dict, model_row) -> None:
     except Exception:
         is_local = False
     if not is_local:
+        return
+    if is_known_non_thinking_model(model_row):
+        strip_thinking_controls(payload)
         return
     mode = current_thinking_mode()
     payload["reasoning_effort"] = mode
@@ -4048,6 +4691,140 @@ def _reasoning_piece(obj) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# Stop / Cancel mid-generation: per-chat cancel state + upstream abort
+# ---------------------------------------------------------------------------
+_ACTIVE_CHAT_STREAMS = {}
+_ACTIVE_CHAT_STREAMS_LOCK = threading.Lock()
+_chat_cancel_local = threading.local()
+
+
+class ChatStreamCanceled(Exception):
+    """Raised internally when the user stops a chat generation."""
+
+
+def _current_cancel_state():
+    return getattr(_chat_cancel_local, "state", None)
+
+
+def _cancel_requested() -> bool:
+    st = _current_cancel_state()
+    return bool(st is not None and st["cancel_event"].is_set())
+
+
+def _close_upstream_resp(resp) -> None:
+    """Close an upstream model HTTP response and its socket so the model stops generating."""
+    if resp is None:
+        return
+    sock = None
+    try:
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None) if fp is not None else None
+        sock = getattr(raw, "_sock", None)
+    except Exception:
+        sock = None
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+    try:
+        resp.close()
+    except Exception:
+        pass
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _register_upstream_resp(resp):
+    st = _current_cancel_state()
+    if st is not None:
+        with st["lock"]:
+            st["upstream_resp"] = resp
+        if st["cancel_event"].is_set():
+            _close_upstream_resp(resp)
+    return resp
+
+
+def _clear_upstream_resp(resp) -> None:
+    st = _current_cancel_state()
+    if st is None:
+        return
+    with st["lock"]:
+        if st.get("upstream_resp") is resp:
+            st["upstream_resp"] = None
+
+
+def _open_upstream(req, timeout):
+    """urlopen wrapper that exposes the response to the chat cancel endpoint."""
+    if _cancel_requested():
+        raise ChatStreamCanceled()
+    resp = urllib.request.urlopen(req, timeout=timeout)
+    _register_upstream_resp(resp)
+    return resp
+
+
+def _new_chat_stream_state() -> dict:
+    return {"cancel_event": threading.Event(), "upstream_resp": None, "lock": threading.Lock()}
+
+
+def _register_chat_stream(chat_id: str) -> dict:
+    st = _new_chat_stream_state()
+    with _ACTIVE_CHAT_STREAMS_LOCK:
+        _ACTIVE_CHAT_STREAMS[chat_id] = st
+    return st
+
+
+def _unregister_chat_stream(chat_id: str, st: dict) -> None:
+    with _ACTIVE_CHAT_STREAMS_LOCK:
+        if _ACTIVE_CHAT_STREAMS.get(chat_id) is st:
+            _ACTIVE_CHAT_STREAMS.pop(chat_id, None)
+
+
+def cancel_chat_stream(chat_id: str) -> bool:
+    """Signal cancel for the active stream of chat_id and close its upstream model connection."""
+    with _ACTIVE_CHAT_STREAMS_LOCK:
+        st = _ACTIVE_CHAT_STREAMS.get(chat_id)
+    if st is None:
+        return False
+    st["cancel_event"].set()
+    with st["lock"]:
+        resp = st.get("upstream_resp")
+    _close_upstream_resp(resp)
+    return True
+
+
+def _watch_client_disconnect(conn_sock, st: dict, stop_evt: threading.Event) -> None:
+    """Detect the browser/phone closing the SSE connection and abort the upstream model stream."""
+    while not stop_evt.is_set() and not st["cancel_event"].is_set():
+        try:
+            readable, _, errored = select.select([conn_sock], [], [conn_sock], 0.2)
+        except Exception:
+            return
+        if stop_evt.is_set():
+            return
+        gone = bool(errored)
+        if readable and not gone:
+            try:
+                peeked = conn_sock.recv(1, socket.MSG_PEEK)
+                gone = peeked == b""
+            except (BlockingIOError, InterruptedError):
+                continue
+            except Exception:
+                gone = True
+        if gone:
+            st["cancel_event"].set()
+            st["client_gone"] = True
+            with st["lock"]:
+                resp = st.get("upstream_resp")
+            _close_upstream_resp(resp)
+            return
+
+
+
 def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=None, stream_state=None, extra_tools=None, tools_enabled: bool = True):
     provider = model_row["provider"]
     base_url = model_row["base_url"].rstrip("/")
@@ -4077,7 +4854,8 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
             "User-Agent": "LocalBotStudio/1.8",
         }
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=180) as resp:
+        resp = _open_upstream(req, timeout=180)
+        try:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "text/event-stream" not in ctype:
                 raw_body = resp.read().decode("utf-8", errors="replace").strip()
@@ -4095,6 +4873,8 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                             native_calls.append({"_idx": len(native_calls), "name": block.get("name") or "", "arguments": json.dumps(block.get("input") or {})})
                     return
             for raw_line in resp:
+                if _cancel_requested():
+                    return
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
                     continue
@@ -4122,7 +4902,21 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             yield delta["text"]
                 except Exception:
+                    if _cancel_requested():
+                        return
                     continue
+        except ChatStreamCanceled:
+            return
+        except Exception:
+            if _cancel_requested():
+                return
+            raise
+        finally:
+            _clear_upstream_resp(resp)
+            try:
+                resp.close()
+            except Exception:
+                pass
         return
 
     url = f"{base_url}/chat/completions"
@@ -4149,9 +4943,38 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    def _open_chat_request():
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        return _open_upstream(req, timeout=180)
+
+    def _open_chat_with_thinking_fallback():
+        """Open the chat request; if a local server rejects thinking controls, retry once without them."""
+        try:
+            return _open_chat_request()
+        except urllib.error.HTTPError as he:
+            err_body = ""
+            try:
+                err_body = he.read(2000).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            had_thinking = any(k in payload for k in _THINKING_KEYS)
+            if not (is_local and had_thinking and is_thinking_unsupported_error(he.code, err_body)):
+                he._lbs_err_body = err_body
+                raise
+            mark_non_thinking_model(model_row)
+            strip_thinking_controls(payload)
+            try:
+                return _open_chat_request()
+            except urllib.error.HTTPError as he2:
+                try:
+                    he2._lbs_err_body = he2.read(2000).decode("utf-8", errors="replace")
+                except Exception:
+                    he2._lbs_err_body = ""
+                raise
+
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
+        resp = _open_chat_with_thinking_fallback()
+        try:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "text/event-stream" not in ctype:
                 raw_body = resp.read().decode("utf-8", errors="replace").strip()
@@ -4181,6 +5004,8 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                 raw_lines = None
             line_iter = raw_lines if raw_lines is not None else (rl.decode("utf-8", errors="replace") for rl in resp)
             for raw_line in line_iter:
+                if _cancel_requested():
+                    return
                 line = raw_line.strip()
                 if not line.startswith("data:"):
                     continue
@@ -4227,20 +5052,405 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                             yield txt
                 except Exception:
                     continue
+        except ChatStreamCanceled:
+            return
+        except Exception:
+            if _cancel_requested():
+                return
+            raise
+        finally:
+            _clear_upstream_resp(resp)
+            try:
+                resp.close()
+            except Exception:
+                pass
+    except ChatStreamCanceled:
+        return
     except urllib.error.HTTPError as e:
-        err_body = ""
+        if _cancel_requested():
+            return
+        err_body = _read_http_error_body(e)
+        if is_local and _is_context_overflow_error(e.code, err_body):
+            recovered = yield from _retry_after_context_overflow(
+                model_row, base_url, payload, headers, native_calls, stream_state
+            )
+            if recovered:
+                return
+            raise RuntimeError(
+                "The local model ran out of context space for this request, even after trimming older tool results. "
+                "Start a new chat or ask a shorter question, then try again."
+            )
+        raise RuntimeError(f"Model server returned HTTP {e.code}: {err_body or e.reason}")
+    except (urllib.error.URLError, ConnectionRefusedError, ConnectionResetError, TimeoutError, http.client.RemoteDisconnected, OSError) as e:
+        if _cancel_requested():
+            return
+        reason = getattr(e, "reason", None) or str(e)
+        raise ModelOfflineError(_format_offline_model_error(model_row, base_url, str(reason)))
+
+
+
+# ---------------------------------------------------------------------------
+# Read-only update / notice check (zero telemetry: a plain GET, no user data)
+# ---------------------------------------------------------------------------
+UPDATE_CHECK_DEFAULT_URL = "https://launchtavern.com/downloads/local-bot-studio-version.json"
+UPDATE_CHECK_TIMEOUT = 3
+
+
+def _update_check_silent():
+    return {
+        "ok": True,
+        "update_available": False,
+        "current_version": APP_VERSION,
+        "latest_version": "",
+        "notice": "",
+        "download_url": "",
+    }
+
+
+def _parse_semver(value):
+    """Return a comparable tuple for versions like '2.0.0' or 'v2.1', else None."""
+    s = str(value or "").strip()
+    if s[:1] in ("v", "V"):
+        s = s[1:]
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$", s)
+    if not m:
+        return None
+    return tuple(int(x) if x is not None else 0 for x in m.groups())
+
+
+def _safe_https_download_url(value) -> str:
+    u = str(value or "").strip()
+    if not u or len(u) > 500:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in u):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(u)
+    except Exception:
+        return ""
+    if parts.scheme.lower() != "https" or not parts.hostname:
+        return ""
+    if parts.username or parts.password:
+        return ""
+    return u
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def check_for_update() -> dict:
+    """Fetch the static version JSON and decide whether to show the banner.
+
+    Any failure (offline, timeout, non-200, invalid JSON) returns the silent
+    no-update result. Nothing about the user or machine is sent.
+    """
+    url = (os.environ.get("LBS_UPDATE_CHECK_URL") or "").strip() or UPDATE_CHECK_DEFAULT_URL
+    try:
+        if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+            return _update_check_silent()
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "LocalBotStudio", "Accept": "application/json"},
+            method="GET",
+        )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(req, timeout=UPDATE_CHECK_TIMEOUT) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return _update_check_silent()
+            raw = resp.read(65536)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return _update_check_silent()
+    except Exception:
+        return _update_check_silent()
+
+    latest = str(data.get("version") or "").strip()[:32]
+    notice = data.get("notice")
+    notice = notice.strip()[:500] if isinstance(notice, str) else ""
+    download_url = _safe_https_download_url(data.get("download_url"))
+    latest_t = _parse_semver(latest)
+    current_t = _parse_semver(APP_VERSION)
+    update_available = bool(latest_t and current_t and latest_t > current_t)
+    if not latest_t:
+        latest = ""
+    return {
+        "ok": True,
+        "update_available": update_available,
+        "current_version": APP_VERSION,
+        "latest_version": latest,
+        "notice": notice,
+        "download_url": download_url,
+    }
+
+
+def _is_ollama_endpoint(model_row, base_url: str) -> bool:
+    try:
+        provider = str(model_row["provider"] or "").lower()
+    except Exception:
+        provider = ""
+    b = (base_url or "").lower()
+    try:
+        port = urllib.parse.urlsplit(b).port
+    except Exception:
+        port = None
+    return "ollama" in provider or "ollama" in b or port == 11434
+
+
+def _is_context_overflow_error(code, body) -> bool:
+    try:
+        code = int(code or 0)
+    except Exception:
+        code = 0
+    if code not in (400, 413, 500):
+        return False
+    b = (body or "").lower()
+    keys = (
+        "context length", "context size", "context window", "context shift",
+        "exceed_context", "exceeds the available context", "maximum context",
+        "too many tokens", "prompt is too long", "n_ctx", "num_ctx",
+        "input is too long", "tokens to keep", "exceeds the context",
+    )
+    return any(k in b for k in keys)
+
+
+def _read_http_error_body(he) -> str:
+    body = getattr(he, "_lbs_err_body", None)
+    if body is None:
+        body = ""
         try:
-            err_body = e.read(500).decode("utf-8", errors="replace")
+            body = he.read(2000).decode("utf-8", errors="replace")
         except Exception:
             pass
-        raise RuntimeError(f"Model server returned HTTP {e.code}: {err_body or e.reason}")
-    except urllib.error.URLError as e:
-        if model_row["is_local"]:
-            raise RuntimeError(
-                f"Local model server at {base_url} is not reachable ({e.reason}). "
-                "Start llama-server or Magnitude, or switch models in Settings."
+        he._lbs_err_body = body
+    return body
+
+
+def _ollama_native_chat_url(base_url: str) -> str:
+    b = (base_url or "").rstrip("/")
+    if b.endswith("/v1"):
+        b = b[:-3]
+    return b.rstrip("/") + "/api/chat"
+
+
+def _ollama_num_ctx() -> int:
+    try:
+        v = int(os.environ.get("LBS_OLLAMA_NUM_CTX") or 8192)
+    except Exception:
+        v = 8192
+    return max(2048, min(v, 131072))
+
+
+def compact_messages_for_context(messages: list, char_budget: int) -> list:
+    """Shrink a chat payload so it fits a small context window.
+
+    Keeps the system prompt and the newest messages, trims older tool results
+    first, and only drops old middle turns when trimming is not enough.
+    """
+    msgs = [dict(m) for m in (messages or [])]
+
+    def total():
+        return sum(len(str(m.get("content") or "")) for m in msgs)
+
+    if total() <= char_budget:
+        return msgs
+    note = "\n... [trimmed to fit the model context]"
+    last = len(msgs) - 1
+    # 1) Trim older messages (not the system prompt, not the newest message).
+    for i in range(1, last):
+        if total() <= char_budget:
+            return msgs
+        c = str(msgs[i].get("content") or "")
+        if len(c) > 700:
+            msgs[i]["content"] = c[:700] + note
+    # 2) Trim the newest message (usually the latest tool results).
+    if total() > char_budget and last >= 1:
+        c = str(msgs[last].get("content") or "")
+        keep = max(1200, len(c) - (total() - char_budget) - len(note))
+        if len(c) > keep:
+            msgs[last]["content"] = c[:keep] + note
+    # 3) Trim the system prompt, keeping its beginning (bot instructions).
+    if total() > char_budget and msgs:
+        c = str(msgs[0].get("content") or "")
+        keep = max(1500, len(c) - (total() - char_budget) - len(note))
+        if len(c) > keep:
+            msgs[0]["content"] = c[:keep] + note
+    # 4) Drop oldest middle turns if still too large.
+    while total() > char_budget and len(msgs) > 2:
+        del msgs[1]
+    return msgs
+
+
+def _retry_after_context_overflow(model_row, base_url, payload, headers, native_calls, stream_state):
+    """Recover from a local model context-length HTTP 400.
+
+    For Ollama, first retry once on the native /api/chat endpoint with a larger
+    num_ctx (the OpenAI-compatible endpoint ignores per-request context size).
+    If that is not possible, compact the messages aggressively and retry once.
+    Yields recovered text. Returns True when a retry succeeded.
+    """
+    if _is_ollama_endpoint(model_row, base_url):
+        native_payload = {
+            "model": payload.get("model"),
+            "messages": payload.get("messages") or [],
+            "stream": False,
+            "options": {"num_ctx": _ollama_num_ctx(), "temperature": payload.get("temperature", 0.6)},
+        }
+        if payload.get("tools"):
+            native_payload["tools"] = payload["tools"]
+        try:
+            req = urllib.request.Request(
+                _ollama_native_chat_url(base_url),
+                data=json.dumps(native_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "LocalBotStudio/1.0"},
+                method="POST",
             )
-        raise RuntimeError(f"Could not connect to {base_url}: {e.reason}")
+            resp = _open_upstream(req, timeout=300)
+            try:
+                full = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+            finally:
+                _clear_upstream_resp(resp)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            if isinstance(full, dict) and not full.get("error"):
+                msg = full.get("message") or {}
+                if stream_state is not None:
+                    _capture_usage(stream_state, full)
+                    stream_state["non_streaming"] = True
+                    rp = msg.get("thinking") or ""
+                    if rp:
+                        stream_state["reasoning"] = stream_state.get("reasoning", "") + rp
+                if native_calls is not None:
+                    for tc in msg.get("tool_calls") or []:
+                        if isinstance(tc, dict):
+                            f = tc.get("function") or {}
+                            args = f.get("arguments")
+                            if not isinstance(args, str):
+                                args = json.dumps(args or {})
+                            native_calls.append({"_idx": len(native_calls), "name": f.get("name") or "", "arguments": args})
+                content = msg.get("content") or ""
+                if content:
+                    yield content
+                return True
+        except Exception:
+            pass
+
+    # Compact tool output and older turns aggressively, then retry once.
+    msgs = payload.get("messages") or []
+    tools_chars = len(json.dumps(payload.get("tools") or []))
+    budget = max(3000, 4096 * 3 - tools_chars - 1500)
+    compact_payload = dict(payload)
+    compact_payload["messages"] = compact_messages_for_context(msgs, budget)
+    try:
+        req = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=json.dumps(compact_payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        resp = _open_upstream(req, timeout=300)
+        try:
+            raw = resp.read().decode("utf-8", errors="replace")
+        finally:
+            _clear_upstream_resp(resp)
+            try:
+                resp.close()
+            except Exception:
+                pass
+    except Exception:
+        return False
+
+    pieces = []
+    objs = []
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            objs.append(json.loads(stripped))
+        except Exception:
+            pass
+    else:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            ds = line[5:].strip()
+            if not ds or ds == "[DONE]":
+                continue
+            try:
+                objs.append(json.loads(ds))
+            except Exception:
+                continue
+    for ev in objs:
+        if not isinstance(ev, dict):
+            continue
+        if stream_state is not None:
+            _capture_usage(stream_state, ev)
+        for ch in ev.get("choices") or []:
+            msg = ch.get("message") or {}
+            delta = ch.get("delta") or {}
+            if native_calls is not None:
+                for tc in (msg.get("tool_calls") or []) + (delta.get("tool_calls") or []):
+                    if isinstance(tc, dict):
+                        f = tc.get("function") or {}
+                        a = f.get("arguments") or ""
+                        if not isinstance(a, str):
+                            a = json.dumps(a)
+                        native_calls.append({"_idx": len(native_calls), "name": f.get("name") or "", "arguments": a})
+            if stream_state is not None:
+                rp = _reasoning_piece(delta) or _reasoning_piece(msg)
+                if rp:
+                    stream_state["reasoning"] = stream_state.get("reasoning", "") + rp
+            txt = delta.get("content") or msg.get("content")
+            if txt:
+                pieces.append(txt)
+    if pieces:
+        yield "".join(pieces)
+    return True
+
+
+class ModelOfflineError(RuntimeError):
+    """Raised when the configured model server cannot be reached."""
+    pass
+
+
+def _format_offline_model_error(model_row, base_url: str, reason: str = "") -> str:
+    mrow = dict(model_row) if model_row is not None else {}
+    mname = (mrow.get("name") or mrow.get("id") or "Selected model").strip()
+    try:
+        parsed = urllib.parse.urlsplit(base_url or "")
+        addr = parsed.netloc or base_url or "configured endpoint"
+    except Exception:
+        addr = base_url or "configured endpoint"
+    if mrow.get("is_local"):
+        return (
+            f"Your selected model server ({mname} at {addr}) isn't running. "
+            "Start it or switch to a running model (like Ollama) in the model dropdown."
+        )
+    detail = f" ({reason})" if reason else ""
+    return (
+        f"Could not connect to your selected model server ({mname} at {addr}){detail}. "
+        "Check that the server is running or switch models in the model dropdown."
+    )
+
+
+def _is_model_offline_error(exc: Exception) -> bool:
+    if isinstance(exc, (ModelOfflineError, ConnectionRefusedError, ConnectionResetError, TimeoutError, urllib.error.URLError, http.client.RemoteDisconnected)):
+        return True
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in (
+        "isn't running",
+        "not reachable",
+        "connection refused",
+        "actively refused",
+        "winerror 10061",
+        "errno 111",
+        "timed out",
+        "failed to establish a new connection",
+        "remote end closed connection",
+    ))
 
 
 # ---------------- v1.7.0 Token Speed & Cloud Savings Tracker ----------------
@@ -5038,16 +6248,200 @@ class BotStudioHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def send_json(self, data, status=200):
+    def send_json(self, data, status=200, extra_headers=None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                self.send_header(hk, str(hv))
         self.end_headers()
         self.wfile.write(body)
 
+    # ---------------- Host / Origin / Content-Type request guards ----------------
+
+    def _drain_request_body(self):
+        """Discard an unread request body before an early rejection so keep-alive stays in sync."""
+        if getattr(self, "_body_consumed", False):
+            return
+        self._body_consumed = True
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self.close_connection = True
+            return
+        if length <= 0:
+            return
+        if length > 2 * 1024 * 1024:
+            self.close_connection = True
+        remaining = min(length, 2 * 1024 * 1024)
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _reject_guard(self, status: int, message: str):
+        self._drain_request_body()
+        self.close_connection = True
+        return self.send_json({"ok": False, "error": message}, status)
+
+    @staticmethod
+    def _split_host_port(value: str):
+        value = (value or "").strip()
+        if not value:
+            return "", ""
+        if value.startswith("["):
+            end = value.find("]")
+            if end < 0:
+                return "", ""
+            host = value[1:end].lower()
+            rest = value[end + 1:]
+            if rest and not rest.startswith(":"):
+                return "", ""
+            return host, rest[1:] if rest else ""
+        if value.count(":") > 1:
+            # Bare IPv6 without brackets is not a valid Host header.
+            return "", ""
+        if ":" in value:
+            host, _, port = value.rpartition(":")
+            return host.strip().lower(), port.strip()
+        return value.lower(), ""
+
+    def _allowed_request_hosts(self) -> set:
+        hosts = {"127.0.0.1", "localhost", "::1"}
+        if mobile_auth.is_mobile_enabled():
+            try:
+                net = mobile_auth.detect_network_addresses()
+            except Exception:
+                net = {}
+            for key in ("lan_ip", "tailscale_ip"):
+                ip = str((net or {}).get(key) or "").strip().lower()
+                if ip:
+                    hosts.add(ip)
+            bound = str(ACTIVE_BIND_HOST or "").strip().lower()
+            if bound and bound not in ("0.0.0.0", "::", ""):
+                hosts.add(bound)
+        return hosts
+
+    def _host_port_ok(self, port: str) -> bool:
+        if port == "":
+            return True
+        if not port.isdigit():
+            return False
+        return int(port) in (int(PORT), 80)
+
+    def _check_host_header(self) -> bool:
+        """DNS-rebinding guard: Host must be a loopback name, or a detected LAN/Tailscale IP when Mobile Control is ON."""
+        raw_hosts = self.headers.get_all("Host") if hasattr(self.headers, "get_all") else [self.headers.get("Host")]
+        raw_hosts = [h for h in (raw_hosts or []) if h is not None]
+        if len(raw_hosts) != 1:
+            return False
+        host, port = self._split_host_port(raw_hosts[0])
+        if not host or host not in self._allowed_request_hosts():
+            return False
+        return self._host_port_ok(port)
+
+    def _check_cross_site(self) -> bool:
+        """CSRF guard for state-changing requests. Returns True when the request is allowed."""
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site == "cross-site":
+            return False
+        origins = self.headers.get_all("Origin") if hasattr(self.headers, "get_all") else [self.headers.get("Origin")]
+        origins = [o for o in (origins or []) if o is not None]
+        if not origins:
+            return True
+        if len(origins) != 1:
+            return False
+        origin = origins[0].strip()
+        if not origin or origin.lower() == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlparse(origin)
+        except Exception:
+            return False
+        if parsed.scheme not in ("http", "https") or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return False
+        host = (parsed.hostname or "").lower()
+        if not host or host not in self._allowed_request_hosts():
+            return False
+        try:
+            oport = parsed.port
+        except ValueError:
+            return False
+        if oport is None:
+            return True
+        return int(oport) in (int(PORT), 80)
+
+    @staticmethod
+    def _is_upload_route(path: str) -> bool:
+        return path in ("/api/upload", "/api/kb/upload")
+
+    def _check_json_content_type(self, path: str) -> bool:
+        ctype = (self.headers.get("Content-Type") or "").strip().lower()
+        media = ctype.split(";", 1)[0].strip()
+        if self._is_upload_route(path):
+            if media == "multipart/form-data":
+                return True
+            if path == "/api/upload" and (self.headers.get("X-Filename") or "").strip() and media not in (
+                "text/plain",
+                "application/x-www-form-urlencoded",
+            ):
+                # Raw-body attachment upload (non-multipart clients).
+                return True
+        return media == "application/json"
+
+    def _guard_request(self, method: str):
+        """Run Host, Origin/Sec-Fetch-Site and Content-Type checks. Returns True if a rejection was sent."""
+        self._body_consumed = False
+        if not self._check_host_header():
+            self._reject_guard(403, "Forbidden: unrecognized Host header.")
+            return True
+        if method in ("POST", "PUT", "DELETE", "PATCH"):
+            if not self._check_cross_site():
+                self._reject_guard(403, "Forbidden: cross-site request blocked.")
+                return True
+            path = urllib.parse.urlparse(self.path).path
+            if method in ("POST", "PUT") and path.startswith("/api/") and not self._check_json_content_type(path):
+                self._reject_guard(415, "Unsupported Media Type: send Content-Type: application/json.")
+                return True
+        return False
+
+    def _require_localhost_admin(self, auth) -> bool:
+        """Mobile Control admin actions and pairing secrets are localhost-only. Returns True if rejected."""
+        if auth and auth.get("is_localhost"):
+            return False
+        self.send_json(
+            {
+                "ok": False,
+                "error": "Mobile Control settings and pairing codes are only available on the PC itself (localhost).",
+                "localhost_only": True,
+            },
+            403,
+        )
+        return True
+
+    def _enforce_mobile_auth(self, path: str, method: str):
+        remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+        auth = mobile_auth.check_request_auth(remote_ip, self.headers, path, method)
+        if not auth["allowed"]:
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": "Mobile authentication required. Pair this device first.",
+                    "auth_required": True,
+                },
+                401,
+            )
+            return None
+        return auth
+
     def read_json(self) -> dict:
+        self._body_consumed = True
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
@@ -5055,6 +6449,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def handle_upload(self):
+        self._body_consumed = True
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
         except ValueError:
@@ -5062,7 +6457,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         if length <= 0:
             return self.send_json({"ok": False, "error": "Empty upload."}, 400)
         if length > UPLOAD_MAX_BYTES + 64 * 1024:
-            return self.send_json({"ok": False, "error": "File is larger than the 10 MB limit."}, 413)
+            return self.send_json({"ok": False, "error": "File is larger than the 15 MB limit."}, 413)
         body = self.rfile.read(length)
         ctype = self.headers.get("Content-Type", "") or ""
         if ctype.lower().startswith("multipart/form-data"):
@@ -5076,6 +6471,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         return self.send_json(res, code)
 
     def handle_kb_upload(self):
+        self._body_consumed = True
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
         except ValueError:
@@ -5177,21 +6573,31 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "Not found"}, 404)
             return
         mime, _ = mimetypes.guess_type(str(target))
+        if target.name == "manifest.json":
+            mime = "application/manifest+json"
         data = target.read_bytes()
         self.send_response(200)
         ct = mime or "application/octet-stream"
-        if ct.startswith("text/") or ct == "application/javascript":
+        if ct.startswith("text/") or ct in ("application/javascript", "application/manifest+json"):
             ct += "; charset=utf-8"
         self.send_header("Content-Type", ct)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-cache")
+        if target.name == "sw.js":
+            self.send_header("Service-Worker-Allowed", "/")
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
+        if self._guard_request("GET"):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        auth = self._enforce_mobile_auth(path, "GET")
+        if auth is None:
+            return
 
         if path == "/preview" or path.startswith("/preview/"):
             return self.serve_preview(path)
@@ -5230,7 +6636,17 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             if path == "/api/thinking":
                 return self.send_json({"ok": True, "mode": load_thinking_mode(), "modes": list(THINKING_MODES)})
 
+            if path == "/api/update-check":
+                return self.send_json(check_for_update())
+
             if path == "/api/health":
+                if auth.get("minimal_health"):
+                    return self.send_json({
+                        "ok": True,
+                        "app": "Local Bot Studio",
+                        "version": APP_VERSION,
+                        "mobile_auth_required": True,
+                    })
                 bots_cnt = conn.execute("SELECT COUNT(*) FROM bots").fetchone()[0]
                 know_cnt = conn.execute("SELECT COUNT(*) FROM knowledge").fetchone()[0]
                 tasks_open = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'open'").fetchone()[0]
@@ -5244,6 +6660,34 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     "open_tasks": tasks_open,
                     "local_srv": local_srv,
                 })
+
+            if path == "/api/mobile/auth-status":
+                return self.send_json({
+                    "ok": True,
+                    "authenticated": bool(auth.get("authenticated")),
+                    "is_localhost": bool(auth.get("is_localhost")),
+                    "mobile_enabled": mobile_auth.is_mobile_enabled(),
+                    "device": auth.get("device"),
+                })
+
+            if path == "/api/mobile/status":
+                # Read-only: ?rotate=1 is ignored. Rotation only happens via POST /api/mobile/rotate.
+                status = mobile_auth.get_mobile_status(PORT, ACTIVE_BIND_HOST, force_rotate=False)
+                if not auth.get("is_localhost"):
+                    return self.send_json(mobile_auth.strip_pairing_secrets(status))
+                status["is_localhost"] = True
+                return self.send_json(status)
+
+            if path == "/api/ollama/models":
+                hw = get_hardware_status()
+                g = hw.get("gpu") or {}
+                r = hw.get("ram") or {}
+                gpu_vram = float(g.get("vram_total_gb") or 0.0) if g.get("available") else 0.0
+                sys_ram = float(r.get("ram_total_gb") or 0.0)
+                return self.send_json(ollama_manager.list_ollama_models(gpu_vram_gb=gpu_vram, system_ram_gb=sys_ram))
+
+            if path == "/api/ollama/pull/status":
+                return self.send_json({"ok": True, "active_pull": ollama_manager.get_pull_status()})
 
             if path == "/api/local-server/status":
                 return self.send_json(check_local_srv_status())
@@ -5378,6 +6822,50 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 approvals = conn.execute("SELECT * FROM tool_approvals WHERE chat_id = ? ORDER BY created_at ASC", (chat_id,)).fetchall()
                 return self.send_json({"messages": messages_for_display(msgs), "approvals": [dict(r) for r in approvals]})
 
+            m = re.match(r"^/api/chats/([^/]+)/export$", path)
+            if m:
+                chat_id = m.group(1)
+                fmt = ((qs.get("format") or ["md"])[0] or "md").lower().strip()
+                chat_row = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+                if not chat_row:
+                    return self.send_json({"ok": False, "error": "Chat not found"}, 404)
+                msgs = conn.execute("SELECT * FROM messages WHERE chat_id = ? ORDER BY created_at ASC, rowid ASC", (chat_id,)).fetchall()
+                disp = messages_for_display(msgs)
+                safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(chat_row["title"] or "chat")).strip("-")[:50] or "chat"
+                if fmt == "json":
+                    payload = json.dumps({
+                        "app": "Local Bot Studio",
+                        "version": APP_VERSION,
+                        "exported_at": db.utc_now(),
+                        "chat": dict(chat_row),
+                        "messages": disp,
+                    }, indent=2, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{safe_title}.json"')
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                lines = [f"# {chat_row['title'] or 'Chat Export'}", "", f"Exported from Local Bot Studio v{APP_VERSION}", ""]
+                for msg in disp:
+                    role_lbl = "You" if msg.get("role") == "user" else "Assistant"
+                    ts = msg.get("created_at") or ""
+                    lines.append(f"## {role_lbl}" + (f" ({ts})" if ts else ""))
+                    lines.append("")
+                    lines.append(str(msg.get("content") or ""))
+                    lines.append("")
+                md_bytes = "\n".join(lines).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_title}.md"')
+                self.send_header("Content-Length", str(len(md_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(md_bytes)
+                return
+
             if path == "/api/approvals":
                 chat_id = (qs.get("chat_id") or [""])[0]
                 if chat_id:
@@ -5462,12 +6950,106 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             conn.close()
 
     def do_POST(self):
+        if self._guard_request("POST"):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        auth = self._enforce_mobile_auth(path, "POST")
+        if auth is None:
+            return
+
+        if path == "/api/mobile/pair":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            eff_ip = mobile_auth.get_effective_client_ip(remote_ip, self.headers)
+            ua = self.headers.get("User-Agent", "")
+            payload, status, raw_tok = mobile_auth.attempt_pair(
+                client_ip=eff_ip,
+                pin=str(body.get("pin") or ""),
+                token=str(body.get("token") or ""),
+                label=str(body.get("label") or ""),
+                user_agent=ua,
+            )
+            extra = {}
+            if raw_tok and status == 200:
+                extra["Set-Cookie"] = mobile_auth.format_session_cookie(raw_tok)
+            if status == 429 and payload.get("retry_after"):
+                extra["Retry-After"] = str(payload["retry_after"])
+            return self.send_json(payload, status, extra_headers=extra or None)
+
+        if path == "/api/mobile/config":
+            if self._require_localhost_admin(auth):
+                return
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            enabled = body.get("enabled") if "enabled" in body else None
+            net_mode = body.get("network_mode") if "network_mode" in body else None
+            mobile_auth.set_mobile_config(enabled=enabled, network_mode=net_mode)
+            return self.send_json(mobile_auth.get_mobile_status(PORT, ACTIVE_BIND_HOST))
+
+        if path == "/api/mobile/rotate":
+            if self._require_localhost_admin(auth):
+                return
+            return self.send_json(mobile_auth.get_mobile_status(PORT, ACTIVE_BIND_HOST, force_rotate=True))
+
+        if path == "/api/mobile/revoke-all":
+            if self._require_localhost_admin(auth):
+                return
+            cnt = mobile_auth.revoke_all_devices()
+            return self.send_json({
+                "ok": True,
+                "revoked_count": cnt,
+                "status": mobile_auth.get_mobile_status(PORT, ACTIVE_BIND_HOST),
+            })
+
+        if path == "/api/ollama/pull":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            res, st = ollama_manager.start_ollama_pull(str(body.get("model") or ""))
+            return self.send_json(res, st)
+
+        if path == "/api/ollama/pull/cancel":
+            return self.send_json({"ok": True, "active_pull": ollama_manager.cancel_pull()})
+
+        if path == "/api/ollama/delete":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            res, st = ollama_manager.delete_ollama_model(str(body.get("model") or ""))
+            return self.send_json(res, st)
+
+        if path == "/api/ollama/use":
+            try:
+                body = self.read_json()
+            except Exception:
+                return self.send_json({"ok": False, "error": "Invalid JSON"}, 400)
+            res, st = ollama_manager.activate_ollama_model(
+                str(body.get("model") or ""),
+                str(body.get("chat_id") or ""),
+            )
+            return self.send_json(res, st)
 
         m = re.match(r"^/api/chats/([^/]+)/stream$", path)
         if m:
             return self.handle_chat_stream(m.group(1))
+
+        m = re.match(r"^/api/chats/([^/]+)/cancel$", path)
+        if m:
+            try:
+                self.read_json()
+            except Exception:
+                pass
+            cancel_chat_stream(urllib.parse.unquote(m.group(1)))
+            return self.send_json({"ok": True, "canceled": True})
 
         if path == "/api/usage/reset":
             try:
@@ -6046,8 +7628,12 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 pass
 
     def do_PUT(self):
+        if self._guard_request("PUT"):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if self._enforce_mobile_auth(path, "PUT") is None:
+            return
         try:
             body = self.read_json()
         except Exception:
@@ -6256,8 +7842,26 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             conn.close()
 
     def do_DELETE(self):
+        if self._guard_request("DELETE"):
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if self._enforce_mobile_auth(path, "DELETE") is None:
+            return
+        m_mob = re.match(r"^/api/mobile/devices/([^/]+)$", path)
+        if m_mob:
+            remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
+            if not mobile_auth.is_loopback_request(remote_ip, self.headers):
+                return self.send_json(
+                    {
+                        "ok": False,
+                        "error": "Mobile Control settings and pairing codes are only available on the PC itself (localhost).",
+                        "localhost_only": True,
+                    },
+                    403,
+                )
+            ok = mobile_auth.revoke_device(m_mob.group(1))
+            return self.send_json({"ok": ok, "devices": mobile_auth.list_paired_devices()}, 200 if ok else 404)
         m_kb = re.match(r"^/api/kb/documents/([^/]+)$", path)
         if m_kb:
             res = knowledge_base.delete_document(m_kb.group(1))
@@ -6308,8 +7912,54 @@ class BotStudioHandler(BaseHTTPRequestHandler):
     def send_sse(self, event: str, payload: dict):
         safe_payload = _redact_obj(payload) if isinstance(payload, (dict, list, str)) else payload
         data = f"event: {event}\ndata: {json.dumps(safe_payload, ensure_ascii=False)}\n\n".encode("utf-8")
-        self.wfile.write(data)
-        self.wfile.flush()
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+            st = getattr(self, "_chat_cancel_state", None)
+            if st is not None:
+                st["cancel_event"].set()
+                st["client_gone"] = True
+                with st["lock"]:
+                    resp = st.get("upstream_resp")
+                _close_upstream_resp(resp)
+            raise
+
+    def _finish_canceled_stream(self, chat_id, active_bot, bot_id, model, transcript, chunks, cancel_state, mcp_known_names):
+        """Save any partial reply after Stop/Cancel and end the stream cleanly (no error banner)."""
+        pieces = [p for p in (transcript or []) if p]
+        try:
+            partial = strip_tool_markup("".join(chunks or []).strip(), extra_known=mcp_known_names)
+        except Exception:
+            partial = "".join(chunks or []).strip()
+        if partial:
+            pieces.append(partial)
+        text = "\n\n".join(pieces).strip()
+        msg_id = None
+        if text:
+            try:
+                text = redact_secrets(text)
+                msg_id = db.new_id("msg")
+                c3 = db.get_conn()
+                c3.execute(
+                    "INSERT INTO messages (id, chat_id, role, sender_name, sender_bot_id, content, model_used, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)",
+                    (msg_id, chat_id, active_bot["name"], bot_id, text, model["name"], db.utc_now()),
+                )
+                c3.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (db.utc_now(), chat_id))
+                c3.commit()
+                db.sync_chat_json(c3, chat_id)
+                c3.close()
+            except Exception:
+                msg_id = None
+        try:
+            set_activity(bot_id, "idle", "Idle", chat_id=chat_id, last_action="Stopped by user")
+        except Exception:
+            pass
+        if not cancel_state.get("client_gone"):
+            try:
+                self.send_sse("canceled", {"message_id": msg_id, "content": text, "stopped": True})
+            except Exception:
+                pass
 
     def handle_chat_stream(self, chat_id: str):
         try:
@@ -6391,6 +8041,35 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         conn.close()
 
         bot_id = active_bot["id"]
+        cancel_state = _register_chat_stream(chat_id)
+        self._chat_cancel_state = cancel_state
+        _chat_cancel_local.state = cancel_state
+        watch_stop = threading.Event()
+        try:
+            watcher = threading.Thread(
+                target=_watch_client_disconnect,
+                args=(self.connection, cancel_state, watch_stop),
+                daemon=True,
+            )
+            watcher.start()
+        except Exception:
+            watcher = None
+        partial_holder = {"chunks": [], "transcript": None}
+        try:
+            self._handle_chat_stream_body(
+                chat_id, user_text, active_bot, handoff_bot, model, tools_enabled,
+                history, system_prompt, mcp_tool_map, mcp_known_names, model_is_local,
+                user_msg_id, bot_id, cancel_state, partial_holder, mcp_openai_schemas,
+            )
+        finally:
+            watch_stop.set()
+            _unregister_chat_stream(chat_id, cancel_state)
+            self._chat_cancel_state = None
+            _chat_cancel_local.state = None
+
+    def _handle_chat_stream_body(self, chat_id, user_text, active_bot, handoff_bot, model, tools_enabled,
+                                 history, system_prompt, mcp_tool_map, mcp_known_names, model_is_local,
+                                 user_msg_id, bot_id, cancel_state, partial_holder, mcp_openai_schemas):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -6402,6 +8081,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         set_activity(bot_id, "thinking", f"Thinking about: {snippet}", chat_id=chat_id, restart_timer=True)
         approval_obj = None
         transcript = []  # visible pieces of the assistant message
+        partial_holder["transcript"] = transcript
         tool_notes = []
         tool_outputs = []
         tool_names_ran = []
@@ -6420,16 +8100,24 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             nudged = False
             tools_ran = 0
             final_text = ""
+            chunks = []
             while True:
+                if cancel_state["cancel_event"].is_set():
+                    break
                 native = []
                 chunks = []
+                partial_holder["chunks"] = chunks
                 stream_state = _new_gen_state()
                 set_activity(bot_id, "thinking", "Generating reply..." if steps == 0 else f"Reading tool results and continuing (step {steps})...", chat_id=chat_id)
                 self.send_sse("status", {"status": "thinking", "detail": "Generating reply..." if steps == 0 else "Reading tool results..."})
                 for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state, extra_tools=mcp_openai_schemas, tools_enabled=tools_enabled):
+                    if cancel_state["cancel_event"].is_set():
+                        break
                     chunks.append(delta)
                     # Stream text live, but hold back tool markup so the user never sees raw tool tags.
                     self.send_sse("delta", {"text": delta})
+                if cancel_state["cancel_event"].is_set():
+                    break
                 gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
                 record_generation(gen_summary, is_local=model_is_local)
                 self.send_sse("stats", get_usage_stats_with_last(gen_summary))
@@ -6512,10 +8200,15 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         ]
                         native = []
                         chunks = []
+                        partial_holder["chunks"] = chunks
                         stream_state = _new_gen_state()
                         for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state, extra_tools=mcp_openai_schemas, tools_enabled=tools_enabled):
+                            if cancel_state["cancel_event"].is_set():
+                                break
                             chunks.append(delta)
                             self.send_sse("delta", {"text": delta})
+                        if cancel_state["cancel_event"].is_set():
+                            break
                         gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
                         record_generation(gen_summary, is_local=model_is_local)
                         self.send_sse("stats", get_usage_stats_with_last(gen_summary))
@@ -6665,14 +8358,23 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     chunks = []
                     set_activity(bot_id, "thinking", "Writing the final answer...", chat_id=chat_id)
                     stream_state = _new_gen_state()
+                    partial_holder["chunks"] = chunks
                     for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state):
+                        if cancel_state["cancel_event"].is_set():
+                            break
                         chunks.append(delta)
                         self.send_sse("delta", {"text": delta})
+                    if cancel_state["cancel_event"].is_set():
+                        break
                     gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
                     record_generation(gen_summary)
                     self.send_sse("stats", get_usage_stats_with_last(gen_summary))
                     final_text = strip_tool_markup("".join(chunks).strip())
                     break
+
+            if cancel_state["cancel_event"].is_set():
+                self._finish_canceled_stream(chat_id, active_bot, bot_id, model, transcript, chunks, cancel_state, mcp_known_names)
+                return
 
             pieces = [p for p in transcript if p]
             if final_text:
@@ -6723,40 +8425,33 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 set_activity(bot_id, "idle", "Idle", chat_id=chat_id, last_action=prefix + summary)
             self.send_sse("done", {"message_id": asst_msg_id, "approval": approval_obj, "content": assistant_text})
         except Exception as e:
-            # Generic exception recovery: use real tool output already gathered, or, for a
-            # general web request, run one search built only from the user's own words.
-            recovered = ""
+            if cancel_state["cancel_event"].is_set() or isinstance(e, ChatStreamCanceled):
+                cancel_state["cancel_event"].set()
+                try:
+                    self._finish_canceled_stream(
+                        chat_id, active_bot, bot_id, model,
+                        partial_holder.get("transcript") or [], partial_holder.get("chunks") or [],
+                        cancel_state, mcp_known_names,
+                    )
+                except Exception:
+                    pass
+                return
+            is_offline = _is_model_offline_error(e)
+            err_msg = str(e)
+            m_dict = dict(model) if model is not None else {}
+            if is_offline and not isinstance(e, ModelOfflineError):
+                err_msg = _format_offline_model_error(m_dict, m_dict.get("base_url") or "", err_msg)
+            set_activity(bot_id, "error", f"Error: {err_msg}", chat_id=chat_id, last_action=f"Error: {err_msg}")
             try:
-                if not tool_outputs and allow_web_fallback(user_text or "", tool_names_ran) and not any(t in tool_names_ran for t in ("web_search", "web_fetch")):
-                    for rname, _rargs, rblob in run_recovery_for_request(user_text):
-                        if rblob and not rblob.startswith("Error"):
-                            tool_outputs.append(rblob)
-                            tool_names_ran.append(rname)
+                self.send_sse("error", {
+                    "error": err_msg,
+                    "offline": bool(is_offline),
+                    "model_id": m_dict.get("id", ""),
+                    "model_name": m_dict.get("name", ""),
+                    "base_url": m_dict.get("base_url") or "",
+                })
             except Exception:
                 pass
-            if tool_outputs:
-                recovered = format_tool_data(tool_outputs, 3500)
-            if recovered:
-                asst_msg_id = db.new_id("msg")
-                c3 = db.get_conn()
-                c3.execute(
-                    "INSERT INTO messages (id, chat_id, role, sender_name, sender_bot_id, content, model_used, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)",
-                    (asst_msg_id, chat_id, active_bot["name"], bot_id, recovered, model["name"], db.utc_now()),
-                )
-                c3.commit()
-                db.sync_chat_json(c3, chat_id)
-                c3.close()
-                set_activity(bot_id, "idle", "Idle", chat_id=chat_id, last_action="Answered from tool results")
-                try:
-                    self.send_sse("done", {"message_id": asst_msg_id, "approval": None, "content": recovered})
-                except Exception:
-                    pass
-            else:
-                set_activity(bot_id, "error", f"Error: {e}", chat_id=chat_id, last_action=f"Error: {e}")
-                try:
-                    self.send_sse("error", {"error": str(e)})
-                except Exception:
-                    pass
 
 def apply_local_srv_port_override():
     """If LOCAL_LLAMA_PORT is set, point the default llama-server model at that local port.
@@ -6791,18 +8486,30 @@ def enable_tools_on_existing_chats() -> None:
 
 
 def main():
+    global ACTIVE_BIND_HOST
     db.init_db()
     enable_tools_on_existing_chats()
     db.sync_all_chats_json()
     apply_local_srv_port_override()
     staging_tools.init_staging_dirs()
+    requested_host = (HOST or "").strip()
+    if not mobile_auth.is_mobile_enabled():
+        # Mobile Control OFF: localhost-only, even if BOT_STUDIO_HOST asks for 0.0.0.0 or a LAN IP.
+        if requested_host.lower() in ("127.0.0.1", "localhost", "::1"):
+            ACTIVE_BIND_HOST = requested_host
+        else:
+            ACTIVE_BIND_HOST = "127.0.0.1"
+    elif HOST_ENV_SET and requested_host:
+        ACTIVE_BIND_HOST = requested_host
+    else:
+        ACTIVE_BIND_HOST = "0.0.0.0"
     sched = threading.Thread(target=scheduler_loop, daemon=True)
     sched.start()
-    httpd = ThreadingHTTPServer((HOST, PORT), BotStudioHandler)
+    httpd = ThreadingHTTPServer((ACTIVE_BIND_HOST, PORT), BotStudioHandler)
     # pythonw.exe (hidden launch) has no stdout, so guard the startup message.
     if sys.stdout is not None:
         try:
-            print(f"Local Bot Studio v{APP_VERSION} listening on http://{HOST}:{PORT}", flush=True)
+            print(f"Local Bot Studio v{APP_VERSION} listening on http://{ACTIVE_BIND_HOST}:{PORT}", flush=True)
         except Exception:
             pass
     try:
