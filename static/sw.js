@@ -1,14 +1,15 @@
-/* Local Bot Studio v2.0.3 - Safe Network-First Service Worker (never caches /api/ or auth responses) */
-const CACHE_NAME = "lbs-shell-v202";
+/* Local Bot Studio v2.0.4 - Safe Network-First Service Worker (allowlisted shell assets only) */
+const CACHE_NAME = "lbs-shell-v204";
 const SHELL_ASSETS = [
   "/",
-  "/styles.css?v=202",
-  "/app.js?v=202",
+  "/styles.css?v=204",
+  "/app.js?v=204",
   "/manifest.json",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/apple-touch-icon.png"
 ];
+const ALLOWED_SHELL_KEYS = new Set(SHELL_ASSETS);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -31,8 +32,11 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // NEVER cache API, auth, or live preview responses
+  // NEVER cache API, auth, preview, or any pairing/query-string URL
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/preview")) return;
+  if (url.search && !ALLOWED_SHELL_KEYS.has(url.pathname + url.search)) return;
+  const key = url.pathname + url.search;
+  if (!ALLOWED_SHELL_KEYS.has(key)) return;
 
   event.respondWith(
     fetch(req)

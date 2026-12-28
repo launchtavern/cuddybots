@@ -2041,3 +2041,21 @@ body > .app-shell { flex: 1 1 auto; height: auto; min-height: 0; }
 @media (max-width: 600px) {
   #btn-stop { min-height: 44px; min-width: 44px; }
 }
+
+/* v2.0.4 phone viewport: size the app to the visible screen (100dvh) so Android Chrome's
+   URL and navigation bars never push the chat box below the fold. Phones only (<= 600px). */
+@media (max-width: 600px) {
+  html, body {
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  body > .app-shell {
+    flex: 1 1 auto;
+    height: auto;
+    max-height: 100%;
+    max-height: 100dvh;
+    min-height: 0;
+  }
+  .composer { flex: 0 0 auto; }
+}

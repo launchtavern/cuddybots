@@ -584,6 +584,13 @@ async function sendChatMessage(e) {
       body: JSON.stringify({ message: text, model_id: modelId, tools_enabled: toolsEnabled, handoff_bot_id: handoffBotId, reasoning_effort: getThinkingMode() }),
       signal: abortController.signal,
     });
+    if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      if (errData && errData.auth_required && typeof showMobileAuthModal === "function") {
+        showMobileAuthModal();
+      }
+      throw new Error((errData && errData.error) || "Session expired or revoked. Pair this device again.");
+    }
     if (!res.ok) throw new Error("Stream error HTTP " + res.status);
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -1244,6 +1251,16 @@ function getUserMediaErrorMessage(err) {
 async function toggleMic() {
   if (micActive || micStarting) { stopMic(); return; }
   micProblem = false;
+  // Phones on plain HTTP over home Wi-Fi are not a secure context, so the browser blocks the mic.
+  // Point the user to the keyboard microphone instead of a confusing permission error.
+  const micHost = location.hostname;
+  if (!window.isSecureContext && micHost !== "localhost" && micHost !== "127.0.0.1") {
+    micProblemMessage(
+      "Your browser blocks the Speak button over plain HTTP Wi-Fi. Tap inside the chat box and use your phone keyboard's microphone button instead (or use localhost / HTTPS).",
+      "● Use keyboard mic on HTTP"
+    );
+    return;
+  }
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
     micProblemMessage("This browser does not support the Speak button. " + MIC_BROWSER_FALLBACK, "● Speech not supported here");
@@ -3723,7 +3740,7 @@ function drawArenaCard(result) {
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v2.0.3  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.0.4  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 
