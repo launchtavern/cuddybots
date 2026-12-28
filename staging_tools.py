@@ -611,49 +611,322 @@ def write_workspace_file(rel_path: str, content: str) -> str:
         return f"Error writing workspace file: {e}"
 
 
+def _list_available_csvs(limit: int = 25) -> list:
+    out = []
+    try:
+        if WORKSPACE_DIR.exists():
+            for p in sorted(WORKSPACE_DIR.rglob("*.csv")):
+                if p.is_file():
+                    out.append(str(p.relative_to(WORKSPACE_DIR)).replace("\\", "/"))
+                    if len(out) >= limit:
+                        break
+    except Exception:
+        pass
+    return out
+
+
+def _parse_csv_number(val: str):
+    s = (val or "").strip()
+    if not s:
+        return None
+    cleaned = re.sub(r"[^0-9.-]", "", s)
+    if not cleaned or cleaned in ("-", ".", "-."):
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
 def csv_summary(rel_path: str) -> str:
-    target, err = _resolve_workspace_or_staging(rel_path, allow_staging_read=True)
+    rel_clean = (rel_path or "").strip()
+    if not rel_clean:
+        avail = _list_available_csvs()
+        return json.dumps({
+            "error": "Missing rel_path for csv_summary.",
+            "available_csvs": avail,
+            "hint": "Pass one of available_csvs as rel_path.",
+        }, indent=2)
+    target, err = _resolve_workspace_or_staging(rel_clean, allow_staging_read=True)
     if err:
         return err
     if not target.exists() or not target.is_file():
-        return f"Error: CSV file not found: {rel_path}"
+        avail = _list_available_csvs()
+        return json.dumps({
+            "error": f"CSV file not found: {rel_clean}",
+            "available_csvs": avail,
+            "hint": "Pass one of available_csvs as rel_path.",
+        }, indent=2)
     try:
-        raw = target.read_text(encoding="utf-8", errors="replace")
+        raw = target.read_text(encoding="utf-8-sig", errors="replace")
         reader = csv.DictReader(io.StringIO(raw))
-        cols = list(reader.fieldnames or [])
+        cols = [c for c in (reader.fieldnames or []) if c is not None]
         rows = []
         non_empty = {c: 0 for c in cols}
         num_vals = {c: [] for c in cols}
+        total_rows = 0
         for i, r in enumerate(reader):
+            total_rows += 1
             if i < 5:
-                rows.append(dict(r))
+                rows.append({c: r.get(c, "") for c in cols})
             for c in cols:
                 v = (r.get(c) or "").strip()
                 if v != "":
                     non_empty[c] += 1
-                    try:
-                        num_vals[c].append(float(v.replace(",", "").replace("$", "")))
-                    except ValueError:
-                        pass
-        total_rows = i + 1 if cols and "i" in locals() else 0
+                    num = _parse_csv_number(v)
+                    if num is not None:
+                        num_vals[c].append(num)
         col_stats = {}
         for c in cols:
-            st = {"non_empty": non_empty[c]}
+            st = {
+                "non_empty": non_empty[c],
+                "blank_or_missing": max(0, total_rows - non_empty[c]),
+            }
             vals = num_vals[c]
             if vals and len(vals) >= max(1, int(non_empty[c] * 0.6)):
+                pos = [v for v in vals if v > 0]
+                zeros = sum(1 for v in vals if v == 0)
                 st["min"] = round(min(vals), 4)
                 st["max"] = round(max(vals), 4)
                 st["avg"] = round(sum(vals) / len(vals), 4)
+                st["zero_count"] = zeros
+                if pos:
+                    st["min_positive"] = round(min(pos), 4)
             col_stats[c] = st
         return json.dumps({
-            "file": rel_path,
+            "file": rel_clean,
             "row_count": total_rows,
             "columns": cols,
             "column_stats": col_stats,
             "sample_rows": rows,
+            "tip": "Use csv_query to filter, sort, or get top-N rows from large CSVs.",
         }, indent=2)
     except Exception as e:
         return f"Error summarizing CSV: {e}"
+
+
+def csv_query(
+    rel_path: str,
+    filter_column: str = "",
+    filter_value: str = "",
+    filter_contains: str = "",
+    sort_by: str = "",
+    sort_dir: str = "asc",
+    limit: int = 20,
+    columns=None,
+) -> str:
+    """Filter, sort, and inspect top-N rows from a workspace CSV with numeric-aware stats."""
+    rel_clean = (rel_path or "").strip()
+    if not rel_clean:
+        avail = _list_available_csvs()
+        return json.dumps({
+            "error": "Missing required parameter: rel_path.",
+            "available_csvs": avail,
+            "hint": "Call csv_query again with rel_path set to one of available_csvs.",
+        }, indent=2)
+
+    target, err = _resolve_workspace_or_staging(rel_clean, allow_staging_read=True)
+    if err:
+        return err
+    if not target.exists() or not target.is_file():
+        avail = _list_available_csvs()
+        return json.dumps({
+            "error": f"CSV file not found: {rel_clean}",
+            "available_csvs": avail,
+            "hint": "Call csv_query again with rel_path set to one of available_csvs.",
+        }, indent=2)
+
+    try:
+        lim = int(limit if limit not in (None, "") else 20)
+    except Exception:
+        lim = 20
+    lim = max(1, min(100, lim))
+
+    sdir_raw = str(sort_dir or "asc").strip().lower()
+    desc = sdir_raw in ("desc", "descending", "high", "top", "reverse")
+
+    try:
+        raw = target.read_text(encoding="utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(raw))
+        all_cols = [c for c in (reader.fieldnames or []) if c is not None]
+        if not all_cols:
+            return json.dumps({"file": rel_clean, "total_rows": 0, "matched_rows": 0, "columns": [], "rows": []}, indent=2)
+
+        col_lookup = {c.strip().lower(): c for c in all_cols}
+
+        def _resolve_col(name: str):
+            n = (name or "").strip()
+            if not n:
+                return None, None
+            if n in all_cols:
+                return n, None
+            low = n.lower()
+            if low in col_lookup:
+                return col_lookup[low], None
+            # Common aliases (e.g. stock_status -> in_stock, name -> title)
+            aliases = {
+                "stock_status": ["in_stock", "stock", "availability"],
+                "stock": ["in_stock", "stock_status", "availability"],
+                "name": ["title", "product_name", "product"],
+                "product": ["title", "name"],
+            }
+            for cand in aliases.get(low, []):
+                if cand in col_lookup:
+                    return col_lookup[cand], None
+            return None, f"Column '{n}' not found. Available columns: {all_cols}"
+
+        fcol, ferr = _resolve_col(filter_column)
+        if ferr:
+            return json.dumps({"error": ferr, "available_columns": all_cols}, indent=2)
+        scol, serr = _resolve_col(sort_by)
+        if serr:
+            return json.dumps({"error": serr, "available_columns": all_cols}, indent=2)
+
+        selected_cols = all_cols
+        if columns:
+            if isinstance(columns, str):
+                req_cols = [x.strip() for x in columns.split(",") if x.strip()]
+            elif isinstance(columns, list):
+                req_cols = [str(x).strip() for x in columns if str(x).strip()]
+            else:
+                req_cols = []
+            resolved_sel = []
+            for rc in req_cols:
+                c_hit, _ = _resolve_col(rc)
+                if c_hit and c_hit not in resolved_sel:
+                    resolved_sel.append(c_hit)
+            if resolved_sel:
+                selected_cols = resolved_sel
+
+        fval_clean = str(filter_value or "").strip()
+        fcont_clean = str(filter_contains or "").strip()
+        fval_low = fval_clean.lower()
+        fcont_low = fcont_clean.lower()
+
+        # Normalize common stock filter synonyms when filtering in_stock (Yes/No)
+        stock_synonyms = {
+            "out_of_stock": {"no", "out_of_stock", "out of stock", "false", "0"},
+            "out of stock": {"no", "out_of_stock", "out of stock", "false", "0"},
+            "in_stock": {"yes", "in_stock", "in stock", "true", "1"},
+            "in stock": {"yes", "in_stock", "in stock", "true", "1"},
+        }
+
+        all_rows = []
+        matched = []
+        for r in reader:
+            row_dict = {c: (r.get(c) if r.get(c) is not None else "") for c in all_cols}
+            all_rows.append(row_dict)
+            if fcol:
+                cell = str(row_dict.get(fcol) or "").strip()
+                cell_low = cell.lower()
+                if fval_clean:
+                    if fval_low in stock_synonyms:
+                        if cell_low not in stock_synonyms[fval_low]:
+                            continue
+                    elif cell_low != fval_low:
+                        continue
+                if fcont_clean:
+                    if fcont_low not in cell_low:
+                        continue
+            matched.append(row_dict)
+
+        # Numeric-aware sorting
+        sort_mode = None
+        if scol:
+            non_empty_vals = [str(r.get(scol) or "").strip() for r in matched if str(r.get(scol) or "").strip() != ""]
+            parsed_nums = [_parse_csv_number(v) for v in non_empty_vals]
+            numeric_hits = sum(1 for x in parsed_nums if x is not None)
+            use_numeric = bool(non_empty_vals) and (numeric_hits >= max(1, int(len(non_empty_vals) * 0.5)))
+            sort_mode = "numeric" if use_numeric else "string"
+
+            if use_numeric:
+                present = []
+                missing = []
+                for r in matched:
+                    num = _parse_csv_number(str(r.get(scol) or ""))
+                    if num is None:
+                        missing.append(r)
+                    else:
+                        present.append((num, r))
+                present.sort(key=lambda pair: pair[0], reverse=desc)
+                matched = [pair[1] for pair in present] + missing
+            else:
+                present = []
+                missing = []
+                for r in matched:
+                    s = str(r.get(scol) or "").strip()
+                    if s == "":
+                        missing.append(r)
+                    else:
+                        present.append((s.lower(), r))
+                present.sort(key=lambda pair: pair[0], reverse=desc)
+                matched = [pair[1] for pair in present] + missing
+
+        # Build numeric summary stats on sort_by (if numeric) and/or price column
+        stat_cols = []
+        if scol:
+            stat_cols.append(scol)
+        if "price" in col_lookup and col_lookup["price"] not in stat_cols:
+            stat_cols.append(col_lookup["price"])
+        numeric_summary = {}
+        for sc in stat_cols:
+            vals = []
+            zeros = 0
+            blanks = 0
+            non_numeric = 0
+            for r in matched:
+                raw_v = str(r.get(sc) or "").strip()
+                if raw_v == "":
+                    blanks += 1
+                    continue
+                n = _parse_csv_number(raw_v)
+                if n is None:
+                    non_numeric += 1
+                else:
+                    vals.append(n)
+                    if n == 0:
+                        zeros += 1
+            if vals:
+                pos = [v for v in vals if v > 0]
+                info = {
+                    "numeric_count": len(vals),
+                    "positive_count": len(pos),
+                    "zero_priced_count": zeros,
+                    "blank_or_missing_count": blanks,
+                    "non_numeric_count": non_numeric,
+                    "min": round(min(vals), 4),
+                    "max": round(max(vals), 4),
+                    "avg": round(sum(vals) / len(vals), 4),
+                }
+                if pos:
+                    info["min_positive"] = round(min(pos), 4)
+                    info["avg_positive"] = round(sum(pos) / len(pos), 4)
+                numeric_summary[sc] = info
+
+        out_rows = [{c: r.get(c, "") for c in selected_cols} for r in matched[:lim]]
+        result = {
+            "file": rel_clean,
+            "total_rows": len(all_rows),
+            "matched_rows": len(matched),
+            "returned_rows": len(out_rows),
+            "columns": selected_cols,
+            "all_columns": all_cols,
+            "filter": {
+                "column": fcol or "",
+                "value": fval_clean,
+                "contains": fcont_clean,
+            },
+            "sort": {
+                "by": scol or "",
+                "dir": "desc" if desc else "asc",
+                "mode": sort_mode or "none",
+            },
+            "numeric_summary": numeric_summary,
+            "rows": out_rows,
+        }
+        return json.dumps(result, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error querying CSV: {e}"
 
 
 # ---------------- Hostinger Staging MCP Wrapper ----------------
@@ -1133,6 +1406,7 @@ class _AuditHTMLParser(HTMLParser):
         self.meta_description = ""
         self.meta_robots = ""
         self.canonical = ""
+        self.open_graph = {}
         self.h1 = []
         self.h2 = []
         self.json_ld_raw = []
@@ -1171,14 +1445,17 @@ class _AuditHTMLParser(HTMLParser):
             self._buf = []
         elif t == "meta":
             nm = ad.get("name", "").strip().lower()
+            prop = ad.get("property", "").strip().lower()
+            content_val = ad.get("content", "").strip()
             if nm == "description" and not self.meta_description:
-                self.meta_description = ad.get("content", "").strip()
+                self.meta_description = content_val
             elif nm == "robots":
-                val = ad.get("content", "").strip()
-                if val:
-                    self.meta_robots = (self.meta_robots + ", " + val).strip(", ")
-            elif nm == "generator" and "woocommerce" in ad.get("content", "").lower():
+                if content_val:
+                    self.meta_robots = (self.meta_robots + ", " + content_val).strip(", ")
+            elif nm == "generator" and "woocommerce" in content_val.lower():
                 self.woo_detected = True
+            if prop in ("og:title", "og:description", "og:image", "og:url", "og:type") and content_val:
+                self.open_graph.setdefault(prop, content_val[:300])
         elif t == "link":
             rel = ad.get("rel", "").lower().split()
             if "canonical" in rel and ad.get("href"):
@@ -1273,14 +1550,15 @@ def _extract_jsonld_info(raw_blobs: list):
             if isinstance(v, (dict, list)):
                 walk(v)
 
-    for blob in raw_blobs:
+    errors = []
+    for idx, blob in enumerate(raw_blobs):
         if not blob:
             continue
         try:
             walk(json.loads(blob))
-        except Exception:
-            continue
-    return sorted(set(types)), products[:15]
+        except Exception as e:
+            errors.append(f"JSON-LD block #{idx + 1}: {e}")
+    return sorted(set(types)), products[:15], errors
 
 
 def audit_url(url: str, check_public_url_fn, safe_redirect_cls, user_agent: str) -> str:
@@ -1293,7 +1571,14 @@ def audit_url(url: str, check_public_url_fn, safe_redirect_cls, user_agent: str)
     if reason:
         return reason
 
-    opener = urllib.request.build_opener(safe_redirect_cls())
+    redirect_chain = []
+
+    class _TrackingRedirectHandler(safe_redirect_cls):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            redirect_chain.append({"status": code, "from": req.full_url, "to": newurl})
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_TrackingRedirectHandler())
     req = urllib.request.Request(url, headers={
         "User-Agent": user_agent,
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
@@ -1337,17 +1622,41 @@ def audit_url(url: str, check_public_url_fn, safe_redirect_cls, user_agent: str)
     except Exception:
         pass
 
-    json_ld_types, ld_products = _extract_jsonld_info(parser.json_ld_raw)
-    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'’-]*", " ".join(parser._body_text))
+    json_ld_types, ld_products, json_ld_errors = _extract_jsonld_info(parser.json_ld_raw)
+    body_text_joined = " ".join(parser._body_text)
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'’-]*", body_text_joined)
     word_count = len(words)
 
     robots_combined = ", ".join(x for x in (parser.meta_robots, x_robots) if x).strip()
-    noindex = "noindex" in robots_combined.lower()
+    raw_noindex = "noindex" in robots_combined.lower()
+
+    # Detect WAF / bot-challenge interstitials so we never falsely report a live page as noindex
+    body_low = body.lower()
+    title_low = (parser.title or "").lower()
+    challenge_markers = (
+        "just a moment",
+        "checking your browser",
+        "cf-browser-verification",
+        "challenge-platform",
+        "hcaptcha",
+        "turnstile",
+        "verify you are human",
+        "bot protection",
+        "litespeed",
+        "one more step",
+    )
+    bot_challenge = (
+        (status in (403, 429, 503) and any(m in body_low or m in title_low for m in challenge_markers))
+        or (raw_noindex and word_count < 80 and any(m in body_low or m in title_low for m in challenge_markers))
+    )
+    noindex = raw_noindex and not bot_challenge
 
     missing_alt = max(0, parser.img_total - parser.img_with_alt)
     alt_pct = round((parser.img_with_alt / parser.img_total) * 100, 1) if parser.img_total else 100.0
 
     issues = []
+    if bot_challenge:
+        issues.append("Bot-challenge interstitial detected (meta tags on this challenge page do not reflect the live page)")
     if status >= 400:
         issues.append(f"HTTP error status {status}")
     if not parser.title:
@@ -1368,6 +1677,8 @@ def audit_url(url: str, check_public_url_fn, safe_redirect_cls, user_agent: str)
         issues.append(f"Multiple H1 headings ({len(parser.h1)})")
     if not json_ld_types:
         issues.append("No JSON-LD structured data found")
+    if json_ld_errors:
+        issues.append(f"{len(json_ld_errors)} JSON-LD parse error(s)")
     if missing_alt > 0:
         issues.append(f"{missing_alt} of {parser.img_total} image(s) missing alt text")
 
@@ -1382,6 +1693,7 @@ def audit_url(url: str, check_public_url_fn, safe_redirect_cls, user_agent: str)
     report = {
         "url": url,
         "final_url": final_url,
+        "redirect_chain": redirect_chain,
         "http_status": status,
         "content_type": ctype,
         "title": parser.title,
@@ -1390,12 +1702,16 @@ def audit_url(url: str, check_public_url_fn, safe_redirect_cls, user_agent: str)
         "meta_description_length": len(parser.meta_description),
         "canonical": parser.canonical,
         "robots": robots_combined or "index, follow (default)",
+        "x_robots_tag": x_robots,
         "noindex": noindex,
+        "bot_challenge_detected": bot_challenge,
         "h1_count": len(parser.h1),
         "h1": parser.h1[:5],
         "h2_count": len(parser.h2),
         "h2": parser.h2[:15],
         "json_ld_types": json_ld_types,
+        "json_ld_errors": json_ld_errors,
+        "open_graph": parser.open_graph,
         "word_count": word_count,
         "images": {
             "total": parser.img_total,

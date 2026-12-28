@@ -407,7 +407,26 @@ def browser_open(
             err_msg = (res.stderr or b"").decode("utf-8", errors="replace").strip()[:300]
             return f"Error: headless browser returned no HTML for {url}. {err_msg}"
 
+        low_html = raw_html.lower()
+        challenge_hit = (
+            ("noindex" in low_html and len(raw_html) < 25000 and any(
+                m in low_html for m in (
+                    "just a moment", "checking your browser", "cf-browser-verification",
+                    "challenge-platform", "turnstile", "hcaptcha", "verify you are human",
+                    "bot protection", "one more step",
+                )
+            ))
+            or ("<title>just a moment" in low_html)
+            or ("cf-challenge" in low_html)
+        )
         parsed = extract_html_content(raw_html, url, mode=mode, max_chars=max_chars)
+        if challenge_hit:
+            warn = (
+                "[Warning: headless browser hit a bot-challenge interstitial page. "
+                "Any noindex/meta tags below belong to the challenge page, not the real site. "
+                "Use audit_url or web_fetch for clean SEO/meta checks.]\n"
+            )
+            return f"[Rendered via Headless Browser ({Path(browser).name})]\n" + warn + parsed
         return f"[Rendered via Headless Browser ({Path(browser).name})]\n" + parsed
     except subprocess.TimeoutExpired:
         if fallback_fetch_fn:

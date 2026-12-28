@@ -22,12 +22,28 @@ def local_now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+import threading as _threading
+
+_DB_WAL_LOCK = _threading.Lock()
+_DB_WAL_READY = False
+
+
 def get_conn() -> sqlite3.Connection:
+    global _DB_WAL_READY
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), timeout=20.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=15000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
+    if not _DB_WAL_READY:
+        with _DB_WAL_LOCK:
+            if not _DB_WAL_READY:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    _DB_WAL_READY = True
+                except sqlite3.OperationalError:
+                    pass
     return conn
 
 
@@ -520,13 +536,13 @@ def sync_chat_json(conn: sqlite3.Connection, chat_id: str) -> None:
         archived_path = ARCHIVED_CHATS_DIR / fname
         target = archived_path if archived else active_path
         other = active_path if archived else archived_path
-        target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+        tmp_path = target.with_name(f".{target.name}.{_threading.get_ident()}.tmp")
+        tmp_path.write_text(serialized, encoding="utf-8")
+        tmp_path.replace(target)
         if other.exists() and other != target:
-            # Move/replace already handled by writing target; remove only the duplicate mirror
-            # only by moving if target didn't exist; here keep safe by renaming into target
             try:
-                other.replace(target)
-                target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                other.unlink()
             except Exception:
                 pass
     except Exception:

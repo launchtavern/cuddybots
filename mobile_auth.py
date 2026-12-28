@@ -1,4 +1,4 @@
-"""Local Bot Studio v2.0.2 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
+"""Local Bot Studio v2.0.3 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
 
 from __future__ import annotations
 
@@ -782,7 +782,7 @@ def _header_present(headers: Any, name: str) -> tuple[bool, str]:
 def _forwarded_hops(name: str, value: str) -> list[str]:
     hops: list[str] = []
     if name.lower() == "forwarded":
-        # RFC 7239: Forwarded: for=192.0.2.60;proto=http, for=198.51.100.17
+        # RFC 7239: Forwarded: for=192.0.3.60;proto=http, for=198.51.100.17
         for element in value.split(","):
             found = ""
             for param in element.split(";"):

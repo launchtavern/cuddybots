@@ -39,7 +39,7 @@ import ollama_manager
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.0.3"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
@@ -54,7 +54,12 @@ LOCAL_SRV_EXE = Path(os.environ.get("LOCAL_LLAMA_EXE") or "__not_configured__/ll
 LOCAL_SRV_MODELS_DIR = Path(os.environ.get("LOCAL_MODELS_DIR") or "__not_configured__/models")
 LOCAL_SRV_MODEL = Path(os.environ.get("LOCAL_MODEL_FILE") or "__not_configured__/model.gguf")
 LOCAL_SRV_DRAFT = Path(os.environ.get("LOCAL_DRAFT_MODEL_FILE") or "__not_configured__/draft.gguf")
-LOCAL_SRV_PORT = int(os.environ.get("LOCAL_LLAMA_PORT") or os.environ.get("LOCAL_SRV_PORT") or "8080")
+LOCAL_SRV_PORT = int(os.environ.get("LOCAL_LLAMA_PORT") or os.environ.get("LOCAL_SRV_PORT") or os.environ.get("GLIMMER_PORT") or "8080")
+_MAX_LOCAL_INFERENCE = max(1, min(16, int(os.environ.get("LBS_MAX_CONCURRENT_LOCAL_INFERENCE") or "4")))
+_LOCAL_INFERENCE_SEM = threading.BoundedSemaphore(_MAX_LOCAL_INFERENCE)
+_LOCAL_INFERENCE_ACTIVE = 0
+_LOCAL_INFERENCE_WAITING = 0
+_LOCAL_INFERENCE_LOCK = threading.Lock()
 
 _local_srv_proc = None
 _local_srv_lock = threading.Lock()
@@ -445,9 +450,74 @@ def _probe_magnitude_status():
     return None
 
 
-def check_local_srv_status() -> dict:
-    url = f"http://127.0.0.1:{LOCAL_SRV_PORT}/v1/models"
+_local_health_cache = {"at": 0.0, "val": None}
+
+
+def _probe_openai_local_endpoint(base_url: str, timeout: float = 0.8):
+    """Probe an OpenAI-compatible local base_url (/models); return (latency_ms, models) or None."""
+    b = (base_url or "").strip().rstrip("/")
+    if not b:
+        return None
     t0 = time.time()
+    url = b + "/models" if not b.endswith("/models") else b
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= getattr(resp, "status", 200) < 500:
+                raw = resp.read(65536).decode("utf-8", errors="replace")
+                models = []
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+                except Exception:
+                    pass
+                return round((time.time() - t0) * 1000), models
+    except Exception:
+        return None
+    return None
+
+
+def _get_configured_local_endpoints() -> list:
+    """Return ordered list of (label, base_url, port) for active/configured local models."""
+    out = []
+    seen = set()
+
+    def _add(label: str, base_url: str):
+        b = (base_url or "").strip().rstrip("/")
+        if not b or b in seen:
+            return
+        try:
+            parsed = urllib.parse.urlsplit(b)
+            host = (parsed.hostname or "").lower()
+            if host not in ("127.0.0.1", "localhost", "::1"):
+                return
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except Exception:
+            return
+        seen.add(b)
+        out.append((label or "Local model server", b, port))
+
+    _add("llama-server", f"http://127.0.0.1:{LOCAL_SRV_PORT}/v1")
+    try:
+        conn = db.get_conn()
+        try:
+            rows = conn.execute("SELECT id, name, base_url FROM models WHERE is_local = 1 ORDER BY id ASC").fetchall()
+            for r in rows:
+                _add(r["name"] or r["id"], r["base_url"] or "")
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return out
+
+
+def check_local_srv_status() -> dict:
+    now = time.time()
+    cached = _local_health_cache.get("val")
+    if cached is not None and (now - _local_health_cache.get("at", 0.0)) < 2.0:
+        return dict(cached)
+
     local_ggufs = detect_local_local_srv_models()
     batch, running_gguf = _scan_windows_ai_processes()
     can_ctrl = platform.system() == "Windows" and LOCAL_SRV_EXE.exists() and (bool(local_ggufs) or LOCAL_SRV_MODEL.exists())
@@ -455,53 +525,63 @@ def check_local_srv_status() -> dict:
     active_gguf = running_gguf or resolved_path.name
     active_variant = _variant_for_filename(active_gguf, local_ggufs)
     active_label = next((m["label"] for m in local_ggufs if m["filename"].lower() == active_gguf.lower()), resolved_label)
-    try:
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
-            return {
+
+    with _LOCAL_INFERENCE_LOCK:
+        inf_active = _LOCAL_INFERENCE_ACTIVE
+        inf_waiting = _LOCAL_INFERENCE_WAITING
+
+    base_info = {
+        "can_control": can_ctrl,
+        "active_variant": active_variant,
+        "active_gguf": active_gguf,
+        "active_label": active_label,
+        "local_ggufs": local_ggufs,
+        "batch_job_running": bool(batch["running"]),
+        "inference_queue": {"active": inf_active, "waiting": inf_waiting, "max_concurrent": _MAX_LOCAL_INFERENCE},
+    }
+
+    for label, ep_url, ep_port in _get_configured_local_endpoints():
+        probed = _probe_openai_local_endpoint(ep_url, timeout=0.8)
+        if probed is not None:
+            lat_ms, models = probed
+            res = dict(base_info, **{
                 "online": True,
-                "port": LOCAL_SRV_PORT,
-                "server_label": "llama-server",
-                "latency_ms": round((time.time() - t0) * 1000),
+                "port": ep_port,
+                "base_url": ep_url,
+                "server_label": label,
+                "latency_ms": lat_ms,
                 "models": models,
-                "can_control": can_ctrl,
-                "active_variant": active_variant,
-                "active_gguf": active_gguf,
-                "active_label": active_label,
-                "local_ggufs": local_ggufs,
-                "batch_job_running": bool(batch["running"]),
-            }
-    except Exception:
-        mag = _probe_magnitude_status()
-        if mag is not None:
-            return {
-                "online": True,
-                "port": 10100,
-                "latency_ms": mag,
-                "models": [],
-                "can_control": False,
-                "server_label": "Magnitude",
-                "active_variant": active_variant,
-                "active_gguf": active_gguf,
-                "active_label": active_label,
-                "local_ggufs": local_ggufs,
-                "batch_job_running": bool(batch["running"]),
-            }
-        return {
-            "online": False,
-            "port": LOCAL_SRV_PORT,
-            "server_label": "Local model server",
-            "latency_ms": None,
+            })
+            _local_health_cache["at"] = now
+            _local_health_cache["val"] = res
+            return dict(res)
+
+    mag = _probe_magnitude_status()
+    if mag is not None:
+        res = dict(base_info, **{
+            "online": True,
+            "port": 10100,
+            "base_url": (os.environ.get("MAGNITUDE_BASE_URL") or "http://127.0.0.1:10100/inference/v1").rstrip("/"),
+            "latency_ms": mag,
             "models": [],
-            "can_control": can_ctrl,
-            "active_variant": active_variant,
-            "active_gguf": active_gguf,
-            "active_label": active_label,
-            "local_ggufs": local_ggufs,
-            "batch_job_running": bool(batch["running"]),
-        }
+            "can_control": False,
+            "server_label": "Magnitude",
+        })
+        _local_health_cache["at"] = now
+        _local_health_cache["val"] = res
+        return dict(res)
+
+    res = dict(base_info, **{
+        "online": False,
+        "port": LOCAL_SRV_PORT,
+        "base_url": f"http://127.0.0.1:{LOCAL_SRV_PORT}/v1",
+        "server_label": "Local model server",
+        "latency_ms": None,
+        "models": [],
+    })
+    _local_health_cache["at"] = now
+    _local_health_cache["val"] = res
+    return dict(res)
 
 
 def start_local_srv_server(variant=None) -> dict:
@@ -2313,6 +2393,18 @@ def _execute_readonly_tool_inner(tool_name: str, args: dict) -> str:
     if tool_name == "csv_summary":
         return staging_tools.csv_summary(str(args.get("rel_path") or args.get("path") or ""))
 
+    if tool_name == "csv_query":
+        return staging_tools.csv_query(
+            rel_path=str(args.get("rel_path") or args.get("path") or ""),
+            filter_column=str(args.get("filter_column") or ""),
+            filter_value=str(args.get("filter_value") or ""),
+            filter_contains=str(args.get("filter_contains") or ""),
+            sort_by=str(args.get("sort_by") or ""),
+            sort_dir=str(args.get("sort_dir") or "asc"),
+            limit=args.get("limit", 20),
+            columns=args.get("columns"),
+        )
+
     if tool_name == "search_knowledge_base":
         try:
             limit = int(args.get("limit") or 5)
@@ -4026,14 +4118,16 @@ def _wc_minor_price_str(val, minor_unit: int) -> str:
             return ""
 
 
-def _parse_float_price(val) -> float | None:
+def _parse_float_price(val, allow_zero: bool = False) -> float | None:
     if val in (None, ""):
         return None
     try:
         cleaned = re.sub(r"[^0-9.-]", "", str(val))
-        if not cleaned:
+        if not cleaned or cleaned in ("-", ".", "-."):
             return None
         num = float(cleaned)
+        if allow_zero:
+            return num if num >= 0 else None
         return num if num > 0 else None
     except Exception:
         return None
@@ -4472,9 +4566,17 @@ def export_store_catalog(
 
     in_stock_cnt = sum(1 for r in rows if r[6] == "Yes")
     out_of_stock_cnt = sum(1 for r in rows if r[6] == "No")
-    priced_vals = [v for v in (_parse_float_price(r[2]) for r in rows) if v is not None]
-    priced_cnt = len(priced_vals)
-    price_range = f"{min(priced_vals):,.2f} to {max(priced_vals):,.2f}" if priced_vals else "n/a"
+    all_num_prices = [v for v in (_parse_float_price(r[2], allow_zero=True) for r in rows) if v is not None]
+    pos_prices = [v for v in all_num_prices if v > 0]
+    zero_priced_cnt = sum(1 for v in all_num_prices if v == 0)
+    missing_price_cnt = len(rows) - len(all_num_prices)
+    priced_cnt = len(all_num_prices)
+    if pos_prices:
+        price_range = f"{min(pos_prices):,.2f} to {max(pos_prices):,.2f}"
+    elif zero_priced_cnt:
+        price_range = "0.00"
+    else:
+        price_range = "n/a"
 
     if stopped_early:
         headline = (
@@ -4488,9 +4590,9 @@ def export_store_catalog(
         f"Products exported: {len(rows)} | Pages fetched: {pages_fetched}"
         + (f" | Filter: '{q_clean}'" if q_clean else " | Filter: none (full catalog)")
         + (f" | Capped at max_products={limit}" if capped else ""),
-        f"Stock: {in_stock_cnt} in stock, {out_of_stock_cnt} out of stock | Priced items: {priced_cnt} | Price range: {price_range}",
+        f"Stock: {in_stock_cnt} in stock, {out_of_stock_cnt} out of stock | Priced items: {priced_cnt} ({len(pos_prices)} > $0, {zero_priced_cnt} at $0.00, {missing_price_cnt} blank/missing) | Price range: {price_range}",
         f"Saved CSV: {csv_result}",
-        f"Download link: /api/workspace/download?path={urllib.parse.quote(rel_path)} (or inspect with csv_summary using rel_path='{rel_path}').",
+        f"Download link: /api/workspace/download?path={urllib.parse.quote(rel_path)} (inspect with csv_query to filter/sort/top-N or csv_summary using rel_path='{rel_path}').",
     ]
     if rows:
         lines.append("First 10 sample products:")
@@ -4820,6 +4922,7 @@ WEB_TOOLS_PROMPT = (
     "[TOOL:create_zip]{\"rel_path\":\"export-bundle.zip\",\"source_paths\":[\"products.csv\",\"report.md\"]}[/TOOL]\n"
     "[TOOL:copy_to_desktop]{\"rel_path\":\"products.csv\"}[/TOOL]\n"
     "[TOOL:csv_summary]{\"rel_path\":\"data.csv\"}[/TOOL]\n"
+    "[TOOL:csv_query]{\"rel_path\":\"data.csv\",\"filter_column\":\"in_stock\",\"filter_value\":\"No\",\"sort_by\":\"price\",\"sort_dir\":\"desc\",\"limit\":20}[/TOOL]\n"
     "[TOOL:search_knowledge_base]{\"query\":\"warranty period\",\"limit\":5}[/TOOL]\n"
     "[TOOL:write_staging_file]{\"project\":\"my-site\",\"rel_path\":\"index.html\",\"content\":\"<!doctype html>...\"}[/TOOL]\n"
     "[TOOL:package_staging_zip]{\"project\":\"my-site\"}[/TOOL]\n"
@@ -4863,7 +4966,7 @@ WEB_REQUEST_RE = re.compile(
 )
 
 LOCAL_FILE_TOOLS = (
-    "read_file", "list_dir", "read_workspace_file", "list_workspace_files", "csv_summary",
+    "read_file", "list_dir", "read_workspace_file", "list_workspace_files", "csv_summary", "csv_query",
     "write_workspace_file", "append_workspace_file", "create_csv", "create_zip",
 )
 
@@ -4997,7 +5100,7 @@ KNOWN_TOOLS = (
     "read_file", "list_dir", "web_fetch", "web_search", "export_store_catalog", "browser_open", "audit_url",
     "write_staging_file", "package_staging_zip",
     "list_workspace_files", "read_workspace_file", "write_workspace_file", "append_workspace_file",
-    "create_csv", "create_zip", "copy_to_desktop", "csv_summary",
+    "create_csv", "create_zip", "copy_to_desktop", "csv_summary", "csv_query",
     "hostinger_list_staging", "hostinger_upload_staging",
     "write_file", "run_command",
 )
@@ -5006,7 +5109,7 @@ AUTO_TOOLS_ALWAYS = (
     "web_fetch", "web_search", "export_store_catalog", "browser_open", "audit_url",
     "write_staging_file", "package_staging_zip",
     "list_workspace_files", "read_workspace_file", "write_workspace_file", "append_workspace_file",
-    "create_csv", "create_zip", "copy_to_desktop", "csv_summary",
+    "create_csv", "create_zip", "copy_to_desktop", "csv_summary", "csv_query",
     "hostinger_list_staging",
 )
 MAX_TOOL_STEPS = 8
@@ -5204,6 +5307,8 @@ def tool_detail(name: str, args: dict) -> str:
         return f"Writing workspace file: {args.get('rel_path') or args.get('path') or ''}…"
     if name == "csv_summary":
         return f"Summarizing CSV: {args.get('rel_path') or args.get('path') or ''}…"
+    if name == "csv_query":
+        return f"Querying CSV: {args.get('rel_path') or args.get('path') or ''}…"
     if name == "hostinger_list_staging":
         return "Listing Hostinger staging sites…"
     if name == "hostinger_upload_staging":
@@ -5433,8 +5538,17 @@ LOCAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "list_workspace_files", "description": "List files in the workspace.", "parameters": {"type": "object", "properties": {"subdir": {"type": "string"}}}}},
     {"type": "function", "function": {"name": "write_staging_file", "description": "Write a staging website file.", "parameters": {"type": "object", "properties": {"project": {"type": "string"}, "rel_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["project", "rel_path", "content"]}}},
     {"type": "function", "function": {"name": "hostinger_list_staging", "description": "List Hostinger staging sites. Read-only.", "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {"name": "csv_summary", "description": "Summarize a CSV in the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
-    {"type": "function", "function": {"name": "search_knowledge_base", "description": "Search the user's Local Knowledge Base (indexed PDFs, Markdown, CSV, text, and HTML documents) and return the best matching passages with citations like [filename, p. N]. Use this when the user asks about their documents, manuals, PDFs, notes, or uploaded knowledge files.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}}},
+    {"type": "function", "function": {"name": "audit_url", "description": "Run a read-only SEO/AEO and WooCommerce audit on a public URL (status, redirects, title, meta, robots, canonical, H1/H2, JSON-LD, OpenGraph, images, issues).", "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "Public http(s) URL to audit."}}, "required": ["url"]}}},
+    {"type": "function", "function": {"name": "csv_summary", "description": "Summarize a CSV in the workspace (row count, columns, numeric stats, sample rows).", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
+    {"type": "function", "function": {"name": "csv_query", "description": "Filter, sort, and return top-N rows + numeric stats from a workspace CSV (ideal for large catalogs, top-priced items, or out-of-stock filters).", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string", "description": "Workspace CSV path."}, "filter_column": {"type": "string"}, "filter_value": {"type": "string"}, "filter_contains": {"type": "string"}, "sort_by": {"type": "string"}, "sort_dir": {"type": "string", "enum": ["asc", "desc"]}, "limit": {"type": "integer"}, "columns": {"type": "array", "items": {"type": "string"}}}, "required": ["rel_path"]}}},
+    {"type": "function", "function": {"name": "append_workspace_file", "description": "Append text to an existing file in the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["rel_path", "content"]}}},
+    {"type": "function", "function": {"name": "create_zip", "description": "Create a ZIP archive in the workspace from workspace files.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "source_paths": {"type": "array", "items": {"type": "string"}}}, "required": ["rel_path", "source_paths"]}}},
+    {"type": "function", "function": {"name": "copy_to_desktop", "description": "Copy a workspace file to the user's Desktop.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
+    {"type": "function", "function": {"name": "package_staging_zip", "description": "Package a staging website project into a downloadable ZIP.", "parameters": {"type": "object", "properties": {"project": {"type": "string"}}, "required": ["project"]}}},
+    {"type": "function", "function": {"name": "hostinger_upload_staging", "description": "Upload a staging website project to Hostinger (requires user approval).", "parameters": {"type": "object", "properties": {"project": {"type": "string"}, "domain": {"type": "string"}}, "required": ["project", "domain"]}}},
+    {"type": "function", "function": {"name": "write_file", "description": "Write a local file by path (requires user approval).", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+    {"type": "function", "function": {"name": "run_command", "description": "Run a local shell command (requires user approval).", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+    {"type": "function", "function": {"name": "search_knowledge_base", "description": "Search the user's Local Knowledge Base (indexed PDFs, Markdown, CSV, text, and HTML documents) and return matching passages with citations like [filename, p. N].", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}}},
 ]
 
 def _openai_to_anthropic_tools(schemas: list) -> list:
@@ -5757,7 +5871,42 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                     he2._lbs_err_body = ""
                 raise
 
+    def _acquire_local_slot():
+        global _LOCAL_INFERENCE_ACTIVE, _LOCAL_INFERENCE_WAITING
+        if not is_local:
+            return False
+        with _LOCAL_INFERENCE_LOCK:
+            _LOCAL_INFERENCE_WAITING += 1
+        acquired = False
+        try:
+            while not acquired:
+                if _cancel_requested():
+                    raise ChatStreamCanceled()
+                acquired = _LOCAL_INFERENCE_SEM.acquire(timeout=0.25)
+            with _LOCAL_INFERENCE_LOCK:
+                _LOCAL_INFERENCE_WAITING = max(0, _LOCAL_INFERENCE_WAITING - 1)
+                _LOCAL_INFERENCE_ACTIVE += 1
+            return True
+        except Exception:
+            if not acquired:
+                with _LOCAL_INFERENCE_LOCK:
+                    _LOCAL_INFERENCE_WAITING = max(0, _LOCAL_INFERENCE_WAITING - 1)
+            raise
+
+    def _release_local_slot(held: bool):
+        global _LOCAL_INFERENCE_ACTIVE
+        if not held:
+            return
+        with _LOCAL_INFERENCE_LOCK:
+            _LOCAL_INFERENCE_ACTIVE = max(0, _LOCAL_INFERENCE_ACTIVE - 1)
+        try:
+            _LOCAL_INFERENCE_SEM.release()
+        except Exception:
+            pass
+
+    _held_slot = False
     try:
+        _held_slot = _acquire_local_slot()
         resp = _open_chat_with_thinking_fallback()
         try:
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -5857,7 +6006,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         err_body = _read_http_error_body(e)
         if is_local and _is_context_overflow_error(e.code, err_body):
             recovered = yield from _retry_after_context_overflow(
-                model_row, base_url, payload, headers, native_calls, stream_state
+                model_row, base_url, payload, headers, native_calls, stream_state, err_body=err_body
             )
             if recovered:
                 return
@@ -5871,6 +6020,8 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
             return
         reason = getattr(e, "reason", None) or str(e)
         raise ModelOfflineError(_format_offline_model_error(model_row, base_url, str(reason)))
+    finally:
+        _release_local_slot(_held_slot)
 
 
 
@@ -6052,13 +6203,15 @@ def compact_messages_for_context(messages: list, char_budget: int) -> list:
     # 2) Trim the newest message (usually the latest tool results).
     if total() > char_budget and last >= 1:
         c = str(msgs[last].get("content") or "")
-        keep = max(1200, len(c) - (total() - char_budget) - len(note))
+        floor_u = min(1200, max(500, int(char_budget * 0.45)))
+        keep = max(floor_u, len(c) - (total() - char_budget) - len(note))
         if len(c) > keep:
             msgs[last]["content"] = c[:keep] + note
     # 3) Trim the system prompt, keeping its beginning (bot instructions).
     if total() > char_budget and msgs:
         c = str(msgs[0].get("content") or "")
-        keep = max(1500, len(c) - (total() - char_budget) - len(note))
+        floor_s = min(1500, max(500, int(char_budget * 0.45)))
+        keep = max(floor_s, len(c) - (total() - char_budget) - len(note))
         if len(c) > keep:
             msgs[0]["content"] = c[:keep] + note
     # 4) Drop oldest middle turns if still too large.
@@ -6067,13 +6220,114 @@ def compact_messages_for_context(messages: list, char_budget: int) -> list:
     return msgs
 
 
-def _retry_after_context_overflow(model_row, base_url, payload, headers, native_calls, stream_state):
+def _accumulate_tool_call_delta(native_calls: list, tc: dict) -> None:
+    """Merge a streamed or non-streamed OpenAI tool_call chunk into native_calls by index."""
+    if not isinstance(tc, dict):
+        return
+    f = tc.get("function") or {}
+    if not isinstance(f, dict):
+        return
+    raw_idx = tc.get("index")
+    if raw_idx is None:
+        idx = len(native_calls)
+        slot = None
+    else:
+        idx = raw_idx
+        slot = None
+        for c in native_calls:
+            if c.get("_idx") == idx:
+                slot = c
+                break
+    if slot is None:
+        slot = {"_idx": idx, "name": "", "arguments": ""}
+        native_calls.append(slot)
+    if f.get("name"):
+        slot["name"] = str(f.get("name"))
+    a = f.get("arguments")
+    if a is not None and a != "":
+        if not isinstance(a, str):
+            a = json.dumps(a)
+        slot["arguments"] += a
+
+
+CORE_SMALL_CTX_TOOLS = frozenset({
+    "web_search", "web_fetch", "browser_open", "audit_url", "export_store_catalog",
+    "read_workspace_file", "write_workspace_file", "list_workspace_files",
+    "create_csv", "csv_summary", "csv_query", "read_file", "list_dir", "search_knowledge_base",
+})
+
+
+def _compact_tool_schemas(tools: list, ctx_tokens: int = 4096, user_hint: str = "") -> list:
+    """Shrink OpenAI tool schema JSON for small-context (e.g. 4096-token) retries while preserving exact names and params."""
+    out = []
+    hint_low = (user_hint or "").lower()
+    restrict_core = ctx_tokens <= 4096 and len(tools or []) > 14
+    max_desc = 44 if ctx_tokens <= 4096 else 95
+    for item in tools or []:
+        if not isinstance(item, dict) or not isinstance(item.get("function"), dict):
+            continue
+        fn = item["function"]
+        name = str(fn.get("name") or "")
+        if restrict_core and name not in CORE_SMALL_CTX_TOOLS and name.lower() not in hint_low:
+            # Keep staging/hostinger/zip/desktop tools only if the user message mentions them
+            if not any(k in hint_low for k in (name.split("_")[0], "staging", "hostinger", "zip", "desktop")):
+                continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}}
+        compact_props = {}
+        for pname, pspec in (params.get("properties") or {}).items():
+            if isinstance(pspec, dict):
+                ps = {}
+                if "type" in pspec:
+                    ps["type"] = pspec["type"]
+                if "enum" in pspec:
+                    ps["enum"] = pspec["enum"]
+                if "items" in pspec:
+                    ps["items"] = pspec["items"]
+                compact_props[pname] = ps
+            else:
+                compact_props[pname] = pspec
+        compact_params = {"type": params.get("type", "object"), "properties": compact_props}
+        if params.get("required"):
+            compact_params["required"] = list(params["required"])
+        desc = str(fn.get("description") or "").strip()
+        if len(desc) > max_desc:
+            desc = desc[:max_desc - 3].rstrip() + "..."
+        out.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": compact_params,
+            },
+        })
+    return out
+
+
+def _extract_ctx_limit_from_error(err_body: str, default_ctx: int = 4096) -> int:
+    txt = str(err_body or "")
+    for pat in (
+        r"context size\s*\(\s*(\d+)\s*tokens?\s*\)",
+        r"n_ctx\s*[=:]\s*(\d+)",
+        r"maximum context length is\s*(\d+)",
+        r"max_context_length\s*[=:]\s*(\d+)",
+    ):
+        m = re.search(pat, txt, re.I)
+        if m:
+            try:
+                v = int(m.group(1))
+                if 1024 <= v <= 262144:
+                    return v
+            except Exception:
+                pass
+    return default_ctx
+
+
+def _retry_after_context_overflow(model_row, base_url, payload, headers, native_calls, stream_state, err_body: str = ""):
     """Recover from a local model context-length HTTP 400.
 
     For Ollama, first retry once on the native /api/chat endpoint with a larger
-    num_ctx (the OpenAI-compatible endpoint ignores per-request context size).
-    If that is not possible, compact the messages aggressively and retry once.
-    Yields recovered text. Returns True when a retry succeeded.
+    num_ctx. Otherwise compact tool schemas and messages to fit the detected
+    context size (default 4096) and reassemble streamed tool-call chunks by index.
     """
     if _is_ollama_endpoint(model_row, base_url):
         native_payload = {
@@ -6110,12 +6364,7 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
                         stream_state["reasoning"] = stream_state.get("reasoning", "") + rp
                 if native_calls is not None:
                     for tc in msg.get("tool_calls") or []:
-                        if isinstance(tc, dict):
-                            f = tc.get("function") or {}
-                            args = f.get("arguments")
-                            if not isinstance(args, str):
-                                args = json.dumps(args or {})
-                            native_calls.append({"_idx": len(native_calls), "name": f.get("name") or "", "arguments": args})
+                        _accumulate_tool_call_delta(native_calls, tc)
                 content = msg.get("content") or ""
                 if content:
                     yield content
@@ -6123,11 +6372,17 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
         except Exception:
             pass
 
-    # Compact tool output and older turns aggressively, then retry once.
     msgs = payload.get("messages") or []
-    tools_chars = len(json.dumps(payload.get("tools") or []))
-    budget = max(3000, 4096 * 3 - tools_chars - 1500)
+    ctx_tokens = _extract_ctx_limit_from_error(err_body, default_ctx=4096)
     compact_payload = dict(payload)
+    last_user_txt = next((str(m.get("content") or "") for m in reversed(msgs) if m.get("role") == "user"), "")
+    if compact_payload.get("tools"):
+        compact_payload["tools"] = _compact_tool_schemas(compact_payload["tools"], ctx_tokens=ctx_tokens, user_hint=last_user_txt)
+    tools_chars = len(json.dumps(compact_payload.get("tools") or []))
+    est_tool_tokens = int(tools_chars / 3.0) + 120
+    reserve_output_tokens = min(1400, max(700, int(ctx_tokens * 0.30)))
+    avail_msg_tokens = max(450, ctx_tokens - est_tool_tokens - reserve_output_tokens)
+    budget = max(1200, int(avail_msg_tokens * 2.8))
     compact_payload["messages"] = compact_messages_for_context(msgs, budget)
     try:
         req = urllib.request.Request(
@@ -6177,13 +6432,9 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
             msg = ch.get("message") or {}
             delta = ch.get("delta") or {}
             if native_calls is not None:
-                for tc in (msg.get("tool_calls") or []) + (delta.get("tool_calls") or []):
-                    if isinstance(tc, dict):
-                        f = tc.get("function") or {}
-                        a = f.get("arguments") or ""
-                        if not isinstance(a, str):
-                            a = json.dumps(a)
-                        native_calls.append({"_idx": len(native_calls), "name": f.get("name") or "", "arguments": a})
+                tcs = delta.get("tool_calls") or msg.get("tool_calls") or []
+                for tc in tcs:
+                    _accumulate_tool_call_delta(native_calls, tc)
             if stream_state is not None:
                 rp = _reasoning_piece(delta) or _reasoning_piece(msg)
                 if rp:
@@ -7841,8 +8092,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 self.read_json()
             except Exception:
                 pass
-            cancel_chat_stream(urllib.parse.unquote(m.group(1)))
-            return self.send_json({"ok": True, "canceled": True})
+            was_canceled = cancel_chat_stream(urllib.parse.unquote(m.group(1)))
+            return self.send_json({"ok": True, "canceled": bool(was_canceled)})
 
         if path == "/api/usage/reset":
             try:
@@ -8728,6 +8979,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         if partial:
             pieces.append(partial)
         text = "\n\n".join(pieces).strip()
+        if not text or text in ("#", "##", "###", "*", "-", "---"):
+            text = "Stopped by user."
         msg_id = None
         if text:
             try:
@@ -8784,10 +9037,17 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         else:
             _thinking_local.mode = load_thinking_mode()
 
-        model_id = body.get("model_id") or chat["model_id"] or active_bot["default_model_id"] or "local-llama"
+        explicit_model_id = (body.get("model_id") or "").strip()
+        model_id = explicit_model_id or chat["model_id"] or active_bot["default_model_id"] or "local-llama"
         model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
         if not model:
             model = conn.execute("SELECT * FROM models WHERE id = 'local-llama'").fetchone()
+        if model and not explicit_model_id and model["id"] == "local-llama":
+            if _probe_openai_local_endpoint(model["base_url"] or "", timeout=0.35) is None:
+                for cand in conn.execute("SELECT * FROM models WHERE is_local = 1 AND id != 'local-llama' ORDER BY id ASC").fetchall():
+                    if _probe_openai_local_endpoint(cand["base_url"] or "", timeout=0.35) is not None:
+                        model = cand
+                        break
 
         tools_enabled = bool(body.get("tools_enabled", chat["tools_enabled"]))
         now = db.utc_now()
@@ -9306,7 +9566,19 @@ def main():
         ACTIVE_BIND_HOST = "0.0.0.0"
     sched = threading.Thread(target=scheduler_loop, daemon=True)
     sched.start()
-    httpd = ThreadingHTTPServer((ACTIVE_BIND_HOST, PORT), BotStudioHandler)
+    class QuietThreadingHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+        def handle_error(self, request, client_address):
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+                return
+            if isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054):
+                return
+            super().handle_error(request, client_address)
+
+    httpd = QuietThreadingHTTPServer((ACTIVE_BIND_HOST, PORT), BotStudioHandler)
     # pythonw.exe (hidden launch) has no stdout, so guard the startup message.
     if sys.stdout is not None:
         try:
