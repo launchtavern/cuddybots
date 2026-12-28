@@ -1,14 +1,19 @@
-# Local Bot Studio v2.0.1 by Launch Tavern
+# Local Bot Studio v2.0.2 by Launch Tavern
 
 **Skip the blank chat box and control your local AI studio from your desk or your phone.** Local Bot Studio is a free, MIT open-source AI studio that runs on your own computer. It opens with **3 pre-made specialist bots** ready to work, a **built-in Bot Store**, a **custom bot builder**, **Mobile Control PWA with local QR code pairing**, a **1-click Ollama Model Downloader with live VRAM fit badges**, **real tools** for web search, files, and documents, **What Fits My GPU?** model picks, a **Side-by-Side Model Arena**, and **live GPU and CPU stats**. Your chats, files, and settings stay on your machine. No account, no cloud relay, and no subscription.
 
 Runs on **Windows**, **macOS (Apple Silicon and Intel)**, and **Linux**.
 
-[**Download the v2.0.1 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v2.0.1.zip) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
+[**Download the v2.0.2 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v2.0.2.zip) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
 
 For the exact current ZIP size and SHA-256 checksum, see the [latest GitHub release](https://github.com/launchtavern/local-bot-studio/releases/latest) or [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/).
 
-## What is new in v2.0.1
+## What is new in v2.0.2
+
+- **Full-catalog store export (`export_store_catalog`):** pull and export an entire WooCommerce or Shopify store (hundreds or thousands of products, up to 10,000 items) straight into a downloadable UTF-8 CSV in your workspace with title, SKU, price, regular price, sale price, currency, stock status, categories, vendor, URL, and image URL. Pagination runs automatically page by page, bypasses local model context limits, and returns a clean summary plus sample rows ready for `csv_summary`.
+- **Cleaner in-app update banner:** up-to-date users now keep a clean top bar even when an active update notice is published for older versions; the update banner appears only when a newer release is actually available.
+
+### Included from v2.0.1
 
 - **Full multi-product store searches:** raised store and search tool result budgets up to 14,000 chars so WooCommerce, Shopify, Amazon, and eBay searches return complete 30+ item priced product lists instead of cutting off after the first few items.
 - **Smarter local-model tool calling & stall recovery:** added normalized `site:` domain parsing (handles quoted domains like `site:"example.com"`), native Harmony/Glimmer `to=<tool><|message|>{...}` tool-call execution with automatic control-token stripping, automatic recovery of collected priced results if a model stalls on a retry note, and strict per-chat `Enable Tools & MCP` enforcement.
@@ -48,7 +53,7 @@ Click **+ Bot** to create a specialist of your own. Give it a name, a role, an e
 
 Bots can do real work, not just chat:
 
-- **Web tools:** live web search, store search across Shopify, WooCommerce, Amazon, and eBay, and web page fetch, plus a built-in browser for pages that need JavaScript. One-click browser setup installs or repairs the browser engine without a terminal.
+- **Web tools:** live web search, store search across Shopify, WooCommerce, Amazon, and eBay, full-catalog store CSV export (`export_store_catalog`) for pulling 800 to 10,000+ products from WooCommerce or Shopify stores, and web page fetch, plus a built-in browser for pages that need JavaScript. One-click browser setup installs or repairs the browser engine without a terminal.
 - **File tools:** read local files and list folders, read and write workspace files, attach or drag and drop uploads (CSV, TXT, PDF, DOCX, XLSX and more), summarize CSVs, and create CSV or ZIP exports.
 - **Website builder:** builds pages with a clickable local preview and ZIP packaging.
 - **Local Knowledge Base:** index hundreds of PDFs, TXT, Markdown, CSV, JSON, and HTML files, or a whole folder, then search them with exact file and page citations.
@@ -109,9 +114,9 @@ Local Bot Studio needs **Python 3.10 or newer**. Download and unpack the ZIP, th
 2. In the Local Bot Studio folder, run `chmod +x install.sh start.sh`.
 3. Run `./install.sh`, then `./start.sh`. The app opens in your browser. Press `Ctrl+C` in the terminal to stop it.
 
-## Download v2.0.1
+## Download v2.0.2
 
-- **Direct ZIP:** [local-bot-studio-v2.0.1.zip](https://launchtavern.com/downloads/local-bot-studio-v2.0.1.zip) (MIT License)
+- **Direct ZIP:** [local-bot-studio-v2.0.2.zip](https://launchtavern.com/downloads/local-bot-studio-v2.0.2.zip) (MIT License)
 - **Official page:** [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/)
 - **Hugging Face Space:** [huggingface.co/spaces/launchtavern/local-bot-studio](https://huggingface.co/spaces/launchtavern/local-bot-studio)
 - **SourceForge:** [sourceforge.net/projects/local-bot-studio](https://sourceforge.net/projects/local-bot-studio/)
