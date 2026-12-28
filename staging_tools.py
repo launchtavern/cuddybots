@@ -629,8 +629,13 @@ def _parse_csv_number(val: str):
     s = (val or "").strip()
     if not s:
         return None
-    cleaned = re.sub(r"[^0-9.-]", "", s)
-    if not cleaned or cleaned in ("-", ".", "-."):
+    # Strip optional leading currency symbols, thousands commas, and trailing percent sign only.
+    cleaned = re.sub(r"^([+-]?)[\$\u20ac\u00a3\u00a5]\s*", r"\1", s)
+    cleaned = re.sub(r"^[\$\u20ac\u00a3\u00a5]\s*([+-]?)", r"\1", cleaned)
+    cleaned = cleaned.replace(",", "").strip()
+    if cleaned.endswith("%"):
+        cleaned = cleaned[:-1].strip()
+    if not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", cleaned):
         return None
     try:
         return float(cleaned)
@@ -848,6 +853,17 @@ def csv_query(
             "in stock": {"yes", "in_stock", "in stock", "true", "1"},
         }
 
+        # Direct numeric comparison support in filter_value: >=500, <=100, >50, <20, !=0, ==42, =42
+        num_filter_op = None
+        num_filter_target = None
+        if fval_clean:
+            op_m = re.match(r"^\s*(>=|<=|!=|==|>|<|=)\s*(.+?)\s*$", fval_clean)
+            if op_m:
+                cand_num = _parse_csv_number(op_m.group(2))
+                if cand_num is not None:
+                    num_filter_op = "==" if op_m.group(1) == "=" else op_m.group(1)
+                    num_filter_target = cand_num
+
         all_rows = []
         matched = []
         for r in reader:
@@ -857,7 +873,23 @@ def csv_query(
                 cell = str(row_dict.get(fcol) or "").strip()
                 cell_low = cell.lower()
                 if fval_clean:
-                    if fval_low in stock_synonyms:
+                    if num_filter_op is not None:
+                        cell_num = _parse_csv_number(cell)
+                        if cell_num is None:
+                            continue
+                        if num_filter_op == ">=" and not (cell_num >= num_filter_target):
+                            continue
+                        elif num_filter_op == "<=" and not (cell_num <= num_filter_target):
+                            continue
+                        elif num_filter_op == ">" and not (cell_num > num_filter_target):
+                            continue
+                        elif num_filter_op == "<" and not (cell_num < num_filter_target):
+                            continue
+                        elif num_filter_op == "!=" and not (cell_num != num_filter_target):
+                            continue
+                        elif num_filter_op == "==" and not (cell_num == num_filter_target):
+                            continue
+                    elif fval_low in stock_synonyms:
                         if cell_low not in stock_synonyms[fval_low]:
                             continue
                     elif cell_low != fval_low:
