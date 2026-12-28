@@ -1,19 +1,19 @@
-# Local Bot Studio v2.0.4 by Launch Tavern
+# Local Bot Studio v2.0.5 by Launch Tavern
 
 **Skip the blank chat box and control your local AI studio from your desk or your phone.** Local Bot Studio is a free, MIT open-source AI studio that runs on your own computer. It opens with **3 pre-made specialist bots** ready to work, a **built-in Bot Store**, a **custom bot builder**, **Mobile Control PWA with local QR code pairing**, a **1-click Ollama Model Downloader with live VRAM fit badges**, **real tools** for web search, files, and documents, **What Fits My GPU?** model picks, a **Side-by-Side Model Arena**, and **live GPU and CPU stats**. Your chats, files, and settings stay on your machine. No account, no cloud relay, and no subscription.
 
 Runs on **Windows**, **macOS (Apple Silicon and Intel)**, and **Linux**.
 
-[**Download the v2.0.4 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v2.0.4.zip) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
+[**Download the v2.0.5 ZIP**](https://launchtavern.com/downloads/local-bot-studio-v2.0.5.zip) | [Official page](https://launchtavern.com/local-bot-studio/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
 
 For the exact current ZIP size and SHA-256 checksum, see the [latest GitHub release](https://github.com/launchtavern/local-bot-studio/releases/latest) or [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/).
 
-## What is new in v2.0.4
+## What is new in v2.0.5
 
 - **New `csv_query` tool for large CSVs:** filter, sort (numeric-aware for prices and numbers), and inspect top-N rows with summary stats (including exact `$0.00` vs blank/missing price counts) on multi-thousand-row workspace CSVs, with automatic available-CSV hints if a filename is omitted.
-- **Compact-context tool streaming:** automatic compact tool schemas, tighter token budgeting, and smooth multi-chunk streamed tool-call assembly for 4096-context local servers.
+- **Smoother 4096-context tool calling:** automatic compact tool schemas, tighter token budgeting, and clean streamed tool-call argument assembly for 4096-context local servers.
 - **100% native tool schema parity & richer `audit_url`:** registered `audit_url`, `csv_query`, and every built-in tool in the native OpenAI tool schema with zero prompt/schema drift, added redirect-chain, OpenGraph, JSON-LD error, and bot-challenge interstitial detection to `audit_url` and `browser_open`.
-- **Smooth multi-bot concurrency:** SQLite WAL + 15s busy timeout + atomic chat JSON saves, a bounded local-model inference queue so 25+ simultaneous bot runs queue gracefully while UI/API routes stay instant, active-endpoint `/api/health` detection, and instant Stop/Cancel handling.
+- **Heavy multi-bot concurrency & responsiveness:** SQLite WAL + 15s busy timeout + atomic chat JSON saves, a bounded local-model inference queue so 25+ simultaneous bot runs queue gracefully while UI/API routes stay instant, active-endpoint `/api/health` detection, clean pre-first-token Stop/Cancel handling, and quiet client-disconnect handling.
 
 ### Included from v2.0.2
 
@@ -121,9 +121,9 @@ Local Bot Studio needs **Python 3.10 or newer**. Download and unpack the ZIP, th
 2. In the Local Bot Studio folder, run `chmod +x install.sh start.sh`.
 3. Run `./install.sh`, then `./start.sh`. The app opens in your browser. Press `Ctrl+C` in the terminal to stop it.
 
-## Download v2.0.4
+## Download v2.0.5
 
-- **Direct ZIP:** [local-bot-studio-v2.0.4.zip](https://launchtavern.com/downloads/local-bot-studio-v2.0.4.zip) (MIT License)
+- **Direct ZIP:** [local-bot-studio-v2.0.5.zip](https://launchtavern.com/downloads/local-bot-studio-v2.0.5.zip) (MIT License)
 - **Official page:** [launchtavern.com/local-bot-studio](https://launchtavern.com/local-bot-studio/)
 - **Hugging Face Space:** [huggingface.co/spaces/launchtavern/local-bot-studio](https://huggingface.co/spaces/launchtavern/local-bot-studio)
 - **SourceForge:** [sourceforge.net/projects/local-bot-studio](https://sourceforge.net/projects/local-bot-studio/)

@@ -3,6 +3,7 @@
 Local Bot Studio v1.5: Pure Python 3 stdlib backend.
 Serves the single-page UI + REST API + SSE streaming chat + safe local tools + routines + tasks.
 """
+import errno
 import html
 import json
 import mimetypes
@@ -39,7 +40,7 @@ import ollama_manager
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "2.0.4"
+APP_VERSION = "2.0.5"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
@@ -5589,9 +5590,25 @@ def build_system_prompt(conn, bot_row, tools_enabled: bool) -> str:
     return "\n\n".join(parts)
 
 
+def _normalize_openai_base_url(base_url: str, provider: str = "") -> str:
+    """Ensure Ollama base URLs like http://127.0.0.1:11434 append /v1 for OpenAI-compat endpoints."""
+    b = (base_url or "").strip().rstrip("/")
+    if not b:
+        return b
+    p = (provider or "").strip().lower()
+    try:
+        parsed = urllib.parse.urlparse(b)
+        path_clean = (parsed.path or "").rstrip("/")
+        if (p == "ollama" or parsed.port == 11434) and path_clean == "":
+            return b + "/v1"
+    except Exception:
+        pass
+    return b
+
+
 def test_model_connection(model_row) -> dict:
     provider = model_row["provider"]
-    base_url = model_row["base_url"].rstrip("/")
+    base_url = _normalize_openai_base_url(model_row["base_url"], provider)
     api_key = model_row["api_key"] or ""
     t0 = time.time()
 
@@ -5720,6 +5737,51 @@ def strip_thinking_controls(payload: dict) -> None:
         payload.pop(k, None)
 
 
+_non_tools_lock = threading.Lock()
+_non_tools_models = set()
+
+
+def is_known_non_tools_model(model_row) -> bool:
+    key = _thinking_cache_key(model_row)
+    if key is None:
+        return False
+    with _non_tools_lock:
+        return key in _non_tools_models
+
+
+def mark_non_tools_model(model_row) -> None:
+    key = _thinking_cache_key(model_row)
+    if key is None:
+        return
+    with _non_tools_lock:
+        _non_tools_models.add(key)
+
+
+def strip_tools_controls(payload: dict) -> None:
+    payload.pop("tools", None)
+    payload.pop("tool_choice", None)
+
+
+def is_tools_unsupported_error(status_code, body) -> bool:
+    """True when a local model/engine rejects the OpenAI tools parameter (e.g. Ollama gemma2/phi3 or llama-server without --jinja)."""
+    try:
+        code = int(status_code)
+    except Exception:
+        return False
+    if code not in (400, 422, 500):
+        return False
+    low = str(body or "").lower()
+    return (
+        ("does not support tools" in low)
+        or ("--jinja" in low)
+        or ("tool calling is not supported" in low)
+        or ("tools is not supported" in low)
+        or ("tool use is not supported" in low)
+        or ("function calling is not supported" in low)
+        or ("not support function calling" in low)
+    )
+
+
 def is_thinking_unsupported_error(status_code, body) -> bool:
     """True for HTTP 400/422 bodies saying the model does not support thinking or reasoning_effort."""
     try:
@@ -5763,7 +5825,7 @@ LOCAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "hostinger_list_staging", "description": "List Hostinger staging sites. Read-only.", "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {"name": "audit_url", "description": "Run a read-only SEO/AEO and WooCommerce audit on a public URL (status, redirects, title, meta, robots, canonical, H1/H2, JSON-LD, OpenGraph, images, issues).", "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "Public http(s) URL to audit."}}, "required": ["url"]}}},
     {"type": "function", "function": {"name": "csv_summary", "description": "Summarize a CSV in the workspace (row count, columns, numeric stats, sample rows).", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
-    {"type": "function", "function": {"name": "csv_query", "description": "Filter, sort, and return top-N rows + numeric stats from a workspace CSV (ideal for large catalogs, top-priced items, or out-of-stock filters).", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string", "description": "Workspace CSV path."}, "filter_column": {"type": "string"}, "filter_value": {"type": "string"}, "filter_contains": {"type": "string"}, "sort_by": {"type": "string"}, "sort_dir": {"type": "string", "enum": ["asc", "desc"]}, "limit": {"type": "integer"}, "columns": {"type": "array", "items": {"type": "string"}}}, "required": ["rel_path"]}}},
+    {"type": "function", "function": {"name": "csv_query", "description": "Filter, sort, and return top-N rows + numeric stats from a workspace CSV (ideal for large catalogs, top-priced items, numeric ranges like >=500, or out-of-stock filters).", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string", "description": "Workspace CSV path."}, "filter_column": {"type": "string"}, "filter_value": {"type": "string", "description": "Exact match (e.g. 'Yes', 'out_of_stock') or numeric comparison (e.g. '>=500', '<=100', '>50', '<20', '!=0', '==42')."}, "filter_contains": {"type": "string"}, "sort_by": {"type": "string"}, "sort_dir": {"type": "string", "enum": ["asc", "desc"]}, "limit": {"type": "integer"}, "columns": {"type": "array", "items": {"type": "string"}}}, "required": ["rel_path"]}}},
     {"type": "function", "function": {"name": "append_workspace_file", "description": "Append text to an existing file in the workspace.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "content": {"type": "string"}}, "required": ["rel_path", "content"]}}},
     {"type": "function", "function": {"name": "create_zip", "description": "Create a ZIP archive in the workspace from workspace files.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}, "source_paths": {"type": "array", "items": {"type": "string"}}}, "required": ["rel_path", "source_paths"]}}},
     {"type": "function", "function": {"name": "copy_to_desktop", "description": "Copy a workspace file to the user's Desktop.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
@@ -5896,7 +5958,13 @@ def _new_chat_stream_state() -> dict:
 def _register_chat_stream(chat_id: str) -> dict:
     st = _new_chat_stream_state()
     with _ACTIVE_CHAT_STREAMS_LOCK:
+        old_st = _ACTIVE_CHAT_STREAMS.get(chat_id)
         _ACTIVE_CHAT_STREAMS[chat_id] = st
+    if old_st is not None:
+        old_st["cancel_event"].set()
+        with old_st["lock"]:
+            old_resp = old_st.get("upstream_resp")
+        _close_upstream_resp(old_resp)
     return st
 
 
@@ -5949,7 +6017,7 @@ def _watch_client_disconnect(conn_sock, st: dict, stop_evt: threading.Event) -> 
 
 def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=None, stream_state=None, extra_tools=None, tools_enabled: bool = True):
     provider = model_row["provider"]
-    base_url = model_row["base_url"].rstrip("/")
+    base_url = model_row["base_url"].rstrip("/") if provider == "anthropic" else _normalize_openai_base_url(model_row["base_url"], provider)
     api_key = model_row["api_key"] or ""
     model_id = model_row["model_id"]
 
@@ -6042,9 +6110,17 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         return
 
     url = f"{base_url}/chat/completions"
-    messages = [{"role": "system", "content": system_prompt}] + [
-        {"role": m["role"], "content": m["content"]} for m in history_msgs if m["role"] in ("user", "assistant")
-    ]
+    coalesced = []
+    for m in history_msgs:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = m.get("content") or ""
+        if role == "user" and coalesced and coalesced[-1]["role"] == "user":
+            coalesced[-1]["content"] = (coalesced[-1]["content"] + "\n\n" + content).strip()
+        else:
+            coalesced.append({"role": role, "content": content})
+    messages = [{"role": "system", "content": system_prompt}] + coalesced
     payload = {
         "model": model_id,
         "messages": messages,
@@ -6056,7 +6132,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         is_local = bool(model_row["is_local"])
     except Exception:
         is_local = False
-    if tools_enabled:
+    if tools_enabled and not (is_local and is_known_non_tools_model(model_row)):
         all_tools = list(LOCAL_TOOL_SCHEMAS) + list(extra_tools or [])
         if all_tools:
             payload["tools"] = all_tools
@@ -6070,29 +6146,29 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         return _open_upstream(req, timeout=180)
 
     def _open_chat_with_thinking_fallback():
-        """Open the chat request; if a local server rejects thinking controls, retry once without them."""
-        try:
-            return _open_chat_request()
-        except urllib.error.HTTPError as he:
-            err_body = ""
-            try:
-                err_body = he.read(2000).decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            had_thinking = any(k in payload for k in _THINKING_KEYS)
-            if not (is_local and had_thinking and is_thinking_unsupported_error(he.code, err_body)):
-                he._lbs_err_body = err_body
-                raise
-            mark_non_thinking_model(model_row)
-            strip_thinking_controls(payload)
+        """Open the chat request; if a local server rejects thinking or tools params, strip them and retry."""
+        for _attempt in range(3):
             try:
                 return _open_chat_request()
-            except urllib.error.HTTPError as he2:
+            except urllib.error.HTTPError as he:
+                err_body = ""
                 try:
-                    he2._lbs_err_body = he2.read(2000).decode("utf-8", errors="replace")
+                    err_body = he.read(2000).decode("utf-8", errors="replace")
                 except Exception:
-                    he2._lbs_err_body = ""
+                    pass
+                had_thinking = any(k in payload for k in _THINKING_KEYS)
+                had_tools = ("tools" in payload) or ("tool_choice" in payload)
+                if is_local and had_thinking and is_thinking_unsupported_error(he.code, err_body):
+                    mark_non_thinking_model(model_row)
+                    strip_thinking_controls(payload)
+                    continue
+                if is_local and had_tools and is_tools_unsupported_error(he.code, err_body):
+                    mark_non_tools_model(model_row)
+                    strip_tools_controls(payload)
+                    continue
+                he._lbs_err_body = err_body
                 raise
+        return _open_chat_request()
 
     def _acquire_local_slot():
         global _LOCAL_INFERENCE_ACTIVE, _LOCAL_INFERENCE_WAITING
@@ -6148,9 +6224,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                             msg = ch.get("message") or {}
                             if native_calls is not None:
                                 for tc in msg.get("tool_calls") or []:
-                                    if isinstance(tc, dict):
-                                        fn = tc.get("function") or {}
-                                        native_calls.append({"_idx": len(native_calls), "name": fn.get("name") or "", "arguments": fn.get("arguments") or ""})
+                                    _accumulate_tool_call_delta(native_calls, tc)
                             if stream_state is not None and _reasoning_piece(msg):
                                 stream_state["reasoning"] = stream_state.get("reasoning", "") + _reasoning_piece(msg)
                             if msg.get("content"):
@@ -6180,21 +6254,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                         if native_calls is not None:
                             tcs = delta.get("tool_calls") or (choice0.get("message") or {}).get("tool_calls") or []
                             for tc in tcs:
-                                if not isinstance(tc, dict):
-                                    continue
-                                fn = tc.get("function") or {}
-                                idx = tc.get("index", len(native_calls))
-                                slot = None
-                                for c in native_calls:
-                                    if c.get("_idx") == idx:
-                                        slot = c
-                                if slot is None:
-                                    slot = {"_idx": idx, "name": "", "arguments": ""}
-                                    native_calls.append(slot)
-                                if fn.get("name"):
-                                    slot["name"] = fn.get("name")
-                                if fn.get("arguments"):
-                                    slot["arguments"] += fn.get("arguments")
+                                _accumulate_tool_call_delta(native_calls, tc)
                         rpiece = _reasoning_piece(delta) or _reasoning_piece(choice0.get("message") or {})
                         if stream_state is not None and rpiece:
                             stream_state["reasoning"] = stream_state.get("reasoning", "") + rpiece
@@ -6203,7 +6263,9 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                             for tc in (delta.get("tool_calls") or []):
                                 if isinstance(tc, dict):
                                     fn = tc.get("function") or {}
-                                    _note_hidden_piece(stream_state, (fn.get("name") or "") + (fn.get("arguments") or "") or " ")
+                                    _fn_args = fn.get("arguments")
+                                    _fn_args_s = _fn_args if isinstance(_fn_args, str) else (json.dumps(_fn_args) if _fn_args is not None else "")
+                                    _note_hidden_piece(stream_state, str(fn.get("name") or "") + _fn_args_s or " ")
                         txt = delta.get("content")
                         if txt:
                             yield txt
@@ -7236,36 +7298,42 @@ def call_llm_sync(model_row, system_prompt: str, prompt_text: str) -> str:
 
 # ---------------- Routine Scheduler ----------------
 
-def run_routine_now(routine_id: str) -> dict:
-    conn = db.get_conn()
-    r = conn.execute("SELECT * FROM routines WHERE id = ?", (routine_id,)).fetchone()
-    if not r:
-        conn.close()
-        return {"ok": False, "error": "Routine not found"}
-    bot = conn.execute("SELECT * FROM bots WHERE id = ?", (r["bot_id"],)).fetchone()
-    model_id = r["model_id"] or (bot["default_model_id"] if bot else "local-llama")
-    model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
-    if not bot or not model:
-        conn.close()
-        return {"ok": False, "error": "Routine bot or model not found"}
-
-    started = db.utc_now()
-    sys_prompt = build_system_prompt(conn, bot, tools_enabled=False)
-    conn.close()
-    with _activity_lock:
-        _active_routines[routine_id] = {"bot_id": bot["id"], "name": r["name"], "started_at": started}
-    set_activity(bot["id"], "thinking", f"Running routine: {r['name']}", restart_timer=True)
-
+def run_routine_now(routine_id: str, _reserved: bool = False) -> dict:
+    if not _reserved:
+        with _activity_lock:
+            if routine_id in _active_routines:
+                return {"ok": False, "error": "Routine is already running", "already_running": True}
+            _active_routines[routine_id] = {"bot_id": "", "name": "", "started_at": db.utc_now()}
     try:
-        output = call_llm_sync(model, sys_prompt, r["prompt"])
-        status = "ok"
-    except Exception as e:
-        output = f"Routine run failed: {e}"
-        status = "error"
+        conn = db.get_conn()
+        try:
+            r = conn.execute("SELECT * FROM routines WHERE id = ?", (routine_id,)).fetchone()
+            if not r:
+                return {"ok": False, "error": "Routine not found"}
+            bot = conn.execute("SELECT * FROM bots WHERE id = ?", (r["bot_id"],)).fetchone()
+            model_id = r["model_id"] or (bot["default_model_id"] if bot else "local-llama")
+            model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            if not bot or not model:
+                return {"ok": False, "error": "Routine bot or model not found"}
+            started = db.utc_now()
+            sys_prompt = build_system_prompt(conn, bot, tools_enabled=False)
+        finally:
+            conn.close()
+        with _activity_lock:
+            _active_routines[routine_id] = {"bot_id": bot["id"], "name": r["name"], "started_at": started}
+        set_activity(bot["id"], "thinking", f"Running routine: {r['name']}", restart_timer=True)
+
+        try:
+            output = call_llm_sync(model, sys_prompt, r["prompt"])
+            status = "ok"
+        except Exception as e:
+            output = f"Routine run failed: {e}"
+            status = "error"
+    finally:
+        with _activity_lock:
+            _active_routines.pop(routine_id, None)
 
     finished = db.utc_now()
-    with _activity_lock:
-        _active_routines.pop(routine_id, None)
     set_activity(bot["id"], "idle" if status == "ok" else "error", "Idle" if status == "ok" else "Routine failed",
                  last_action=f"Routine {r['name']}: {status}")
     run_id = db.new_id("run")
@@ -7307,7 +7375,11 @@ def scheduler_loop():
                             if (now_utc - last_dt).total_seconds() > 120:
                                 due = True
                 if due:
-                    threading.Thread(target=run_routine_now, args=(r["id"],), daemon=True).start()
+                    with _activity_lock:
+                        if r["id"] in _active_routines:
+                            continue
+                        _active_routines[r["id"]] = {"bot_id": r["bot_id"], "name": r["name"], "started_at": db.utc_now()}
+                    threading.Thread(target=run_routine_now, args=(r["id"], True), daemon=True).start()
         except Exception:
             pass
         _scheduler_stop.wait(30)
@@ -7448,6 +7520,30 @@ def export_to_desktop(content, title, fmt):
     return {"ok": True, "filename": target.name, "path": str(target), "size_bytes": target.stat().st_size}, 200
 
 
+def _extract_multipart_filename(headers: str):
+    """Parse filename from Content-Disposition headers, supporting RFC 5987, semicolons, and quotes."""
+    cd_match = re.search(r"^Content-Disposition\s*:\s*(.+)$", headers or "", re.I | re.M)
+    cd = cd_match.group(1).strip() if cd_match else (headers or "")
+    # 1. RFC 5987 filename*=UTF-8''...
+    m_ext = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)", cd, re.I)
+    if m_ext:
+        val = m_ext.group(1).strip().strip('"')
+        return urllib.parse.unquote(val)
+    # 2. Quoted filename="..." (handles semicolons, escaped quotes, and literal quotes inside the value)
+    m_q = re.search(r'filename\s*=\s*"(.+)"(?:\s*;\s*[A-Za-z0-9_.-]+\s*=|\s*$)', cd, re.I)
+    if m_q:
+        raw = m_q.group(1)
+        return raw.replace('\\"', '"').replace("\\\\", "\\")
+    m_q_empty = re.search(r'filename\s*=\s*""', cd, re.I)
+    if m_q_empty:
+        return ""
+    # 3. Unquoted filename=...
+    m_u = re.search(r"filename\s*=\s*([^;\r\n]+)", cd, re.I)
+    if m_u:
+        return m_u.group(1).strip()
+    return None
+
+
 def parse_multipart_files(body: bytes, content_type: str) -> list:
     """Return [(filename, data)] for every file part in a multipart/form-data body."""
     m = re.search(r'boundary="?([^";]+)"?', content_type or "")
@@ -7466,11 +7562,8 @@ def parse_multipart_files(body: bytes, content_type: str) -> list:
         if not sep:
             continue
         headers = head.decode("utf-8", errors="replace")
-        fm = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]*)"?', headers, re.I)
-        if fm and "filename" in headers.lower():
-            fname = fm.group(1)
-            if "filename*" in headers.lower():
-                fname = urllib.parse.unquote(fname)
+        fname = _extract_multipart_filename(headers)
+        if fname is not None:
             out.append((Path(fname).name, payload))
     return out
 
@@ -7492,11 +7585,8 @@ def parse_multipart_file(body: bytes, content_type: str):
         if not sep:
             continue
         headers = head.decode("utf-8", errors="replace")
-        fm = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]*)"?', headers, re.I)
-        if fm and "filename" in headers.lower():
-            fname = fm.group(1)
-            if "filename*" in headers.lower():
-                fname = urllib.parse.unquote(fname)
+        fname = _extract_multipart_filename(headers)
+        if fname is not None:
             return fname, payload
     return None, None
 
@@ -7519,6 +7609,9 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
+        has_conn_hdr = any(hk.lower() == "connection" for hk in (extra_headers or {}))
+        if getattr(self, "close_connection", False) and not has_conn_hdr:
+            self.send_header("Connection", "close")
         if extra_headers:
             for hk, hv in extra_headers.items():
                 self.send_header(hk, str(hv))
@@ -7527,8 +7620,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
     # ---------------- Host / Origin / Content-Type request guards ----------------
 
-    def _drain_request_body(self):
-        """Discard an unread request body before an early rejection so keep-alive stays in sync."""
+    def _drain_request_body(self, max_bytes: int = 2 * 1024 * 1024, chunk_timeout: float = 2.0):
+        """Discard an unread request body before an early rejection without hanging stalled clients."""
         if getattr(self, "_body_consumed", False):
             return
         self._body_consumed = True
@@ -7541,19 +7634,41 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return
         if length <= 0:
             return
-        if length > 2 * 1024 * 1024:
+        if length > max_bytes:
             self.close_connection = True
-        remaining = min(length, 2 * 1024 * 1024)
-        while remaining > 0:
-            chunk = self.rfile.read(min(65536, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
+        remaining = min(length, max_bytes)
+        orig_timeout = None
+        try:
+            orig_timeout = self.connection.gettimeout()
+            self.connection.settimeout(chunk_timeout)
+        except OSError:
+            pass
+        try:
+            while remaining > 0:
+                try:
+                    chunk = self.rfile.read(min(65536, remaining))
+                except (socket.timeout, TimeoutError, OSError):
+                    break
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(orig_timeout)
+            except OSError:
+                pass
 
     def _reject_guard(self, status: int, message: str):
-        self._drain_request_body()
+        if status == 413:
+            self._drain_request_body(max_bytes=64 * 1024 * 1024, chunk_timeout=2.0)
+        else:
+            self._drain_request_body()
         self.close_connection = True
-        return self.send_json({"ok": False, "error": message}, status)
+        self.send_json({"ok": False, "error": message}, status)
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
 
     @staticmethod
     def _split_host_port(value: str):
@@ -7593,21 +7708,40 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 hosts.add(bound)
         return hosts
 
+    def _is_tailscale_serve_allowed(self) -> bool:
+        return mobile_auth.is_mobile_enabled() and mobile_auth.get_mobile_network_mode() == "tailscale"
+
+    def _is_allowed_host(self, host: str) -> bool:
+        h = (host or "").strip().lower()
+        if not h:
+            return False
+        if h in self._allowed_request_hosts():
+            return True
+        if self._is_tailscale_serve_allowed() and h.endswith(".ts.net"):
+            if re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.ts\.net", h):
+                return True
+        return False
+
     def _host_port_ok(self, port: str) -> bool:
         if port == "":
             return True
         if not port.isdigit():
             return False
-        return int(port) in (int(PORT), 80)
+        p = int(port)
+        if p in (int(PORT), 80):
+            return True
+        if p == 443 and self._is_tailscale_serve_allowed():
+            return True
+        return False
 
     def _check_host_header(self) -> bool:
-        """DNS-rebinding guard: Host must be a loopback name, or a detected LAN/Tailscale IP when Mobile Control is ON."""
+        """DNS-rebinding guard: Host must be a loopback name, or a detected LAN/Tailscale IP or *.ts.net when Mobile Control is ON."""
         raw_hosts = self.headers.get_all("Host") if hasattr(self.headers, "get_all") else [self.headers.get("Host")]
         raw_hosts = [h for h in (raw_hosts or []) if h is not None]
         if len(raw_hosts) != 1:
             return False
         host, port = self._split_host_port(raw_hosts[0])
-        if not host or host not in self._allowed_request_hosts():
+        if not self._is_allowed_host(host):
             return False
         return self._host_port_ok(port)
 
@@ -7632,7 +7766,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         if parsed.scheme not in ("http", "https") or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
             return False
         host = (parsed.hostname or "").lower()
-        if not host or host not in self._allowed_request_hosts():
+        if not self._is_allowed_host(host):
             return False
         try:
             oport = parsed.port
@@ -7640,7 +7774,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return False
         if oport is None:
             return True
-        return int(oport) in (int(PORT), 80)
+        return self._host_port_ok(str(oport))
 
     @staticmethod
     def _is_upload_route(path: str) -> bool:
@@ -7674,12 +7808,31 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             if method in ("POST", "PUT") and path.startswith("/api/") and not self._check_json_content_type(path):
                 self._reject_guard(415, "Unsupported Media Type: send Content-Type: application/json.")
                 return True
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                self._reject_guard(411, "Length Required: chunked transfer encoding is not supported; send Content-Length.")
+                return True
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is not None and str(raw_cl).strip() != "":
+                try:
+                    cl_val = int(str(raw_cl).strip())
+                except ValueError:
+                    self._reject_guard(400, "Bad Request: invalid Content-Length header.")
+                    return True
+                if cl_val < 0:
+                    self._reject_guard(400, "Bad Request: invalid Content-Length header.")
+                    return True
+                if not self._is_upload_route(path) and cl_val > 10 * 1024 * 1024:
+                    self._reject_guard(413, "Payload Too Large: JSON body exceeds 10 MB limit.")
+                    return True
         return False
 
     def _require_localhost_admin(self, auth) -> bool:
         """Mobile Control admin actions and pairing secrets are localhost-only. Returns True if rejected."""
         if auth and auth.get("is_localhost"):
             return False
+        self._drain_request_body()
+        self.close_connection = True
         self.send_json(
             {
                 "ok": False,
@@ -7694,6 +7847,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         remote_ip = self.client_address[0] if self.client_address else "127.0.0.1"
         auth = mobile_auth.check_request_auth(remote_ip, self.headers, path, method)
         if not auth["allowed"]:
+            self._drain_request_body()
+            self.close_connection = True
             self.send_json(
                 {
                     "ok": False,
@@ -7706,9 +7861,24 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         return auth
 
     def read_json(self) -> dict:
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in te:
+            self.close_connection = True
+            raise ValueError("Chunked transfer encoding is not supported")
+        raw_cl = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_cl)
+        except ValueError:
+            self.close_connection = True
+            raise ValueError("Invalid Content-Length header")
+        if length < 0:
+            self.close_connection = True
+            raise ValueError("Invalid Content-Length header")
+        if length > 10 * 1024 * 1024:
+            self.close_connection = True
+            raise ValueError("JSON payload exceeds 10 MB limit")
         self._body_consumed = True
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0:
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
@@ -7722,7 +7892,15 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         if length <= 0:
             return self.send_json({"ok": False, "error": "Empty upload."}, 400)
         if length > UPLOAD_MAX_BYTES + 64 * 1024:
-            return self.send_json({"ok": False, "error": "File is larger than the 15 MB limit."}, 413)
+            self._body_consumed = False
+            self._drain_request_body(max_bytes=64 * 1024 * 1024, chunk_timeout=2.0)
+            self.close_connection = True
+            self.send_json({"ok": False, "error": "File is larger than the 15 MB limit."}, 413)
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
         body = self.rfile.read(length)
         ctype = self.headers.get("Content-Type", "") or ""
         if ctype.lower().startswith("multipart/form-data"):
@@ -7744,7 +7922,15 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         if length <= 0:
             return self.send_json({"ok": False, "error": "Empty upload."}, 400)
         if length > 300 * 1024 * 1024:
-            return self.send_json({"ok": False, "error": "Upload is larger than the 300 MB limit."}, 413)
+            self._body_consumed = False
+            self._drain_request_body(max_bytes=64 * 1024 * 1024, chunk_timeout=2.0)
+            self.close_connection = True
+            self.send_json({"ok": False, "error": "Upload is larger than the 300 MB limit."}, 413)
+            try:
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
         body = self.rfile.read(length)
         ctype = self.headers.get("Content-Type", "") or ""
         items = []
@@ -7788,6 +7974,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 return self.send_error(403, err)
             self.send_response(302)
             self.send_header("Location", f"/preview/{slug}/")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         m = re.match(r"^/preview/([^/]+)/(.*)$", req_path)
@@ -7892,11 +8079,14 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     return self.send_json({"ok": False, "error": "File not found"}, 404)
                 raw = target.read_bytes()
                 ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                safe_ascii_name = re.sub(r'[\r\n"\\]', "_", target.name)
+                utf8_name = urllib.parse.quote(target.name, safe="")
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_ascii_name}"; filename*=UTF-8\'\'{utf8_name}')
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(raw)
                 return
@@ -8553,7 +8743,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
             m = re.match(r"^/api/models/([^/]+)/test$", path)
             if m:
-                row = conn.execute("SELECT * FROM models WHERE id = ?", (m.group(1),)).fetchone()
+                row = conn.execute("SELECT * FROM models WHERE id = ?", (urllib.parse.unquote(m.group(1)),)).fetchone()
                 if not row:
                     return self.send_json({"error": "Model not found"}, 404)
                 return self.send_json(test_model_connection(row))
@@ -8650,13 +8840,26 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 if not row:
                     return self.send_json({"error": "Approval not found"}, 404)
                 if row["status"] != "pending":
-                    return self.send_json({"error": f"Approval already {row['status']}", "approval": dict(row)}, 400)
+                    return self.send_json({"error": f"Approval already {row['status']}", "approval": dict(row)}, 409)
                 if action == "deny":
-                    conn.execute("UPDATE tool_approvals SET status = 'denied', result_text = 'Denied by user.', resolved_at = ? WHERE id = ?", (now, aid))
+                    cur = conn.execute(
+                        "UPDATE tool_approvals SET status = 'denied', result_text = 'Denied by user.', resolved_at = ? WHERE id = ? AND status = 'pending'",
+                        (now, aid),
+                    )
                     conn.commit()
+                    if cur.rowcount != 1:
+                        return self.send_json({"error": "Approval already handled"}, 409)
                     write_audit_log("approval_denied", tool=row["tool_name"], status="denied", detail=f"Approval {aid} denied by user", chat_id=row["chat_id"], bot_id=row["bot_id"])
                     updated = conn.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone()
                     return self.send_json({"approval": dict(updated)})
+                # Atomically claim this pending approval so concurrent Approve clicks cannot double-execute.
+                cur = conn.execute(
+                    "UPDATE tool_approvals SET status = 'running' WHERE id = ? AND status = 'pending'",
+                    (aid,),
+                )
+                conn.commit()
+                if cur.rowcount != 1:
+                    return self.send_json({"error": "Approval already handled"}, 409)
                 args = json.loads(row["args_json"])
                 ok, result_text = execute_approved_tool(row["tool_name"], args)
                 new_status = "approved" if ok else "failed"
@@ -8675,6 +8878,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         (msg_id, row["chat_id"], row["bot_id"], note, now),
                     )
                 conn.commit()
+                if row["chat_id"]:
+                    db.sync_chat_json(conn, row["chat_id"])
                 updated = conn.execute("SELECT * FROM tool_approvals WHERE id = ?", (aid,)).fetchone()
                 return self.send_json({"approval": dict(updated)})
 
@@ -8697,7 +8902,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             if m:
                 conn.close()
                 result = run_routine_now(m.group(1))
-                return self.send_json(result, 200 if "error" not in result else 404)
+                code = 200 if "error" not in result else (409 if result.get("already_running") else 404)
+                return self.send_json(result, code)
 
             if path == "/api/tasks":
                 title = (body.get("title") or "").strip()
@@ -9318,6 +9524,11 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
         if not model:
             model = conn.execute("SELECT * FROM models WHERE id = 'local-llama'").fetchone()
+        if not model:
+            model = conn.execute("SELECT * FROM models ORDER BY is_local DESC, id ASC LIMIT 1").fetchone()
+        if not model:
+            conn.close()
+            return self.send_json({"error": "No models configured. Add a model in Settings first."}, 400)
         if model and not explicit_model_id and model["id"] == "local-llama":
             if _probe_openai_local_endpoint(model["base_url"] or "", timeout=0.35) is None:
                 for cand in conn.execute("SELECT * FROM models WHERE is_local = 1 AND id != 'local-llama' ORDER BY id ASC").fetchall():
@@ -9430,6 +9641,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             tools_ran = 0
             final_text = ""
             chunks = []
+            last_tool_sig = None
+            dup_tool_streak = 0
             while True:
                 if cancel_state["cancel_event"].is_set():
                     break
@@ -9490,7 +9703,10 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         ]
                         self.send_sse("tool_status", {"tool": "nudge", "status": "running", "detail": "Asking the bot to actually fetch the page..."})
                         continue
+                    wrote_workspace = any(n in ("write_workspace_file", "append_workspace_file", "create_csv", "create_zip") for n in tool_names_ran)
+                    explicit_read_ask = bool(re.search(r"\b(?:read|inspect|open|show|summarize|parse|check)\b", user_text or "", re.I))
                     if (not nudged and steps < 4 and local_file_turn and tools_enabled
+                            and not (wrote_workspace and not explicit_read_ask)
                             and not already_answered
                             and (stall_promise or not (visible or "").strip())):
                         nudged = True
@@ -9551,6 +9767,35 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
                 if visible:
                     transcript.append(visible)
+
+                # Early duplicate tool-call breaker: if the model repeats the exact same (tool, args)
+                # 3 times in a row, stop burning tool steps and force a concise no-tools final answer.
+                call_sig = json.dumps([(c.get("tool"), c.get("args") or {}) for c in calls], sort_keys=True, default=str)
+                if call_sig == last_tool_sig:
+                    dup_tool_streak += 1
+                else:
+                    last_tool_sig = call_sig
+                    dup_tool_streak = 1
+                if dup_tool_streak >= 3:
+                    work_hist = work_hist + [
+                        {"role": "assistant", "content": reply or "(repeated tool call)"},
+                        {"role": "user", "content": "You already ran that exact tool call and received its result above. Do not call any more tools; give the user a clear, concise final answer now."},
+                    ]
+                    native = []
+                    chunks = []
+                    set_activity(bot_id, "thinking", "Writing the final answer...", chat_id=chat_id)
+                    self.send_sse("status", {"status": "thinking", "detail": "Writing the final answer..."})
+                    synth_state = _new_gen_state()
+                    for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=synth_state, extra_tools=[], tools_enabled=False):
+                        if cancel_state["cancel_event"].is_set():
+                            break
+                        chunks.append(delta)
+                        self.send_sse("delta", {"text": delta})
+                    gen_summary = summarize_generation(synth_state, chr(10).join(m.get("content") or "" for m in work_hist))
+                    record_generation(gen_summary, is_local=model_is_local)
+                    self.send_sse("stats", get_usage_stats_with_last(gen_summary))
+                    final_text = strip_tool_markup("".join(chunks).strip(), extra_known=mcp_known_names)
+                    break
 
                 # Execute calls (usually one per step). Stop at MAX_TOOL_STEPS (8) tool steps.
                 pending_results = []
@@ -9877,7 +10122,15 @@ def main():
     sched.start()
     class QuietThreadingHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
-        allow_reuse_address = True
+        allow_reuse_address = (os.name != "nt")
+
+        def server_bind(self):
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
+            super().server_bind()
 
         def handle_error(self, request, client_address):
             exc = sys.exc_info()[1]
@@ -9887,7 +10140,24 @@ def main():
                 return
             super().handle_error(request, client_address)
 
-    httpd = QuietThreadingHTTPServer((ACTIVE_BIND_HOST, PORT), BotStudioHandler)
+    try:
+        httpd = QuietThreadingHTTPServer((ACTIVE_BIND_HOST, PORT), BotStudioHandler)
+    except OSError as exc:
+        _scheduler_stop.set()
+        in_use = (exc.errno == errno.EADDRINUSE) or (getattr(exc, "winerror", None) in (10048, 10013))
+        if in_use:
+            msg = (
+                f"Local Bot Studio is already running on port {PORT} (or another app is using port {PORT}). "
+                f"Open http://127.0.0.1:{PORT} in your browser, or set BOT_STUDIO_PORT to another port."
+            )
+        else:
+            msg = f"Local Bot Studio could not bind to {ACTIVE_BIND_HOST}:{PORT}: {exc}"
+        if sys.stderr is not None:
+            try:
+                print(msg, file=sys.stderr, flush=True)
+            except Exception:
+                pass
+        sys.exit(1)
     # pythonw.exe (hidden launch) has no stdout, so guard the startup message.
     if sys.stdout is not None:
         try:

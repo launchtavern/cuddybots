@@ -7,15 +7,13 @@ if [ ! -x ".venv/bin/python" ]; then
   bash ./install.sh || true
 fi
 
-# Make sure the PDF reader is present in an older .venv created before pypdf was included.
+# Make sure the PDF reader is present in an older .venv created before pypdf was included (short timeout for offline PCs).
 if [ -x ".venv/bin/python" ] && ! ".venv/bin/python" -c 'import pypdf' >/dev/null 2>&1; then
-  ".venv/bin/python" -m pip install -r requirements.txt >/dev/null 2>&1 || true
+  ".venv/bin/python" -m pip install --retries 1 --timeout 3 -r requirements.txt >/dev/null 2>&1 || true
 fi
 
 if [ -x ".venv/bin/python" ]; then
-  # shellcheck disable=SC1091
-  source ".venv/bin/activate"
-  PY="python"
+  PY=".venv/bin/python"
 else
   echo " Setup did not finish. Trying the system python3 instead."
   PY="python3"
@@ -25,15 +23,28 @@ export BOT_STUDIO_PORT="${BOT_STUDIO_PORT:-8765}"
 URL="http://127.0.0.1:${BOT_STUDIO_PORT}"
 
 echo " Starting Local Bot Studio on ${URL}"
+"$PY" server.py &
+SERVER_PID=$!
+
 (
+  READY=0
   for _ in $(seq 1 40); do
-    if curl -s -o /dev/null "${URL}/api/health" 2>/dev/null; then break; fi
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      exit 0
+    fi
+    if curl -sf "${URL}/api/health" 2>/dev/null | grep -q '"version"'; then
+      READY=1
+      break
+    fi
     sleep 0.25
   done
-  case "$(uname -s)" in
-    Darwin) open "${URL}" >/dev/null 2>&1 || true ;;
-    *) if command -v xdg-open >/dev/null 2>&1; then xdg-open "${URL}" >/dev/null 2>&1 || true; fi ;;
-  esac
+  if [ "$READY" = "1" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    case "$(uname -s)" in
+      Darwin) open "${URL}" >/dev/null 2>&1 || true ;;
+      *) if command -v xdg-open >/dev/null 2>&1; then xdg-open "${URL}" >/dev/null 2>&1 || true; fi ;;
+    esac
+  fi
 ) &
 
-"$PY" server.py
+trap 'kill "$SERVER_PID" 2>/dev/null || true' INT TERM
+wait "$SERVER_PID"

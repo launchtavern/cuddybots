@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableDelayedExpansion
+setlocal
 cd /d "%~dp0"
 title Local Bot Studio - Install
 
@@ -60,6 +60,9 @@ if not exist ".venv\Scripts\python.exe" (
 echo  Installing requirements...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>nul
 ".venv\Scripts\python.exe" -m pip install -r "requirements.txt"
+if errorlevel 1 (
+  echo  Warning: pip install returned an error. Retrying core dependencies...
+)
 ".venv\Scripts\python.exe" -c "import pypdf" >nul 2>nul
 if errorlevel 1 (
   echo  Retrying the PDF reader install...
