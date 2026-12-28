@@ -39,7 +39,7 @@ import ollama_manager
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
@@ -2039,8 +2039,18 @@ def recovery_search_query(user_text: str) -> str:
 
 
 def looks_like_stall(text: str) -> bool:
-    t = text or ""
-    return bool(STALL_RE.search(t)) or bool(re.search(r"\b(?:pulling|fetching|checking)\b", t, re.I))
+    t = (text or "").strip()
+    if not t:
+        return True
+    if STALL_RE.search(t):
+        return True
+    if re.search(r"\b(?:pulling|fetching|checking)\b", t, re.I):
+        return True
+    if re.search(r"\btry(?:ing)?\s+(?:a\s+)?(?:broader|another|different|wider|second|third|new)\s+(?:query|search|lookup)\b", t, re.I):
+        return True
+    if re.search(r"\b(?:came up|returned)\s+empty\b", t, re.I):
+        return True
+    return False
 
 
 def answer_has_real_data(text: str) -> bool:
@@ -2048,26 +2058,67 @@ def answer_has_real_data(text: str) -> bool:
     return bool(re.search(r"\$\s*\d", text or ""))
 
 
-def format_tool_data(outputs, limit: int = 3500) -> str:
+def _is_store_product_listing(text: str) -> bool:
+    t = text or ""
+    if t.startswith(("Store product search on ", "Multi-site comparison for:", "Shopify ", "Amazon ", "eBay ")):
+        return True
+    priced_lines = sum(1 for ln in t.splitlines()[:120] if "$" in ln)
+    return priced_lines >= 4
+
+
+def _tool_output_limit(tool_name: str, text: str) -> int:
+    tname = (tool_name or "").lower()
+    if tname == "web_search" or _is_store_product_listing(text):
+        return 14000
+    if tname == "audit_url":
+        return 8000
+    if tname in ("web_fetch", "browser_open"):
+        return 6000
+    return 4500
+
+
+def _compact_product_line(line: str) -> str:
+    """Keep Name | Price | Stock | URL while trimming verbose category/regular-price suffixes."""
+    parts = [p.strip() for p in line.split(" | ") if p.strip()]
+    if len(parts) <= 3:
+        return line
+    kept = [parts[0]]
+    for p in parts[1:]:
+        pl = p.lower()
+        if pl.startswith(("price ", "range ", "$", "in stock", "out of stock", "http://", "https://")):
+            kept.append(p)
+    return " | ".join(kept)
+
+
+def format_tool_data(outputs, limit: int = 14000) -> str:
     outputs = [unfence_for_display(o) for o in outputs]
     blob = "\n\n".join(o for o in outputs if o and not str(o).startswith("Error")).strip()
     if not blob:
         blob = "\n\n".join(o for o in outputs if o).strip()
     if len(blob) > limit:
-        blob = blob[:limit] + "\n... [truncated]"
+        blob = compact_tool_output(blob, limit=limit, tool_name="web_search")
     return "Here is the live data returned by the tools:\n\n" + blob
 
 
-def compact_tool_output(text: str, limit: int = 1100) -> str:
+def compact_tool_output(text: str, limit: int = None, tool_name: str = "") -> str:
     text = text or ""
+    if limit is None:
+        limit = _tool_output_limit(tool_name, text)
     if len(text) <= limit:
         return text
     lines = text.splitlines()
+    if _is_store_product_listing(text):
+        # First try compacting verbose product suffixes (category/SKU/regular) so all priced items fit.
+        compact_lines = [(_compact_product_line(ln) if ("$" in ln and " | " in ln) else ln) for ln in lines]
+        joined = "\n".join(compact_lines)
+        if len(joined) <= limit:
+            return joined
+        lines = compact_lines
     keep = []
     rest = []
-    for line in lines:
+    for idx, line in enumerate(lines):
         low = line.lower()
-        if ("$" in line) or ("price" in low) or ("sku" in low) or low.startswith("title:") or low.startswith("url:"):
+        if idx == 0 or ("$" in line) or ("price" in low) or ("sku" in low) or low.startswith(("title:", "url:", "=== ", "store product search", "json list with", "search results for:", "direct ")):
             keep.append(line)
         else:
             rest.append(line)
@@ -3314,7 +3365,7 @@ def _store_products(domain: str, terms: str):
     url = f"https://{domain}/wp-json/wc/store/v1/products?search={urllib.parse.quote(wc_terms)}&per_page=100"
     items = []
     for pg in (1, 2):
-        fu, ct, text, err = _http_get_public(url + f"&page={pg}", timeout=25)
+        fu, ct, text, err = _http_get_public(url + f"&page={pg}", timeout=35)
         if err:
             return items if items else None
         try:
@@ -3810,12 +3861,23 @@ def web_search(query: str, max_results: int = 8) -> str:
     multi = _web_search_multi_domain(query, max_results=max_results)
     if multi is not None:
         return multi
-    site_m = re.search(r"site:([^\s]+)", query, re.I)
+    def _clean_site_dom(raw_d: str) -> str:
+        d = (raw_d or "").strip()
+        d = d.strip("\"'\u201c\u201d\u2018\u2019`()[]{}<>,;:")
+        d = re.sub(r"^https?://", "", d, flags=re.I)
+        d = d.split("/", 1)[0]
+        d = d.strip("\"'\u201c\u201d\u2018\u2019`()[]{}<>,;:.")
+        d = d.lower()
+        if d.startswith("www."):
+            d = d[4:]
+        return d
+
+    site_m = re.search(r"site:\s*[\"'\u201c\u201d\u2018\u2019`]*([^\s\"'\u201c\u201d\u2018\u2019`]+)", query, re.I)
     dom = ""
     terms = query
     if site_m:
-        dom = site_m.group(1).lower().strip("/").replace("www.", "")
-        terms = re.sub(r"site:[^\s]+", "", query, flags=re.I).strip()
+        dom = _clean_site_dom(site_m.group(1))
+        terms = re.sub(r"site:\s*[\"'\u201c\u201d\u2018\u2019`]*[^\s\"'\u201c\u201d\u2018\u2019`]+[\"'\u201c\u201d\u2018\u2019`]*", "", query, flags=re.I).strip()
     else:
         dom_m = re.search(r"(?<![@A-Za-z0-9_-])\b((?:www\.)?[a-z0-9-]+\.(?:com|net|org|io|co|shop|store))\b", _strip_emails(query), re.I)
         if dom_m:
@@ -3840,6 +3902,9 @@ def web_search(query: str, max_results: int = 8) -> str:
     if dom and dom not in _MARKETPLACE_DOMAINS and not page_seo_q:
         store = _store_api_search(dom, terms)
         if store:
+            if answer_has_real_data(store):
+                out = store + f"\n\nDirect {dom} lookup: {_site_lookup_link(dom, terms)}"
+                return out[:WEB_TEXT_LIMIT] + ("\n... [truncated]" if len(out) > WEB_TEXT_LIMIT else "")
             sections.append(store)
 
     # 2. If targeting a domain for SEO/page info/HTML building, fetch the page directly.
@@ -4128,10 +4193,10 @@ WEB_TOOLS_PROMPT = (
 )
 
 STALL_RE = re.compile(
-    r"(i(?:'| a|\u2019)?m (?:going to |about to |now )?(?:pull|fetch|check|look|grab|gather|retriev|head|go)"
-    r"|i(?:'| wi|\u2019)?ll (?:go |now )?(?:pull|fetch|check|look|grab|get|bring|retriev|head)"
-    r"|i will (?:go |now )?(?:pull|fetch|check|look|grab|get|bring)"
-    r"|let me (?:go |now )?(?:pull|fetch|check|look|grab|see)"
+    r"(i(?:'| a|\u2019)?m (?:going to |about to |now )?(?:pull|fetch|check|look|grab|gather|retriev|head|go|try|search)"
+    r"|i(?:'| wi|\u2019)?ll (?:go |now )?(?:pull|fetch|check|look|grab|get|bring|retriev|head|try|search|run)"
+    r"|i will (?:go |now )?(?:pull|fetch|check|look|grab|get|bring|try|search|run)"
+    r"|let me (?:go |now )?(?:pull|fetch|check|look|grab|see|try|search|run)"
     r"|get back to you|getting back to you|one moment|pulling (?:every|all|the)|fetching (?:the|all|every)"
     r"|hold on|stand by|give me a (?:moment|second|minute)"
     r"|^\s*(?:pulling|fetching|checking|looking up|searching|browsing|gathering)\b"
@@ -4323,8 +4388,48 @@ def _parse_args_obj(s: str) -> dict:
     return out
 
 
+def _extract_balanced_json(s: str) -> str:
+    """Extract the first balanced {...} JSON object from s, or return s stripped."""
+    s = (s or "").strip()
+    start = s.find("{")
+    if start == -1:
+        return s
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(s)):
+        ch = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[start:i + 1]
+    return s[start:]
+
+
+_HARMONY_TOOL_RE = re.compile(
+    r"(?:<\|start\|>\s*assistant\s*)?"
+    r"(?:<\|channel\|>\s*[a-zA-Z0-9_.-]+\s*)?"
+    r"\bto=(?:functions\.|tools\.)?([a-zA-Z0-9_-]+)"
+    r"(?:\s*<\|constrain\|>[^\s<]+)?"
+    r"\s*<\|message\|>\s*([\s\S]*?)(?:<\|(?:call|end|return|start)\|>|$)",
+    re.I,
+)
+
+
 def find_tool_calls(text: str, extra_known=None):
-    """Return list of {tool, args} found in model text (tag protocol, fenced JSON, or tool_call XML)."""
+    """Return list of {tool, args} found in model text (tag protocol, Harmony to=<tool><|message|>, fenced JSON, or tool_call XML)."""
     known = set(KNOWN_TOOLS)
     if extra_known:
         known.update(extra_known)
@@ -4335,6 +4440,14 @@ def find_tool_calls(text: str, extra_known=None):
         name = raw_name if raw_name in known else raw_name.lower()
         if name in known:
             calls.append({"tool": name, "args": _parse_args_obj(m.group(2))})
+    if calls:
+        return calls
+    for m in _HARMONY_TOOL_RE.finditer(text):
+        raw_name = m.group(1).strip()
+        name = raw_name if raw_name in known else raw_name.lower()
+        if name in known:
+            payload = _extract_balanced_json(m.group(2))
+            calls.append({"tool": name, "args": _parse_args_obj(payload)})
     if calls:
         return calls
     fence_re = re.escape(FENCE) + r"(?:tool|json)?\s*(\{[\s\S]*?\})\s*" + re.escape(FENCE)
@@ -4352,10 +4465,13 @@ def find_tool_calls(text: str, extra_known=None):
                 calls.append({"tool": name, "args": args if isinstance(args, dict) else {}})
     if calls:
         return calls
-    for m in re.finditer(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.S):
+    for m in re.finditer(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", text, re.S | re.I):
+        raw_blk = _extract_balanced_json(m.group(1))
         try:
-            obj = json.loads(m.group(1))
+            obj = json.loads(raw_blk)
         except Exception:
+            continue
+        if not isinstance(obj, dict):
             continue
         name = obj.get("name") or obj.get("tool")
         args = obj.get("arguments") if "arguments" in obj else obj.get("args")
@@ -4372,7 +4488,17 @@ def strip_tool_markup(text: str, extra_known=None) -> str:
         known.update(extra_known)
     text = text or ""
     text = re.sub(r"\[TOOL:\s*[a-zA-Z0-9_-]+\s*\].*?(?:\[/TOOL\]|$)", "", text, flags=re.S | re.I)
-    text = re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.S)
+    text = re.sub(r"<tool_call>[\s\S]*?(?:</tool_call>|$)", "", text, flags=re.S | re.I)
+    # Strip Harmony/Glimmer raw tool-call blocks (to=<tool><|message|>{...})
+    text = _HARMONY_TOOL_RE.sub("", text)
+    # If Harmony final channel is present, keep only the final channel content
+    if "<|channel|>final<|message|>" in text:
+        parts = text.split("<|channel|>final<|message|>")
+        text = parts[-1]
+    else:
+        text = re.sub(r"<\|channel\|>\s*(?:analysis|commentary)\s*<\|message\|>[\s\S]*?(?:<\|(?:end|start|return)\|>|$)", "", text, flags=re.I)
+    # Strip any leftover raw Harmony control tokens
+    text = re.sub(r"<\|(?:start|end|channel|message|call|return|constrain)\|>", "", text, flags=re.I)
     fence_re = re.escape(FENCE) + r"(?:tool|json)?\s*(\{[\s\S]*?\})\s*" + re.escape(FENCE)
 
     def _drop_fence(m):
@@ -4463,8 +4589,8 @@ def build_system_prompt(conn, bot_row, tools_enabled: bool) -> str:
     if bot_mems:
         parts.append(f"=== {bot_row['name'].upper()}'S PERSONAL MEMORY ===\n" + "\n".join(f"- {r['content']}" for r in bot_mems))
 
-    parts.append(WEB_TOOLS_PROMPT)
     if tools_enabled:
+        parts.append(WEB_TOOLS_PROMPT)
         parts.append(TOOLS_PROMPT_ADDON)
         mcp_map, _ = get_enabled_mcp_tools(conn)
         if mcp_map:
@@ -8135,12 +8261,15 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
                 visible = strip_tool_markup(reply, extra_known=mcp_known_names)
 
+                if not tools_enabled:
+                    calls = []
+
                 if not calls:
                     # Stall guard: the bot promised to go look something up but never called a tool.
-                    stall_promise = bool(STALL_RE.search(visible or "")) or bool(re.search(r"\b(?:pulling|fetching|checking)\b", visible or "", re.I))
+                    stall_promise = looks_like_stall(visible or "")
                     already_answered = bool(re.search(r"\$\s*\d", visible or ""))
                     local_file_turn = is_local_file_request(user_text, tool_names_ran)
-                    if (not nudged and steps < 4 and allow_web_fallback(user_text, tool_names_ran)
+                    if (tools_enabled and not nudged and steps < 4 and allow_web_fallback(user_text, tool_names_ran)
                             and not already_answered
                             and (stall_promise or not (visible or "").strip() or len(visible) < 700)
                             and tools_ran == 0):
@@ -8176,7 +8305,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         ]
                         self.send_sse("tool_status", {"tool": "nudge", "status": "running", "detail": "Asking the bot to actually read the local file..."})
                         continue
-                    if nudged and tools_ran == 0 and allow_web_fallback(user_text, tool_names_ran) and not already_answered:
+                    if tools_enabled and nudged and tools_ran == 0 and allow_web_fallback(user_text, tool_names_ran) and not already_answered:
                         rec_items = run_recovery_for_request(user_text)
                         combined_parts = []
                         for forced_name, forced_args, tool_out in rec_items:
@@ -8187,7 +8316,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                             tools_ran += 1
                             steps += 1
                             self.send_sse("tool_status", {"tool": forced_name, "status": "done", "detail": detail, "step": steps})
-                            combined_parts.append(fence_untrusted_data(forced_name, compact_tool_output(tool_out, 1800)))
+                            combined_parts.append(fence_untrusted_data(forced_name, compact_tool_output(tool_out, tool_name=forced_name)))
                         combined_out = "\n\n".join(combined_parts) if combined_parts else "No live data returned."
                         ran_label = ", ".join(x[0] for x in rec_items) if rec_items else "web_search"
                         work_hist = work_hist + [
@@ -8228,7 +8357,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         break
                     tname = call["tool"]
                     targs = call["args"] or {}
-                    if tname in AUTO_TOOLS_ALWAYS or (tools_enabled and tname in ("read_file", "list_dir")):
+                    if tools_enabled and (tname in AUTO_TOOLS_ALWAYS or tname in ("read_file", "list_dir")):
                         steps += 1
                         detail = tool_detail(tname, targs)
                         set_activity(bot_id, "tool", detail, chat_id=chat_id)
@@ -8242,7 +8371,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         tool_notes.append(f"{tname}: {detail}")
                         set_activity(bot_id, "thinking", f"Finished: {detail}", chat_id=chat_id,
                                      last_action=f"{detail} ({'ok' if ok else 'failed'})")
-                        pending_results.append(f"Result of {tname} ({detail}):\n" + fence_untrusted_data(tname, compact_tool_output(unfence_for_display(tool_out))))
+                        pending_results.append(f"Result of {tname} ({detail}):\n" + fence_untrusted_data(tname, compact_tool_output(unfence_for_display(tool_out), tool_name=tname)))
                     elif tname == "hostinger_upload_staging":
                         ok_v, info_or_err = staging_tools.validate_hostinger_upload_args(targs)
                         if not ok_v:
@@ -8307,7 +8436,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                             tool_notes.append(f"{tname}: {detail}")
                             set_activity(bot_id, "thinking", f"Finished: {detail}", chat_id=chat_id, last_action=f"{detail} ({'ok' if ok else 'failed'})")
                             write_audit_log("mcp_tool_call", tool=tname, status="ok" if ok else "error", detail=redact_secrets(tool_out)[:300], args=targs, chat_id=chat_id, bot_id=bot_id)
-                            pending_results.append(f"Result of {tname} ({detail}):\n" + fence_untrusted_data(tname, compact_tool_output(unfence_for_display(tool_out))))
+                            pending_results.append(f"Result of {tname} ({detail}):\n" + fence_untrusted_data(tname, compact_tool_output(unfence_for_display(tool_out), tool_name=tname)))
                         else:
                             aid = db.new_id("apr")
                             c2 = db.get_conn()
@@ -8384,7 +8513,11 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             # promise ("Pulling/Fetching/Checking... now.") without real data. A real,
             # complete model answer is never overwritten.
             stall_src = (final_text or assistant_text or "").strip()
-            if (not approval_obj and allow_web_fallback(user_text, tool_names_ran)
+            priced_outputs = [o for o in tool_outputs if answer_has_real_data(o)]
+            if (not approval_obj and priced_outputs and not answer_has_real_data(assistant_text)
+                    and (not stall_src or looks_like_stall(stall_src) or len(stall_src) < 450)):
+                assistant_text = format_tool_data(priced_outputs, 14000)
+            elif (tools_enabled and not approval_obj and allow_web_fallback(user_text, tool_names_ran)
                     and looks_like_stall(stall_src) and not answer_has_real_data(assistant_text)
                     and len(stall_src) < 700):
                 if not any(t in tool_names_ran for t in ("web_search", "web_fetch")):
@@ -8397,7 +8530,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                 if tool_outputs:
-                    assistant_text = format_tool_data(tool_outputs, 4500)
+                    priced_now = [o for o in tool_outputs if answer_has_real_data(o)]
+                    assistant_text = format_tool_data(priced_now or tool_outputs, 14000)
             if not assistant_text and approval_obj:
                 assistant_text = f"Waiting for your approval to run {approval_obj['tool_name']}."
             if not assistant_text:

@@ -1,4 +1,4 @@
-"""Local Bot Studio v2.0.0 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
+"""Local Bot Studio v2.0.1 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
 
 from __future__ import annotations
 

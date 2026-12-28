@@ -53,6 +53,15 @@ DEFAULT_MODELS = [
         "notes": "Default local model. Start llama.cpp's llama-server on port 8080 with any GGUF model, then chat."
     },
     {
+        "id": "local-strata",
+        "name": "Strata (Local)",
+        "provider": "openai_compat",
+        "base_url": "http://127.0.0.1:8090/v1",
+        "model_id": "local-model",
+        "is_local": 1,
+        "notes": "Strata local OpenAI-compatible server (http://127.0.0.1:8090/v1). Note: Strata does not auto-start on reboot, so start Strata before chatting."
+    },
+    {
         "id": "local-magnitude",
         "name": "Magnitude Local Server (http://127.0.0.1:10100/inference/v1)",
         "provider": "openai_compat",
