@@ -1048,7 +1048,10 @@ async function init() {
   };
   $("#chat-tools-toggle").onchange = async () => {
     if (!state.activeChatId) return;
-    await api("/api/chats/" + state.activeChatId, { method: "PUT", body: JSON.stringify({ tools_enabled: $("#chat-tools-toggle").checked }) });
+    const enabled = $("#chat-tools-toggle").checked;
+    const curChat = state.chats.find((c) => c.id === state.activeChatId);
+    if (curChat) curChat.tools_enabled = enabled ? 1 : 0;
+    await api("/api/chats/" + state.activeChatId, { method: "PUT", body: JSON.stringify({ tools_enabled: enabled }) });
   };
   $("#task-create-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -1558,7 +1561,14 @@ function hideToolMarkup(text) {
   let t = String(text || "");
   t = t.replace(/\[TOOL:\s*[a-z_]+\s*\][\s\S]*?\[\/TOOL\]/gi, "");
   t = t.replace(/\[TOOL:[\s\S]*$/i, "");
-  t = t.replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "");
+  t = t.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, "");
+  t = t.replace(/(?:<\|start\|>\s*assistant\s*)?(?:<\|channel\|>\s*[a-zA-Z0-9_.-]+\s*)?\bto=(?:functions\.|tools\.)?[a-zA-Z0-9_-]+(?:\s*<\|constrain\|>[^\s<]+)?\s*<\|message\|>[\s\S]*?(?:<\|(?:call|end|return|start)\|>|$)/gi, "");
+  if (t.includes("<|channel|>final<|message|>")) {
+    t = t.split("<|channel|>final<|message|>").pop();
+  } else {
+    t = t.replace(/<\|channel\|>\s*(?:analysis|commentary)\s*<\|message\|>[\s\S]*?(?:<\|(?:end|start|return)\|>|$)/gi, "");
+  }
+  t = t.replace(/<\|(?:start|end|channel|message|call|return|constrain)\|>/gi, "");
   const fence = String.fromCharCode(96, 96, 96);
   const re = new RegExp(fence + "(?:tool|json)?\\s*(\\{[\\s\\S]*?\\})\\s*" + fence, "g");
   t = t.replace(/\[TOOL:\s*mcp__[a-zA-Z0-9_-]+\s*\][\s\S]*?(?:\[\/TOOL\]|$)/gi, "");
@@ -3712,7 +3722,7 @@ function drawArenaCard(result) {
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v2.0.0  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.0.1  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 

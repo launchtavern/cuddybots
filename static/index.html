@@ -25,7 +25,7 @@
           <span class="brand-icon">⚡</span>
           <div>
             <div class="brand-title">Local Bot Studio</div>
-            <div class="brand-sub">by Launch Tavern · v2.0.0</div>
+            <div class="brand-sub">by Launch Tavern · v2.0.1</div>
           </div>
         </div>
         <button class="btn btn-sm btn-ghost" id="btn-new-bot" title="Create New Bot">+ Bot</button>
@@ -115,7 +115,7 @@
               <option value="xhigh">Thinking: Extra High</option>
             </select>
           </div>
-          <div class="local_srv-pill" id="local_srv-pill" title="Local model server status (llama-server or Magnitude)">
+          <div class="local_srv-pill" id="local_srv-pill" title="Local model server status (llama-server, Strata, or Magnitude)">
             <span class="status-dot offline" id="local_srv-dot"></span>
             <span id="local_srv-label">Checking...</span>
             <button class="btn btn-xs btn-secondary" id="btn-local_srv-toggle">Start</button>
@@ -152,7 +152,7 @@
           </div>
           <div class="toolbar-group">
             <label class="toggle-wrap" title="Allow bot to use local tools, browser tools, and connected MCP server tools">
-              <input type="checkbox" id="chat-tools-toggle" />
+              <input type="checkbox" id="chat-tools-toggle" checked />
               <span>Enable Tools &amp; MCP</span>
             </label>
           </div>
@@ -510,7 +510,7 @@
         <div class="panel-header">
           <div>
             <h2>Models &amp; Connections</h2>
-            <p class="muted">Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server, plus optional BYOK cloud keys.</p>
+            <p class="muted">Works with Ollama, LM Studio, llama.cpp, Strata (http://127.0.0.1:8090/v1, start manually after reboot), Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server, plus optional BYOK cloud keys.</p>
           </div>
           <div class="panel-actions"><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-ollama-models">📦 Ollama Models</button><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-gpu-rec">🎮 What Fits My GPU?</button><button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button></div>
         </div>
@@ -805,7 +805,7 @@
         <div class="gpu-rec-models-grid" id="gpu-rec-models"></div>
 
         <div class="gpu-rec-compat muted" id="gpu-rec-compat" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-          <span>Works with Ollama, LM Studio, llama.cpp, Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.</span>
+          <span>Works with Ollama, LM Studio, llama.cpp, Strata (start manually after reboot), Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.</span>
           <button type="button" class="btn btn-xs btn-primary" id="btn-gpu-rec-open-ollama">📦 Open 1-Click Ollama Downloader</button>
         </div>
       </div>

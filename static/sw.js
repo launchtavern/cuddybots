@@ -1,4 +1,4 @@
-/* Local Bot Studio v2.0.0 - Safe Network-First Service Worker (never caches /api/ or auth responses) */
+/* Local Bot Studio v2.0.1 - Safe Network-First Service Worker (never caches /api/ or auth responses) */
 const CACHE_NAME = "lbs-shell-v200";
 const SHELL_ASSETS = [
   "/",
