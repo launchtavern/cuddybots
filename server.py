@@ -39,7 +39,7 @@ import ollama_manager
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "2.0.3"
+APP_VERSION = "2.0.4"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
@@ -540,6 +540,28 @@ def check_local_srv_status() -> dict:
         "inference_queue": {"active": inf_active, "waiting": inf_waiting, "max_concurrent": _MAX_LOCAL_INFERENCE},
     }
 
+    def _clean_server_label(raw_label: str, ep_port: int, probed_models: list) -> str:
+        lbl = (raw_label or "").replace("\u2014", "-").replace("\u2013", "-").strip()
+        # Reject stale DB labels that reference a different port or a hardcoded PC prefix.
+        port_hits = re.findall(r":(\d{4,5})\b", lbl)
+        wrong_port = bool(port_hits) and str(ep_port) not in port_hits
+        stale_prefix = bool(re.match(r"^(?:5080|6900|titan|laptop|desktop)\s*[-:]", lbl, re.I))
+        if not lbl or lbl.lower() == "llama-server" or wrong_port or stale_prefix:
+            model_tag = ""
+            if probed_models:
+                m0 = str(probed_models[0]).strip()
+                m0 = m0.replace("\\", "/").split("/")[-1]
+                m0 = re.sub(r"\.gguf$", "", m0, flags=re.I)
+                m0 = m0.replace("\u2014", "-").replace("\u2013", "-").strip()
+                if m0:
+                    model_tag = m0[:48]
+            if not model_tag and active_label:
+                model_tag = str(active_label).replace("\u2014", "-").replace("\u2013", "-").strip()[:48]
+            return f"{model_tag or 'Local server'} (localhost:{ep_port})"
+        if f":{ep_port}" not in lbl:
+            lbl = f"{lbl} (localhost:{ep_port})"
+        return lbl
+
     for label, ep_url, ep_port in _get_configured_local_endpoints():
         probed = _probe_openai_local_endpoint(ep_url, timeout=0.8)
         if probed is not None:
@@ -548,7 +570,7 @@ def check_local_srv_status() -> dict:
                 "online": True,
                 "port": ep_port,
                 "base_url": ep_url,
-                "server_label": label,
+                "server_label": _clean_server_label(label, ep_port, models),
                 "latency_ms": lat_ms,
                 "models": models,
             })
@@ -2152,6 +2174,8 @@ def _tool_output_limit(tool_name: str, text: str) -> int:
         return 14000
     if tname == "audit_url":
         return 8000
+    if tname in ("csv_query", "csv_summary"):
+        return 7500
     if tname in ("web_fetch", "browser_open"):
         return 6000
     return 4500
@@ -2170,14 +2194,102 @@ def _compact_product_line(line: str) -> str:
     return " | ".join(kept)
 
 
+def _format_json_tool_summary(raw_text: str) -> str:
+    """Convert structured tool JSON (audit_url, csv_query, csv_summary, etc.) into readable Markdown prose."""
+    t = (raw_text or "").strip()
+    if not t.startswith("{"):
+        return t
+    try:
+        obj = json.loads(t)
+    except Exception:
+        return t
+    if not isinstance(obj, dict):
+        return t
+    # audit_url summary
+    if "url" in obj and ("http_status" in obj or "status" in obj or "json_ld_types" in obj or "h1" in obj or "robots" in obj):
+        lines = [f"### SEO Audit Summary: {obj.get('final_url') or obj.get('url')}"]
+        st = obj.get("http_status") or obj.get("status")
+        if st is not None:
+            lines.append(f"- **HTTP Status:** {st}")
+        if obj.get("title"):
+            lines.append(f"- **Title:** {obj.get('title')}")
+        if obj.get("meta_description"):
+            lines.append(f"- **Meta Description:** {obj.get('meta_description')}")
+        if obj.get("canonical"):
+            lines.append(f"- **Canonical:** {obj.get('canonical')}")
+        robots = obj.get("robots") or obj.get("meta_robots") or obj.get("x_robots_tag")
+        if robots:
+            lines.append(f"- **Robots:** {robots}")
+        h1_val = obj.get("h1") or obj.get("h1s")
+        if isinstance(h1_val, list):
+            h1_txt = "; ".join(str(x) for x in h1_val if x)
+        else:
+            h1_txt = str(h1_val or "")
+        if h1_txt:
+            lines.append(f"- **H1:** {h1_txt}")
+        jld = obj.get("json_ld_types")
+        if isinstance(jld, list):
+            lines.append(f"- **JSON-LD Types:** {', '.join(str(x) for x in jld) if jld else 'None'}")
+        if obj.get("og_title") or obj.get("open_graph"):
+            og = obj.get("open_graph") if isinstance(obj.get("open_graph"), dict) else {}
+            og_t = obj.get("og_title") or og.get("og:title") or og.get("title")
+            if og_t:
+                lines.append(f"- **Open Graph Title:** {og_t}")
+        if obj.get("word_count") is not None:
+            lines.append(f"- **Word Count:** {obj.get('word_count')}")
+        issues = obj.get("issues") or obj.get("warnings")
+        if isinstance(issues, list) and issues:
+            lines.append("- **Notes:** " + "; ".join(str(x) for x in issues[:6]))
+        return "\n".join(lines)
+    # csv_query / csv_summary
+    if "file" in obj and ("total_rows" in obj or "rows" in obj):
+        lines = [f"### CSV Summary: {obj.get('file')}"]
+        if obj.get("total_rows") is not None:
+            lines.append(f"- **Total Rows:** {obj.get('total_rows')}")
+        if obj.get("matched_rows") is not None:
+            lines.append(f"- **Matched Rows:** {obj.get('matched_rows')}")
+        ns = obj.get("numeric_summary")
+        if isinstance(ns, dict) and ns:
+            for col_name, info in ns.items():
+                if isinstance(info, dict):
+                    lines.append(
+                        f"- **{col_name} stats:** min {info.get('min')}, max {info.get('max')}, "
+                        f"zero-priced: {info.get('zero_priced_count', 0)}, blank: {info.get('blank_or_missing_count', 0)}"
+                    )
+        rows = obj.get("rows")
+        if isinstance(rows, list) and rows:
+            lines.append("\n**Top Rows:**")
+            for idx, row in enumerate(rows[:10], 1):
+                if isinstance(row, dict):
+                    parts = [f"{k}: {v}" for k, v in row.items() if str(v).strip() != ""]
+                    lines.append(f"{idx}. " + " | ".join(parts[:6]))
+        return "\n".join(lines)
+    # Generic readable dict summary
+    lines = []
+    for k, v in list(obj.items())[:18]:
+        if isinstance(v, (dict, list)):
+            sv = json.dumps(v, ensure_ascii=False)
+            if len(sv) > 160:
+                sv = sv[:157] + "..."
+            lines.append(f"- **{k}:** {sv}")
+        else:
+            lines.append(f"- **{k}:** {v}")
+    return "\n".join(lines) if lines else t
+
+
 def format_tool_data(outputs, limit: int = 14000) -> str:
-    outputs = [unfence_for_display(o) for o in outputs]
-    blob = "\n\n".join(o for o in outputs if o and not str(o).startswith("Error")).strip()
+    cleaned = []
+    for o in outputs:
+        u = unfence_for_display(o)
+        if not u:
+            continue
+        cleaned.append(_format_json_tool_summary(u))
+    blob = "\n\n".join(o for o in cleaned if o and not str(o).startswith("Error")).strip()
     if not blob:
-        blob = "\n\n".join(o for o in outputs if o).strip()
+        blob = "\n\n".join(o for o in cleaned if o).strip()
     if len(blob) > limit:
         blob = compact_tool_output(blob, limit=limit, tool_name="web_search")
-    return "Here is the live data returned by the tools:\n\n" + blob
+    return blob
 
 
 def compact_tool_output(text: str, limit: int = None, tool_name: str = "") -> str:
@@ -5116,24 +5228,135 @@ MAX_TOOL_STEPS = 8
 FENCE = chr(96) * 3
 
 
+def _try_load_json_dict(cand: str):
+    """Attempt tolerant JSON object parsing (raw control chars, trailing commas, invalid escapes)."""
+    if not cand:
+        return None
+    attempts = [
+        cand,
+        re.sub(r",\s*([}\]])", r"\1", cand),
+        re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', cand),
+        re.sub(r",\s*([}\]])", r"\1", re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', cand)),
+    ]
+    for txt in attempts:
+        try:
+            obj = json.loads(txt, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def _repair_truncated_json(s: str) -> str:
+    """Close an unclosed JSON string/object (e.g. when a 4096-ctx model hit token limit mid-HTML)."""
+    t = (s or "").strip()
+    start = t.find("{")
+    if start == -1:
+        return t
+    t = t[start:]
+    in_str = False
+    esc = False
+    stack = []
+    for ch in t:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
+    if in_str:
+        if esc:
+            t = t[:-1]
+        t += '"'
+    if stack:
+        t = re.sub(r",\s*$", "", t)
+        t += "".join(reversed(stack))
+    return t
+
+
+def _decode_json_str_body(raw_body: str) -> str:
+    """Unescape a JSON string body safely without truncating on escaped quotes."""
+    fixed = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', raw_body)
+    if fixed.endswith("\\") and not fixed.endswith("\\\\"):
+        fixed = fixed[:-1]
+    try:
+        return json.loads('"' + fixed + '"', strict=False)
+    except Exception:
+        return (
+            raw_body
+            .replace('\\"', '"')
+            .replace("\\n", "\n")
+            .replace("\\r", "\r")
+            .replace("\\t", "\t")
+            .replace("\\\\", "\\")
+        )
+
+
+def _scan_json_string_fields(s: str) -> dict:
+    """Escape-aware field scanner for malformed/partial JSON tool arguments."""
+    out = {}
+    # Match "key": "value" where value may contain escaped quotes (\") and newlines.
+    for m in re.finditer(r'"([a-zA-Z0-9_-]+)"\s*:\s*"((?:\\.|[^"\\])*)(?:"|$)', s, re.S):
+        k = m.group(1)
+        out[k] = _decode_json_str_body(m.group(2))
+    # Also capture simple scalar numbers/booleans (e.g. limit, sort_dir) if missing.
+    for m in re.finditer(r'"([a-zA-Z0-9_-]+)"\s*:\s*(true|false|-?\d+(?:\.\d+)?)\b', s):
+        k = m.group(1)
+        if k not in out:
+            raw_v = m.group(2)
+            if raw_v == "true":
+                out[k] = True
+            elif raw_v == "false":
+                out[k] = False
+            elif "." in raw_v:
+                try:
+                    out[k] = float(raw_v)
+                except Exception:
+                    out[k] = raw_v
+            else:
+                try:
+                    out[k] = int(raw_v)
+                except Exception:
+                    out[k] = raw_v
+    if not out:
+        for k, v in re.findall(r"[\"']?(rel_path|url|query|q|path|command|content)[\"']?\s*[:=]\s*'((?:\\.|[^'\\])*)'", s, re.S):
+            out[k] = v.replace("\\'", "'").replace("\\n", "\n")
+    return out
+
+
 def _parse_args_obj(s: str) -> dict:
     s = (s or "").strip()
-    for cand in (s, re.sub(r",\s*([}\]])", r"\1", s)):
-        try:
-            obj = json.loads(cand)
-            return obj if isinstance(obj, dict) else {}
-        except Exception:
-            pass
+    obj = _try_load_json_dict(s)
+    if obj is not None:
+        return obj
+    bal = _extract_balanced_json(s)
+    if bal and bal != s:
+        obj = _try_load_json_dict(bal)
+        if obj is not None:
+            return obj
     m = re.search(r"\{.*\}", s, re.S)
     if m:
-        try:
-            obj = json.loads(m.group(0))
-            return obj if isinstance(obj, dict) else {}
-        except Exception:
-            pass
-    out = {}
-    for k, v in re.findall(r"[\"']?(url|query|q|path|command|content)[\"']?\s*[:=]\s*[\"']([^\"']+)[\"']", s):
-        out[k] = v
+        obj = _try_load_json_dict(m.group(0))
+        if obj is not None:
+            return obj
+    # Try repairing truncated JSON (e.g. 4096-ctx cutoff mid-HTML content)
+    repaired = _repair_truncated_json(s)
+    if repaired != s:
+        obj = _try_load_json_dict(repaired)
+        if obj is not None:
+            return obj
+    out = _scan_json_string_fields(s)
     if not out:
         bare = s.strip().strip(chr(96)).strip()
         if bare.startswith("http") or bare.startswith("www."):
@@ -6380,7 +6603,7 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
         compact_payload["tools"] = _compact_tool_schemas(compact_payload["tools"], ctx_tokens=ctx_tokens, user_hint=last_user_txt)
     tools_chars = len(json.dumps(compact_payload.get("tools") or []))
     est_tool_tokens = int(tools_chars / 3.0) + 120
-    reserve_output_tokens = min(1400, max(700, int(ctx_tokens * 0.30)))
+    reserve_output_tokens = min(1800, max(900, int(ctx_tokens * 0.38)))
     avail_msg_tokens = max(450, ctx_tokens - est_tool_tokens - reserve_output_tokens)
     budget = max(1200, int(avail_msg_tokens * 2.8))
     compact_payload["messages"] = compact_messages_for_context(msgs, budget)
@@ -7284,12 +7507,18 @@ class BotStudioHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+
     def send_json(self, data, status=200, extra_headers=None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         if extra_headers:
             for hk, hv in extra_headers.items():
                 self.send_header(hk, str(hv))
@@ -7597,6 +7826,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(data)
 
@@ -7604,8 +7834,9 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         if rel_path in ("", "/"):
             rel_path = "index.html"
         rel_path = rel_path.lstrip("/")
+        static_root = STATIC_DIR.resolve()
         target = (STATIC_DIR / rel_path).resolve()
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.exists() or not target.is_file():
+        if not target.is_relative_to(static_root) or not target.exists() or not target.is_file():
             self.send_json({"error": "Not found"}, 404)
             return
         mime, _ = mimetypes.guess_type(str(target))
@@ -7619,6 +7850,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ct)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-cache")
+        self._send_security_headers()
         if target.name == "sw.js":
             self.send_header("Service-Worker-Allowed", "/")
         self.end_headers()
@@ -8038,11 +8270,15 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return self.send_json(mobile_auth.get_mobile_status(PORT, ACTIVE_BIND_HOST))
 
         if path == "/api/mobile/rotate":
+            # Drain any optional JSON body so a reused HTTP/1.1 keep-alive connection stays in sync.
+            self._drain_request_body()
             if self._require_localhost_admin(auth):
                 return
             return self.send_json(mobile_auth.get_mobile_status(PORT, ACTIVE_BIND_HOST, force_rotate=True))
 
         if path == "/api/mobile/revoke-all":
+            # Drain any optional JSON body so a reused HTTP/1.1 keep-alive connection stays in sync.
+            self._drain_request_body()
             if self._require_localhost_admin(auth):
                 return
             cnt = mobile_auth.revoke_all_devices()
@@ -8064,6 +8300,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "active_pull": ollama_manager.cancel_pull()})
 
         if path == "/api/ollama/delete":
+            if self._require_localhost_admin(auth):
+                return
             try:
                 body = self.read_json()
             except Exception:
@@ -8142,6 +8380,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
         if path == "/api/kb/upload":
             return self.handle_kb_upload()
         if path == "/api/workspace/copy-desktop":
+            if self._require_localhost_admin(auth):
+                return
             body = self.read_json()
             rel = str(body.get("rel_path") or body.get("path") or "").strip()
             ok_c, msg_c, dest = staging_tools.copy_workspace_to_desktop(rel, desktop_dir())
@@ -8153,6 +8393,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "mode": mode})
 
         if path == "/api/export-desktop":
+            if self._require_localhost_admin(auth):
+                return
             try:
                 body = self.read_json()
             except Exception:
@@ -8161,15 +8403,21 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return self.send_json(res, code)
 
         if path == "/api/local-server/start":
+            if self._require_localhost_admin(auth):
+                return
             try:
                 body = self.read_json()
             except Exception:
                 body = {}
             return self.send_json(start_local_srv_server(variant=body.get("variant")))
         if path == "/api/local-server/stop":
+            if self._require_localhost_admin(auth):
+                return
             res = stop_local_srv_server()
             return self.send_json(res, 409 if res.get("blocked") else 200)
         if path == "/api/local-server/switch":
+            if self._require_localhost_admin(auth):
+                return
             try:
                 body = self.read_json()
             except Exception:
@@ -8178,6 +8426,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             status_code = 409 if res.get("blocked") else (200 if res.get("ok") else 400)
             return self.send_json(res, status_code)
         if path == "/api/cloud-config":
+            if self._require_localhost_admin(auth):
+                return
             try:
                 body = self.read_json()
             except Exception:
@@ -8198,6 +8448,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             }, 200 if ok else 502)
 
         if path == "/api/integrations/wpstaging":
+            if self._require_localhost_admin(auth):
+                return
             try:
                 body = self.read_json()
             except Exception:
@@ -8283,6 +8535,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 return self.send_json({"bot": dict(row)}, 201)
 
             if path == "/api/models":
+                if self._require_localhost_admin(auth):
+                    return
                 name = (body.get("name") or "").strip()
                 base_url = (body.get("base_url") or "").strip()
                 model_id = (body.get("model_id") or "").strip()
@@ -8505,6 +8759,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "skill": dict(row)}, 201)
 
             if path == "/api/mcp/servers":
+                if self._require_localhost_admin(auth):
+                    return
                 name = (body.get("name") or "").strip()
                 transport = (body.get("transport") or "stdio").strip().lower()
                 if transport not in ("stdio", "http"):
@@ -8561,6 +8817,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "server": db.serialize_mcp_server(row)}, 201)
 
             if path == "/api/mcp/import":
+                if self._require_localhost_admin(auth):
+                    return
                 raw_json = body.get("json_text")
                 if raw_json is None and isinstance(body.get("mcpServers"), dict):
                     raw_json = json.dumps(body)
@@ -8625,6 +8883,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 })
 
             if path == "/api/kb/index-folder":
+                if self._require_localhost_admin(auth):
+                    return
                 res = knowledge_base.index_folder(str(body.get("path") or body.get("folder") or ""), recursive=bool(body.get("recursive", True)))
                 return self.send_json(res, 200 if res.get("ok") else 400)
 
@@ -8637,6 +8897,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 return self.send_json(res, 200 if res.get("ok") else 400)
 
             if path == "/api/kb/settings":
+                if self._require_localhost_admin(auth):
+                    return
                 if "embeddings_enabled" in body:
                     db.set_setting("kb_embeddings_enabled", bool(body.get("embeddings_enabled")))
                 if body.get("embedding_model"):
@@ -8644,10 +8906,14 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "embeddings_enabled": knowledge_base.embeddings_enabled()})
 
             if path == "/api/browser/settings":
+                if self._require_localhost_admin(auth):
+                    return
                 cfg = save_browser_settings(body)
                 return self.send_json({"ok": True, "browser": browser_tools.get_browser_status(cfg)})
 
             if path == "/api/browser/install":
+                if self._require_localhost_admin(auth):
+                    return
                 res = browser_tools.install_playwright_browser()
                 res["browser"] = browser_tools.get_browser_status(get_browser_settings())
                 return self.send_json(res, 200 if res.get("ok") else 500)
@@ -8676,7 +8942,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if self._enforce_mobile_auth(path, "PUT") is None:
+        auth = self._enforce_mobile_auth(path, "PUT")
+        if auth is None:
             return
         try:
             body = self.read_json()
@@ -8710,6 +8977,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
             m = re.match(r"^/api/models/([^/]+)$", path)
             if m:
+                if self._require_localhost_admin(auth):
+                    return
                 mid = m.group(1)
                 row = conn.execute("SELECT * FROM models WHERE id = ?", (mid,)).fetchone()
                 if not row:
@@ -8842,6 +9111,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
             m = re.match(r"^/api/mcp/servers/([^/]+)$", path)
             if m:
+                if self._require_localhost_admin(auth):
+                    return
                 sid = m.group(1)
                 row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
                 if not row:
@@ -8890,7 +9161,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if self._enforce_mobile_auth(path, "DELETE") is None:
+        auth = self._enforce_mobile_auth(path, "DELETE")
+        if auth is None:
             return
         m_mob = re.match(r"^/api/mobile/devices/([^/]+)$", path)
         if m_mob:
@@ -8923,6 +9195,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             ]:
                 m = re.match(pattern, path)
                 if m:
+                    if table == "models" and self._require_localhost_admin(auth):
+                        return
                     if table == "chats":
                         conn.execute("UPDATE chats SET archived = 1, updated_at = ? WHERE id = ?", (db.utc_now(), m.group(1)))
                         conn.commit()
@@ -8935,6 +9209,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     return self.send_json({"ok": True})
             m = re.match(r"^/api/mcp/servers/([^/]+)$", path)
             if m:
+                if self._require_localhost_admin(auth):
+                    return
                 conn.execute("DELETE FROM mcp_servers WHERE id = ?", (m.group(1),))
                 conn.commit()
                 return self.send_json({"ok": True})
@@ -9393,10 +9669,13 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         "If something could not be retrieved, say so plainly. Do not call more tools."
                     )
                 else:
+                    audit_in_batch = any((c.get("tool") == "audit_url") for c in calls)
                     web_tools_in_batch = any(
-                        (c.get("tool") in ("web_fetch", "web_search", "browser_open", "audit_url")) for c in calls
+                        (c.get("tool") in ("web_fetch", "web_search", "browser_open")) for c in calls
                     )
-                    if web_tools_in_batch:
+                    if audit_in_batch:
+                        more_hint = "Present a clear, well-structured Markdown prose summary of the audit findings now (do not dump raw JSON). "
+                    elif web_tools_in_batch:
                         more_hint = "If you still need another page, call web_fetch or web_search again. "
                     else:
                         more_hint = "If you still need more information, call the appropriate tool; otherwise answer the user directly. "
@@ -9409,13 +9688,13 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     {"role": "user", "content": follow_note},
                 ]
                 if steps >= MAX_TOOL_STEPS:
-                    # one last generation with tools discouraged; if it calls again we ignore below by breaking after
+                    # Final no-tools synthesis pass so the model cannot emit another tool call and must deliver the answer.
                     native = []
                     chunks = []
                     set_activity(bot_id, "thinking", "Writing the final answer...", chat_id=chat_id)
                     stream_state = _new_gen_state()
                     partial_holder["chunks"] = chunks
-                    for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state):
+                    for delta in tracked_stream(model, system_prompt, work_hist, native_calls=native, stream_state=stream_state, extra_tools=None, tools_enabled=False):
                         if cancel_state["cancel_event"].is_set():
                             break
                         chunks.append(delta)
@@ -9423,27 +9702,57 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     if cancel_state["cancel_event"].is_set():
                         break
                     gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in work_hist))
-                    record_generation(gen_summary)
+                    record_generation(gen_summary, is_local=model_is_local)
                     self.send_sse("stats", get_usage_stats_with_last(gen_summary))
-                    final_text = strip_tool_markup("".join(chunks).strip())
+                    final_text = strip_tool_markup("".join(chunks).strip(), extra_known=mcp_known_names)
                     break
 
             if cancel_state["cancel_event"].is_set():
                 self._finish_canceled_stream(chat_id, active_bot, bot_id, model, transcript, chunks, cancel_state, mcp_known_names)
                 return
 
+            # If tools ran successfully but the post-tool reply was empty (e.g. reasoning-only or stripped tool call),
+            # run one clean no-tools synthesis call so the user gets a real prose summary instead of an empty reply or raw JSON.
+            if not approval_obj and tools_ran > 0 and not (final_text or "").strip():
+                synth_hist = work_hist + [
+                    {"role": "user", "content": "Write the clear, readable Markdown final answer for the user now using the tool results above. Do not call any tools and do not output raw JSON."},
+                ]
+                native = []
+                chunks = []
+                set_activity(bot_id, "thinking", "Summarizing tool results...", chat_id=chat_id)
+                stream_state = _new_gen_state()
+                partial_holder["chunks"] = chunks
+                for delta in tracked_stream(model, system_prompt, synth_hist, native_calls=native, stream_state=stream_state, extra_tools=None, tools_enabled=False):
+                    if cancel_state["cancel_event"].is_set():
+                        break
+                    chunks.append(delta)
+                    self.send_sse("delta", {"text": delta})
+                if cancel_state["cancel_event"].is_set():
+                    self._finish_canceled_stream(chat_id, active_bot, bot_id, model, transcript, chunks, cancel_state, mcp_known_names)
+                    return
+                gen_summary = summarize_generation(stream_state, chr(10).join(m.get("content") or "" for m in synth_hist))
+                record_generation(gen_summary, is_local=model_is_local)
+                self.send_sse("stats", get_usage_stats_with_last(gen_summary))
+                final_text = strip_tool_markup("".join(chunks).strip(), extra_known=mcp_known_names)
+
             pieces = [p for p in transcript if p]
             if final_text:
                 pieces.append(final_text)
             assistant_text = "\n\n".join(pieces).strip()
             # Generic stall recovery (any site, any brand). Only when the model ended on a
-            # promise ("Pulling/Fetching/Checking... now.") without real data. A real,
-            # complete model answer is never overwritten.
+            # promise ("Pulling/Fetching/Checking... now.") without real data from shopping/web tools.
+            # Never overwrite a real prose answer from audit_url, csv_query, csv_summary, or file tools.
             stall_src = (final_text or assistant_text or "").strip()
-            priced_outputs = [o for o in tool_outputs if answer_has_real_data(o)]
+            pricing_tools = {"web_search", "web_fetch", "browser_open"}
+            priced_outputs = [
+                o for o, tn in zip(tool_outputs, tool_names_ran)
+                if tn in pricing_tools and answer_has_real_data(o) and _is_store_product_listing(o)
+            ]
             if (not approval_obj and priced_outputs and not answer_has_real_data(assistant_text)
-                    and (not stall_src or looks_like_stall(stall_src) or len(stall_src) < 450)):
+                    and (not stall_src or looks_like_stall(stall_src))):
                 assistant_text = format_tool_data(priced_outputs, 14000)
+            elif not approval_obj and tools_ran > 0 and not assistant_text and tool_outputs:
+                assistant_text = format_tool_data(tool_outputs[-2:], 8000)
             elif (tools_enabled and not approval_obj and allow_web_fallback(user_text, tool_names_ran)
                     and looks_like_stall(stall_src) and not answer_has_real_data(assistant_text)
                     and len(stall_src) < 700):

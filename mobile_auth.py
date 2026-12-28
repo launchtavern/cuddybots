@@ -1,4 +1,4 @@
-"""Local Bot Studio v2.0.3 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
+"""Local Bot Studio v2.0.4 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
 
 from __future__ import annotations
 
@@ -20,12 +20,16 @@ import db
 
 MOBILE_COOKIE_NAME = "lbs_mobile_session"
 PAIR_MAX_FAILURES = 5
+PAIR_GLOBAL_MAX_FAILURES = 15
 PAIR_WINDOW_SECONDS = 600  # 10 minutes
 PAIR_PIN_TTL_SECONDS = 900  # 15 minutes
+SESSION_TTL_SECONDS = 30 * 86400  # 30 days
+LAST_SEEN_THROTTLE_SECONDS = 60
 
 _rate_lock = threading.Lock()
 _pair_lock = threading.Lock()
 _failed_attempts: dict[str, list[float]] = {}  # ip -> list of failure monotonic timestamps
+_global_pair_failures = 0
 
 
 # ---------------- Pure-Python QR Code (Byte Mode, ECC Level M, Versions 1-10) ----------------
@@ -487,6 +491,7 @@ def _ensure_pairing_credentials(force_rotate: bool = False) -> dict[str, Any]:
             expired = True
 
     if force_rotate or not secret_tok or not pin or expired:
+        global _global_pair_failures
         secret_tok = secrets.token_urlsafe(24)
         pin = f"{secrets.randbelow(1000000):06d}"
         exp_dt = now + timedelta(seconds=PAIR_PIN_TTL_SECONDS)
@@ -494,6 +499,7 @@ def _ensure_pairing_credentials(force_rotate: bool = False) -> dict[str, Any]:
         db.set_setting("mobile_pairing_token", secret_tok)
         db.set_setting("mobile_pairing_pin", pin)
         db.set_setting("mobile_pairing_expires", exp_str)
+        _global_pair_failures = 0
 
     return {
         "pairing_token": secret_tok,
@@ -639,8 +645,10 @@ def _clear_failures(ip: str) -> None:
 
 def reset_rate_limits() -> None:
     """Test helper to clear in-memory rate-limit counters."""
+    global _global_pair_failures
     with _rate_lock:
         _failed_attempts.clear()
+        _global_pair_failures = 0
 
 
 def _infer_device_label(user_agent: str, requested_label: str = "") -> str:
@@ -709,7 +717,12 @@ def _attempt_pair_locked(
         matched = hmac.compare_digest(supplied_pin, expected_pin)
 
     if not matched:
+        global _global_pair_failures
         fails = _record_failure(client_ip)
+        _global_pair_failures += 1
+        if _global_pair_failures >= PAIR_GLOBAL_MAX_FAILURES:
+            # Defend against distributed / multi-IPv6 brute-force of the 6-digit PIN.
+            _ensure_pairing_credentials(force_rotate=True)
         remaining = max(0, PAIR_MAX_FAILURES - fails)
         if remaining == 0:
             return {
@@ -754,13 +767,29 @@ def _attempt_pair_locked(
             "last_seen": now_iso,
             "ip_address": client_ip,
         },
-        "token": session_token,
     }, 200, session_token
 
 
 # ---------------- Strict Authentication Middleware ----------------
 
 _LOOPBACK_IPS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+
+
+def _is_loopback_ip(ip_str: str) -> bool:
+    s = (ip_str or "").strip().lower()
+    if not s:
+        return False
+    if s in _LOOPBACK_IPS:
+        return True
+    if "%" in s:
+        s = s.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
 
 
 _FORWARDING_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded")
@@ -806,7 +835,7 @@ def get_effective_client_ip(remote_addr: str, headers: Any) -> str:
     for rate limiting (or a non-loopback marker when the hop is itself loopback).
     """
     raw_ip = (remote_addr or "").strip()
-    if raw_ip not in _LOOPBACK_IPS:
+    if not _is_loopback_ip(raw_ip):
         return raw_ip or "unknown"
     hops: list[str] = []
     forwarded = False
@@ -828,7 +857,7 @@ def get_effective_client_ip(remote_addr: str, headers: Any) -> str:
             hop_ip = hop.split(":", 1)[0]
         else:
             hop_ip = hop
-        if hop_ip in _LOOPBACK_IPS:
+        if _is_loopback_ip(hop_ip):
             return _FORWARDED_NON_LOCAL
         return hop_ip[:64]
     return _FORWARDED_NON_LOCAL
@@ -836,7 +865,7 @@ def get_effective_client_ip(remote_addr: str, headers: Any) -> str:
 
 def is_loopback_request(remote_addr: str, headers: Any) -> bool:
     eff = get_effective_client_ip(remote_addr, headers)
-    return eff in _LOOPBACK_IPS
+    return _is_loopback_ip(eff)
 
 
 def _extract_token_from_headers(headers: Any) -> str:
@@ -868,16 +897,48 @@ def verify_session_token(raw_token: str) -> Optional[dict[str, Any]]:
             "SELECT id, label, token_hash, paired_at, last_seen, ip_address "
             "FROM mobile_devices WHERE revoked = 0"
         ).fetchall()
+        now_dt = datetime.now(timezone.utc)
         for row in rows:
             if hmac.compare_digest(row["token_hash"], cand_hash):
-                now_iso = db.utc_now()
-                conn.execute("UPDATE mobile_devices SET last_seen = ? WHERE id = ?", (now_iso, row["id"]))
-                conn.commit()
+                # Enforce server-side session expiration (30 days)
+                try:
+                    paired_dt = datetime.fromisoformat(str(row["paired_at"] or "").replace("Z", "+00:00"))
+                    if paired_dt.tzinfo is None:
+                        paired_dt = paired_dt.replace(tzinfo=timezone.utc)
+                    if (now_dt - paired_dt).total_seconds() > SESSION_TTL_SECONDS:
+                        try:
+                            conn.execute("UPDATE mobile_devices SET revoked = 1 WHERE id = ?", (row["id"],))
+                            conn.commit()
+                        except Exception:
+                            pass
+                        return None
+                except Exception:
+                    return None
+                # Throttle last_seen DB writes to avoid SQLite write contention on rapid polling
+                last_seen_str = str(row["last_seen"] or "")
+                should_update = True
+                if last_seen_str:
+                    try:
+                        ls_dt = datetime.fromisoformat(last_seen_str.replace("Z", "+00:00"))
+                        if ls_dt.tzinfo is None:
+                            ls_dt = ls_dt.replace(tzinfo=timezone.utc)
+                        if (now_dt - ls_dt).total_seconds() < LAST_SEEN_THROTTLE_SECONDS:
+                            should_update = False
+                    except Exception:
+                        should_update = True
+                out_seen = last_seen_str or db.utc_now()
+                if should_update:
+                    out_seen = db.utc_now()
+                    try:
+                        conn.execute("UPDATE mobile_devices SET last_seen = ? WHERE id = ?", (out_seen, row["id"]))
+                        conn.commit()
+                    except Exception:
+                        pass
                 return {
                     "id": row["id"],
                     "label": row["label"],
                     "paired_at": row["paired_at"],
-                    "last_seen": now_iso,
+                    "last_seen": out_seen,
                     "ip_address": row["ip_address"],
                 }
         return None

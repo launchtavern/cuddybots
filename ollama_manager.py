@@ -1,4 +1,4 @@
-"""Local Bot Studio v2.0.3 - 1-Click Ollama Model Downloader & VRAM Fit Badges."""
+"""Local Bot Studio v2.0.4 - 1-Click Ollama Model Downloader & VRAM Fit Badges."""
 
 from __future__ import annotations
 

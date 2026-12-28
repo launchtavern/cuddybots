@@ -782,7 +782,9 @@ def csv_query(
         if serr:
             return json.dumps({"error": serr, "available_columns": all_cols}, indent=2)
 
-        selected_cols = all_cols
+        selected_cols = list(all_cols)
+        explicit_cols = False
+        auto_compacted = False
         if columns:
             if isinstance(columns, str):
                 req_cols = [x.strip() for x in columns.split(",") if x.strip()]
@@ -797,6 +799,41 @@ def csv_query(
                     resolved_sel.append(c_hit)
             if resolved_sel:
                 selected_cols = resolved_sel
+                explicit_cols = True
+        elif len(all_cols) > 6:
+            # Auto-select a compact default column set so wide CSVs (long descriptions/URLs)
+            # do not overflow tool output or force repeated retry steps.
+            priority_names = (
+                "title", "name", "product_name", "product", "sku", "id",
+                "price", "sale_price", "regular_price",
+                "in_stock", "stock_status", "stock", "availability", "status",
+                "category", "categories", "brand", "url", "product_url", "link",
+            )
+            verbose_names = {
+                "description", "short_description", "long_description", "body", "body_html",
+                "html", "specs", "specifications", "images", "image_urls", "gallery",
+                "tags", "notes", "raw", "content", "excerpt", "summary_html",
+            }
+            picked = []
+            for must in (scol, fcol):
+                if must and must not in picked:
+                    picked.append(must)
+            for pname in priority_names:
+                c_hit = col_lookup.get(pname)
+                if c_hit and c_hit not in picked:
+                    picked.append(c_hit)
+                    if len(picked) >= 7:
+                        break
+            if len(picked) < 6:
+                for c in all_cols:
+                    cl = c.strip().lower()
+                    if c not in picked and cl not in verbose_names:
+                        picked.append(c)
+                        if len(picked) >= 6:
+                            break
+            if picked:
+                selected_cols = picked
+                auto_compacted = len(selected_cols) < len(all_cols)
 
         fval_clean = str(filter_value or "").strip()
         fcont_clean = str(filter_contains or "").strip()
@@ -903,13 +940,27 @@ def csv_query(
                     info["avg_positive"] = round(sum(pos) / len(pos), 4)
                 numeric_summary[sc] = info
 
-        out_rows = [{c: r.get(c, "") for c in selected_cols} for r in matched[:lim]]
+        max_cell_len = 400 if explicit_cols else 140
+        cells_truncated = False
+        out_rows = []
+        for r in matched[:lim]:
+            row_out = {}
+            for c in selected_cols:
+                val = str(r.get(c, "") if r.get(c, "") is not None else "")
+                if "\n" in val or "\r" in val:
+                    val = re.sub(r"\s+", " ", val).strip()
+                if len(val) > max_cell_len:
+                    val = val[:max_cell_len - 3].rstrip() + "..."
+                    cells_truncated = True
+                row_out[c] = val
+            out_rows.append(row_out)
         result = {
             "file": rel_clean,
             "total_rows": len(all_rows),
             "matched_rows": len(matched),
             "returned_rows": len(out_rows),
             "columns": selected_cols,
+            "columns_shown": selected_cols,
             "all_columns": all_cols,
             "filter": {
                 "column": fcol or "",
@@ -924,6 +975,10 @@ def csv_query(
             "numeric_summary": numeric_summary,
             "rows": out_rows,
         }
+        if auto_compacted:
+            result["columns_note"] = "Auto-selected compact default columns. Pass columns=[...] to inspect any other column in all_columns."
+        if cells_truncated:
+            result["cells_truncated"] = True
         return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error querying CSV: {e}"

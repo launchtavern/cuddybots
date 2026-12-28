@@ -28,9 +28,21 @@ _DB_WAL_LOCK = _threading.Lock()
 _DB_WAL_READY = False
 
 
+def _harden_posix_permissions(path: Path, mode: int) -> None:
+    if os.name != "posix":
+        return
+    try:
+        if path.exists():
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def get_conn() -> sqlite3.Connection:
     global _DB_WAL_READY
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not _DB_WAL_READY:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _harden_posix_permissions(DATA_DIR, 0o700)
     conn = sqlite3.connect(str(DB_PATH), timeout=20.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=15000;")
@@ -39,6 +51,7 @@ def get_conn() -> sqlite3.Connection:
     if not _DB_WAL_READY:
         with _DB_WAL_LOCK:
             if not _DB_WAL_READY:
+                _harden_posix_permissions(DB_PATH, 0o600)
                 try:
                     conn.execute("PRAGMA journal_mode=WAL;")
                     _DB_WAL_READY = True
@@ -575,4 +588,6 @@ def load_user_config() -> dict:
 
 def save_user_config(cfg: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _harden_posix_permissions(DATA_DIR, 0o700)
     USER_CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    _harden_posix_permissions(USER_CONFIG_PATH, 0o600)

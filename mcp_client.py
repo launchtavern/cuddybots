@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local Bot Studio v2.0.3 - Lightweight JSON-RPC 2.0 MCP Client.
+Local Bot Studio v2.0.4 - Lightweight JSON-RPC 2.0 MCP Client.
 Supports:
   - stdio transport (NDJSON and Content-Length framing)
   - HTTP / Streamable HTTP & SSE transport
@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 MCP_PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "LocalBotStudio", "version": "2.0.3"}
+CLIENT_INFO = {"name": "LocalBotStudio", "version": "2.0.4"}
 
 READ_ONLY_PREFIXES = (
     "get_", "list_", "read_", "search_", "fetch", "query", "find_",
@@ -354,7 +354,7 @@ def call_http_mcp(
     base_headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "LocalBotStudio/2.0.3",
+        "User-Agent": "LocalBotStudio/2.0.4",
     }
     for k, v in (headers_in or {}).items():
         if k and v is not None:
