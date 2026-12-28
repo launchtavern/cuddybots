@@ -3723,7 +3723,7 @@ function drawArenaCard(result) {
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v2.0.2  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.0.3  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 
