@@ -1,9 +1,9 @@
-/* Local Bot Studio v2.0.1 - Safe Network-First Service Worker (never caches /api/ or auth responses) */
-const CACHE_NAME = "lbs-shell-v200";
+/* Local Bot Studio v2.0.2 - Safe Network-First Service Worker (never caches /api/ or auth responses) */
+const CACHE_NAME = "lbs-shell-v202";
 const SHELL_ASSETS = [
   "/",
-  "/styles.css?v=200",
-  "/app.js?v=200",
+  "/styles.css?v=202",
+  "/app.js?v=202",
   "/manifest.json",
   "/icons/icon-192.png",
   "/icons/icon-512.png",

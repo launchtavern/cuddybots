@@ -1572,7 +1572,7 @@ function hideToolMarkup(text) {
   const fence = String.fromCharCode(96, 96, 96);
   const re = new RegExp(fence + "(?:tool|json)?\\s*(\\{[\\s\\S]*?\\})\\s*" + fence, "g");
   t = t.replace(/\[TOOL:\s*mcp__[a-zA-Z0-9_-]+\s*\][\s\S]*?(?:\[\/TOOL\]|$)/gi, "");
-  t = t.replace(re, (m, body) => /"(tool|name)"\s*:\s*"(mcp__[a-zA-Z0-9_-]+|read_file|list_dir|web_fetch|web_search|browser_open|audit_url|write_staging_file|package_staging_zip|list_workspace_files|read_workspace_file|write_workspace_file|append_workspace_file|create_csv|create_zip|copy_to_desktop|csv_summary|hostinger_list_staging|hostinger_upload_staging|write_file|run_command)"/.test(body) ? "" : m);
+  t = t.replace(re, (m, body) => /"(tool|name)"\s*:\s*"(mcp__[a-zA-Z0-9_-]+|read_file|list_dir|web_fetch|web_search|export_store_catalog|browser_open|audit_url|write_staging_file|package_staging_zip|list_workspace_files|read_workspace_file|write_workspace_file|append_workspace_file|create_csv|create_zip|copy_to_desktop|csv_summary|hostinger_list_staging|hostinger_upload_staging|write_file|run_command)"/.test(body) ? "" : m);
   return t;
 }
 
@@ -1580,6 +1580,7 @@ function toolPillIcon(tool) {
   if (tool && tool.startsWith("mcp__")) return "🔌";
   if (tool === "web_fetch") return "🌐";
   if (tool === "web_search") return "🔎";
+  if (tool === "export_store_catalog") return "🛒";
   if (tool === "browser_open") return "🧭";
   if (tool === "audit_url") return "🔍";
   if (tool === "write_staging_file") return "📝";
@@ -3722,7 +3723,7 @@ function drawArenaCard(result) {
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v2.0.1  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.0.2  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 
@@ -4650,7 +4651,7 @@ function renderUpdateNotice(data) {
   if (!banner || !data || typeof data !== "object") return;
   const notice = typeof data.notice === "string" ? data.notice.trim() : "";
   const updateAvailable = data.update_available === true;
-  if (!updateAvailable && !notice) {
+  if (!updateAvailable) {
     banner.classList.add("hidden");
     return;
   }
