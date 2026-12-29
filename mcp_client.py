@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local Bot Studio v2.0.4 - Lightweight JSON-RPC 2.0 MCP Client.
+Cuddybots v2.1.0 - Lightweight JSON-RPC 2.0 MCP Client.
 Supports:
   - stdio transport (NDJSON and Content-Length framing)
   - HTTP / Streamable HTTP & SSE transport
@@ -8,10 +8,11 @@ Pure Python 3 standard library (zero external dependencies).
 """
 import json
 import os
+import queue
 import re
-import select
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -19,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 MCP_PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "LocalBotStudio", "version": "2.0.4"}
+CLIENT_INFO = {"name": "Cuddybots", "version": "2.1.0"}
 
 READ_ONLY_PREFIXES = (
     "get_", "list_", "read_", "search_", "fetch", "query", "find_",
@@ -96,7 +97,7 @@ def is_read_only_tool(tool_meta: dict) -> bool:
 def _friendly_missing_cmd(command: str) -> str:
     base = os.path.basename(command or "").lower()
     if base in ("npx", "npx.cmd", "node", "node.exe"):
-        return f"'{command}' was not found. Install Node.js (https://nodejs.org) and restart Local Bot Studio."
+        return f"'{command}' was not found. Install Node.js (https://nodejs.org) and restart Cuddybots."
     if base in ("uvx", "uv", "uvx.exe"):
         return f"'{command}' was not found. Install uv (https://docs.astral.sh/uv/) or Python and restart."
     if base in ("python", "python3", "python.exe"):
@@ -104,49 +105,98 @@ def _friendly_missing_cmd(command: str) -> str:
     return f"Command '{command}' was not found on PATH."
 
 
-def _read_stdio_message(proc: subprocess.Popen, deadline: float) -> Optional[dict]:
-    """Read one JSON-RPC message from proc.stdout (supports NDJSON and Content-Length headers)."""
-    assert proc.stdout is not None
-    while time.time() < deadline:
-        if os.name != "nt":
-            rem = max(0.05, deadline - time.time())
-            try:
-                rlist, _, _ = select.select([proc.stdout], [], [], min(rem, 0.5))
-            except Exception:
-                rlist = [proc.stdout]
-            if not rlist:
-                if proc.poll() is not None:
-                    return None
-                continue
-        line_bytes = proc.stdout.readline()
-        if not line_bytes:
-            return None
-        line = line_bytes.decode("utf-8", errors="replace").strip()
-        if not line:
-            continue
-        if line.lower().startswith("content-length:"):
-            try:
-                length = int(line.split(":", 1)[1].strip())
-            except Exception:
-                continue
-            # consume headers until blank line
+class _StdioPump:
+    """Background stdout reader + stderr drainer so timeouts work on Windows and noisy stderr never deadlocks."""
+
+    def __init__(self, proc: subprocess.Popen, max_stderr_bytes: int = 8192):
+        self.proc = proc
+        self.messages: "queue.Queue[Optional[dict]]" = queue.Queue()
+        self._stderr_chunks: List[bytes] = []
+        self._stderr_size = 0
+        self._max_stderr = max_stderr_bytes
+        self._stderr_lock = threading.Lock()
+        self._out_thread = threading.Thread(target=self._read_stdout, daemon=True)
+        self._err_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._out_thread.start()
+        self._err_thread.start()
+
+    def _drain_stderr(self) -> None:
+        stream = self.proc.stderr
+        if stream is None:
+            return
+        try:
             while True:
-                h = proc.stdout.readline()
-                if not h or h in (b"\r\n", b"\n"):
+                chunk = stream.read(4096)
+                if not chunk:
                     break
-            body = proc.stdout.read(length)
-            if not body:
+                with self._stderr_lock:
+                    self._stderr_chunks.append(chunk)
+                    self._stderr_size += len(chunk)
+                    while self._stderr_size > self._max_stderr and self._stderr_chunks:
+                        dropped = self._stderr_chunks.pop(0)
+                        self._stderr_size -= len(dropped)
+        except Exception:
+            pass
+
+    def _read_stdout(self) -> None:
+        stream = self.proc.stdout
+        if stream is None:
+            self.messages.put(None)
+            return
+        try:
+            while True:
+                line_bytes = stream.readline()
+                if not line_bytes:
+                    break
+                line = line_bytes.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                if line.lower().startswith("content-length:"):
+                    try:
+                        length = int(line.split(":", 1)[1].strip())
+                    except Exception:
+                        continue
+                    while True:
+                        h = stream.readline()
+                        if not h or h in (b"\r\n", b"\n"):
+                            break
+                    body = stream.read(length)
+                    if not body:
+                        break
+                    try:
+                        obj = json.loads(body.decode("utf-8", errors="replace"))
+                        if isinstance(obj, dict):
+                            self.messages.put(obj)
+                    except Exception:
+                        continue
+                elif line.startswith("{"):
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            self.messages.put(obj)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        finally:
+            self.messages.put(None)
+
+    def get_stderr(self) -> str:
+        with self._stderr_lock:
+            raw = b"".join(self._stderr_chunks)
+        return raw.decode("utf-8", errors="replace").strip()[:400]
+
+    def read_message(self, deadline: float) -> Optional[dict]:
+        while True:
+            rem = deadline - time.time()
+            if rem <= 0:
                 return None
             try:
-                return json.loads(body.decode("utf-8", errors="replace"))
-            except Exception:
+                return self.messages.get(timeout=max(0.05, min(rem, 0.5)))
+            except queue.Empty:
+                if self.proc.poll() is not None and self.messages.empty():
+                    return None
                 continue
-        if line.startswith("{"):
-            try:
-                return json.loads(line)
-            except Exception:
-                continue
-    return None
 
 
 def _send_stdio_message(proc: subprocess.Popen, payload: dict) -> None:
@@ -156,19 +206,14 @@ def _send_stdio_message(proc: subprocess.Popen, payload: dict) -> None:
     proc.stdin.flush()
 
 
-def _wait_stdio_response(proc: subprocess.Popen, req_id: int, deadline: float) -> dict:
+def _wait_stdio_response(pump: _StdioPump, req_id: int, deadline: float) -> dict:
     while time.time() < deadline:
-        msg = _read_stdio_message(proc, deadline)
+        msg = pump.read_message(deadline)
         if msg is None:
             break
         if isinstance(msg, dict) and msg.get("id") == req_id:
             return msg
-    stderr_txt = ""
-    try:
-        if proc.stderr is not None and proc.poll() is not None:
-            stderr_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()[:400]
-    except Exception:
-        pass
+    stderr_txt = pump.get_stderr()
     if stderr_txt:
         raise McpClientError(f"MCP server exited or timed out without replying. Details: {stderr_txt}")
     raise McpClientError("MCP server timed out without replying.")
@@ -214,7 +259,8 @@ def call_stdio_mcp(
     except Exception as e:
         raise McpClientError(f"Failed to start MCP server '{cmd}': {e}")
 
-    deadline = time.time() + max(5, int(timeout or 25))
+    deadline = time.time() + max(1, int(timeout or 25))
+    pump = _StdioPump(proc)
     try:
         _send_stdio_message(proc, {
             "jsonrpc": "2.0",
@@ -226,7 +272,7 @@ def call_stdio_mcp(
                 "clientInfo": CLIENT_INFO,
             },
         })
-        init_resp = _wait_stdio_response(proc, 1, deadline)
+        init_resp = _wait_stdio_response(pump, 1, deadline)
         if "error" in init_resp:
             err = init_resp["error"]
             raise McpClientError(f"MCP initialize error: {err.get('message') if isinstance(err, dict) else err}")
@@ -245,7 +291,7 @@ def call_stdio_mcp(
         if params is not None:
             req_payload["params"] = params
         _send_stdio_message(proc, req_payload)
-        resp = _wait_stdio_response(proc, 2, deadline)
+        resp = _wait_stdio_response(pump, 2, deadline)
         if "error" in resp:
             err = resp["error"]
             raise McpClientError(f"MCP {method} error: {err.get('message') if isinstance(err, dict) else err}")
@@ -354,7 +400,7 @@ def call_http_mcp(
     base_headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "LocalBotStudio/2.0.4",
+        "User-Agent": "Cuddybots/2.1.0",
     }
     for k, v in (headers_in or {}).items():
         if k and v is not None:

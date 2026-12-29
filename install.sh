@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Local Bot Studio by Launch Tavern - installer for macOS (Apple Silicon & Intel) and Linux
+# Cuddybots by Launch Tavern - installer for macOS (Apple Silicon & Intel) and Linux
 set -e
 cd "$(dirname "$0")"
 
 echo
-echo " Local Bot Studio by Launch Tavern - Install"
+echo " Cuddybots by Launch Tavern - Install"
 echo " ------------------------------------------"
 echo
 
@@ -38,12 +38,12 @@ if ! ".venv/bin/python" -c 'import pypdf' >/dev/null 2>&1; then
 fi
 if ! ".venv/bin/python" -c 'import pypdf' >/dev/null 2>&1; then
   echo
-  echo " The PDF reader pypdf could not be installed. Local Bot Studio still runs,"
+  echo " The PDF reader pypdf could not be installed. Cuddybots still runs,"
   echo " but PDFs may not index until you run: .venv/bin/python -m pip install pypdf"
 fi
 
-chmod +x start.sh "Local-Bot-Studio.command" 2>/dev/null || true
+chmod +x start.sh "Cuddybots.command" 2>/dev/null || true
 
 echo
-echo " Done! Start Local Bot Studio with ./start.sh (macOS: or double-click Local-Bot-Studio.command)."
+echo " Done! Start Cuddybots with ./start.sh (macOS: or double-click Cuddybots.command)."
 echo

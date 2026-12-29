@@ -283,7 +283,7 @@ function updateTopbar() {
     $("#topbar-sub").textContent = b ? b.role : "";
   } else {
     const titles = { arena: ["⚔️ Side-by-Side Model Arena", "Head-to-head speed, live GPU watts & real power cost vs cloud"], store: ["🛍️ Store & MCP Connectors", "One-click MCP servers, browser setup, starter bots & skills"], tasks: ["✅ Team Tasks", "Open & done tasks per bot"], knowledge: ["📚 Knowledge & Memory", "Business rules + team memory"], routines: ["⏱️ Scheduled Routines", "Automated recurring runs"], models: ["⚙️ Settings & Integrations", "Local & BYOK Cloud Models, Browser Setup & Staging"] };
-    const [t, s] = titles[state.activeTab] || ["Local Bot Studio", ""];
+    const [t, s] = titles[state.activeTab] || ["Cuddybots", ""];
     $("#topbar-title").textContent = t;
     $("#topbar-sub").textContent = s;
   }
@@ -1475,8 +1475,8 @@ const QUICK_PROMPTS = {
 function exportChatMarkdown() {
   const bot = getBot(state.activeBotId);
   const chat = state.chats.find((c) => c.id === state.activeChatId);
-  const title = (chat ? chat.title : "Local Bot Studio Chat");
-  const lines = ["# " + title, "", "Exported from Local Bot Studio on " + new Date().toLocaleString(), ""];
+  const title = (chat ? chat.title : "Cuddybots Chat");
+  const lines = ["# " + title, "", "Exported from Cuddybots on " + new Date().toLocaleString(), ""];
   for (const m of state.currentMessages) {
     const who = m.role === "user" ? "You" : (m.sender_name || (bot ? bot.name : "Bot"));
     lines.push("## " + who);
@@ -2400,8 +2400,8 @@ function renderUsage(data) {
   set("#usage-cloud-all", fmtInt(ca.total_tokens) + (ca.total_tokens ? (" (" + fmtInt(ca.input_tokens) + " in / " + fmtInt(ca.output_tokens) + " out)") : ""));
   if (data.rates) set("#usage-rates", "Estimate vs $" + data.rates.input_usd_per_m + " / 1M input + $" + data.rates.output_usd_per_m + " / 1M output cloud rates.");
   const tipCopy = saved > 0
-    ? ("You kept " + fmtUsd(saved) + " out of a cloud API bill. Local Bot Studio stays free, so if it saved you real money, toss an optional tip in the jar to help Launch Tavern fund ongoing updates and local AI tools.")
-    : "Local Bot Studio stays free with no token fees. Optional tips help Launch Tavern fund ongoing updates and local AI tools.";
+    ? ("You kept " + fmtUsd(saved) + " out of a cloud API bill. Cuddybots stays free, so if it saved you real money, toss an optional tip in the jar. Tips fund ongoing updates and new local AI tools.")
+    : "Cuddybots stays free with no token fees. Tips fund ongoing updates and new local AI tools.";
   set("#usage-tip-text", tipCopy);
 }
 
@@ -2579,13 +2579,13 @@ function drawRigCard(card) {
   ctx.beginPath(); ctx.moveTo(60, 600); ctx.lineTo(W - 60, 600); ctx.stroke();
   ctx.fillStyle = "#f5b942";
   ctx.font = "700 26px 'Segoe UI', Inter, Arial, sans-serif";
-  ctx.fillText("Local Bot Studio by Launch Tavern · launchtavern.com/local-bot-studio", 60, 640);
+  ctx.fillText("Cuddybots by Launch Tavern · cuddybots.com", 60, 640);
 }
 
 function rigStatsText(card) {
   const na = (v, suffix) => (v === null || v === undefined ? "N/A" : v + suffix);
   return [
-    "Local Bot Studio by Launch Tavern - Rig Score Card",
+    "Cuddybots by Launch Tavern - Rig Score Card",
     "Model: " + stripEndpointText(card.model_name),
     "GPU: " + (card.gpu_name || "N/A"),
     "Rig score: " + card.score,
@@ -2597,7 +2597,7 @@ function rigStatsText(card) {
     "Peak CPU temp: " + na(card.peak_cpu_temp_c, " C"),
     "Peak VRAM: " + (card.peak_vram_used_gb === null ? "N/A" : card.peak_vram_used_gb.toFixed(1) + " GB"),
   ].concat(card.results.map((r) => r.label + ": " + (r.ok ? Number(r.tok_s).toFixed(1) + " tok/s, TTFT " + r.ttft_ms + " ms, " + r.output_tokens + " tokens" : "failed (" + (r.error || "error") + ")")))
-   .concat(["launchtavern.com/local-bot-studio"]).join("\n");
+   .concat(["cuddybots.com"]).join("\n");
 }
 
 async function runBenchmark() {
@@ -2672,7 +2672,7 @@ function downloadRigPng() {
     if (!blob) { toast("Could not create PNG"); return; }
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "local-bot-studio-rig-score.png";
+    a.download = "cuddybots-rig-score.png";
     document.body.appendChild(a);
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
@@ -3836,12 +3836,12 @@ function drawArenaCard(result) {
   // Footer brand line (exact approved string)
   ctx.fillStyle = "#94a3b8";
   ctx.font = "600 15px system-ui, -apple-system, Segoe UI, sans-serif";
-  ctx.fillText("Local Bot Studio by Launch Tavern | Free at launchtavern.com/local-bot-studio", 48, H - 28);
+  ctx.fillText("Cuddybots by Launch Tavern | Free at cuddybots.com", 48, H - 28);
 
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v2.0.5  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.1.0  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 
@@ -3856,10 +3856,10 @@ function downloadArenaPng() {
   const canvas = $("#arena-canvas");
   if (!canvas) return;
   const a = document.createElement("a");
-  a.download = "local-bot-studio-arena-card.png";
+  a.download = "cuddybots-arena-card.png";
   a.href = canvas.toDataURL("image/png");
   a.click();
-  toast("Downloaded local-bot-studio-arena-card.png");
+  toast("Downloaded cuddybots-arena-card.png");
 }
 
 async function runArenaComparison() {
@@ -4083,7 +4083,7 @@ async function exportChatJson() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "local-bot-studio-chat-" + state.activeChatId + ".json";
+    a.download = "cuddybots-chat-" + state.activeChatId + ".json";
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast("Exported chat as JSON");
@@ -4782,7 +4782,7 @@ function renderUpdateNotice(data) {
     return;
   }
   const parts = [];
-  if (updateAvailable && data.latest_version) parts.push("Local Bot Studio v" + String(data.latest_version) + " is available.");
+  if (updateAvailable && data.latest_version) parts.push("Cuddybots v" + String(data.latest_version) + " is available.");
   if (notice) parts.push(notice);
   if (!parts.length) {
     banner.classList.add("hidden");

@@ -1,7 +1,7 @@
 {
-  "name": "Local Bot Studio",
-  "short_name": "Bot Studio",
-  "description": "Private local AI bot studio and mobile control by Launch Tavern.",
+  "name": "Cuddybots",
+  "short_name": "Cuddybots",
+  "description": "Cuddybots: your local AI bot studio and mobile control by Launch Tavern.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -13,13 +13,19 @@
       "src": "/icons/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
       "src": "/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Local Bot Studio by Launch Tavern - launcher for macOS (Apple Silicon & Intel) and Linux
+# Cuddybots by Launch Tavern - launcher for macOS (Apple Silicon & Intel) and Linux
 cd "$(dirname "$0")"
 
 if [ ! -x ".venv/bin/python" ]; then
-  echo " First run: setting up Local Bot Studio..."
+  echo " First run: setting up Cuddybots..."
   bash ./install.sh || true
 fi
 
@@ -22,7 +22,7 @@ fi
 export BOT_STUDIO_PORT="${BOT_STUDIO_PORT:-8765}"
 URL="http://127.0.0.1:${BOT_STUDIO_PORT}"
 
-echo " Starting Local Bot Studio on ${URL}"
+echo " Starting Cuddybots on ${URL}"
 "$PY" server.py &
 SERVER_PID=$!
 

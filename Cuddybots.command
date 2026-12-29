@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local Bot Studio by Launch Tavern - double-click launcher for macOS Finder
+# Cuddybots by Launch Tavern - double-click launcher for macOS Finder
 cd "$(dirname "$0")"
 
 if [ ! -x ".venv/bin/python" ]; then

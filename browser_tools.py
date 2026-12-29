@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local Bot Studio v1.6: Headless Browser (Edge/Chrome), HTML Table/Product Extractor,
+Cuddybots v2.1.0: Headless Browser (Edge/Chrome), HTML Table/Product Extractor,
 and Pure-Python Rich File Extractors (.xlsx, .pdf, .csv/.tsv, images).
 Pure Python 3 stdlib (zero external dependencies; uses optional pypdf/fitz if present).
 Security invariants:

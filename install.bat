@@ -1,13 +1,13 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Local Bot Studio - Install
+title Cuddybots - Install
 
 set "NO_PAUSE=0"
 if /I "%~1"=="--no-pause" set "NO_PAUSE=1"
 
 echo.
-echo  Local Bot Studio by Launch Tavern - Install
+echo  Cuddybots by Launch Tavern - Install
 echo  ------------------------------------------
 echo.
 
@@ -71,13 +71,13 @@ if errorlevel 1 (
 ".venv\Scripts\python.exe" -c "import pypdf" >nul 2>nul
 if errorlevel 1 (
   echo.
-  echo  The PDF reader pypdf could not be installed. Local Bot Studio still runs,
+  echo  The PDF reader pypdf could not be installed. Cuddybots still runs,
   echo  but PDFs may not index until you run: .venv\Scripts\python.exe -m pip install pypdf
 )
 
 if "%NO_PAUSE%"=="0" (
   echo.
-  echo  Done! Double-click start.bat to open Local Bot Studio.
+  echo  Done! Double-click start.bat to open Cuddybots.
   echo.
   pause
 )

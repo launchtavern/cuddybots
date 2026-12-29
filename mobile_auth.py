@@ -1,10 +1,11 @@
-"""Local Bot Studio v2.0.4 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
+"""Cuddybots v2.1.0 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import ipaddress
+import os
 import secrets
 import socket
 import subprocess
@@ -30,6 +31,19 @@ _rate_lock = threading.Lock()
 _pair_lock = threading.Lock()
 _failed_attempts: dict[str, list[float]] = {}  # ip -> list of failure monotonic timestamps
 _global_pair_failures = 0
+NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+NET_CACHE_TTL_SECONDS = 45.0
+_net_cache_lock = threading.Lock()
+_net_cache_data: Optional[dict[str, Any]] = None
+_net_cache_ts: float = 0.0
+
+
+def invalidate_network_cache() -> None:
+    """Clear the cached network address lookup so the next call re-probes immediately."""
+    global _net_cache_data, _net_cache_ts
+    with _net_cache_lock:
+        _net_cache_data = None
+        _net_cache_ts = 0.0
 
 
 # ---------------- Pure-Python QR Code (Byte Mode, ECC Level M, Versions 1-10) ----------------
@@ -401,8 +415,15 @@ def _is_private_lan_ip(ip_str: str) -> bool:
         return False
 
 
-def detect_network_addresses() -> dict[str, Any]:
-    """Detect local Home Wi-Fi (LAN) IP and optional Tailscale IP locally."""
+def detect_network_addresses(force_refresh: bool = False) -> dict[str, Any]:
+    """Detect local Home Wi-Fi (LAN) IP and optional Tailscale IP locally (cached with TTL)."""
+    global _net_cache_data, _net_cache_ts
+    now_mono = time.monotonic()
+    if not force_refresh:
+        with _net_cache_lock:
+            if _net_cache_data is not None and (now_mono - _net_cache_ts) < NET_CACHE_TTL_SECONDS:
+                return dict(_net_cache_data)
+
     lan_ip = ""
     tailscale_ip = ""
 
@@ -422,23 +443,32 @@ def detect_network_addresses() -> dict[str, Any]:
         except Exception:
             pass
 
-    # 2. Check Tailscale CLI if available
+    # 2. Check Tailscale CLI if available (never flash a console window on Windows)
     if not tailscale_ip:
-        try:
-            proc = subprocess.run(
-                ["tailscale", "ip", "-4"],
-                capture_output=True,
-                text=True,
-                timeout=1.0,
-            )
-            if proc.returncode == 0:
-                for line in (proc.stdout or "").splitlines():
-                    cand = line.strip()
-                    if _is_tailscale_ip(cand):
-                        tailscale_ip = cand
-                        break
-        except Exception:
-            pass
+        ts_cmds = [["tailscale", "ip", "-4"]]
+        if os.name == "nt":
+            win_ts = r"C:\Program Files\Tailscale\tailscale.exe"
+            if os.path.isfile(win_ts):
+                ts_cmds.append([win_ts, "ip", "-4"])
+        for cmd in ts_cmds:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                    creationflags=NO_WINDOW_FLAGS,
+                )
+                if proc.returncode == 0:
+                    for line in (proc.stdout or "").splitlines():
+                        cand = line.strip()
+                        if _is_tailscale_ip(cand):
+                            tailscale_ip = cand
+                            break
+                if tailscale_ip:
+                    break
+            except Exception:
+                continue
 
     # 3. Fallback interface scan via hostname resolution
     try:
@@ -451,12 +481,16 @@ def detect_network_addresses() -> dict[str, Any]:
     except Exception:
         pass
 
-    return {
+    result = {
         "lan_ip": lan_ip,
         "tailscale_ip": tailscale_ip,
         "tailscale_detected": bool(tailscale_ip),
         "hostname": socket.gethostname(),
     }
+    with _net_cache_lock:
+        _net_cache_data = dict(result)
+        _net_cache_ts = time.monotonic()
+    return result
 
 
 # ---------------- Mobile Config & Pairing Credentials ----------------
@@ -573,6 +607,7 @@ def get_mobile_status(port: int, current_bind_host: str, force_rotate: bool = Fa
 
 
 def set_mobile_config(enabled: Optional[bool] = None, network_mode: Optional[str] = None) -> None:
+    invalidate_network_cache()
     if enabled is not None:
         db.set_setting("mobile_access_enabled", bool(enabled))
         if enabled:

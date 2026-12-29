@@ -1,4 +1,4 @@
-"""Local Knowledge Base for Local Bot Studio (v2.0.4).
+"""Local Knowledge Base for Cuddybots (v2.1.0).
 
 Zero-Docker document search: PDFs, TXT, Markdown, CSV, JSON, HTML and more are
 extracted, chunked, and indexed in SQLite FTS5 (BM25). Optional local embeddings
@@ -428,25 +428,27 @@ def index_bytes(filename: str, data: bytes, source_path: str = "") -> dict:
     if embeddings_enabled():
         embeddings = embed_texts([c for _, c in chunks], timeout=120)
     conn = db.get_conn()
-    init_kb_tables(conn)
-    # Replace an earlier copy of the same file (same name + source) so re-indexing stays clean.
-    old = conn.execute("SELECT id FROM kb_documents WHERE filename = ? AND source_path = ?", (filename, source_path or "")).fetchall()
-    for r in old:
-        _delete_doc(conn, r["id"])
-    doc_id = _new_id("kbdoc")
-    has_fts = fts_available(conn)
-    for idx, (pnum, content) in enumerate(chunks):
-        cid = _new_id("kbchunk")
-        emb = json.dumps(embeddings[idx]) if embeddings and idx < len(embeddings) and embeddings[idx] else None
-        conn.execute("INSERT INTO kb_chunks (id, doc_id, chunk_index, page_num, content, embedding_json) VALUES (?, ?, ?, ?, ?, ?)", (cid, doc_id, idx, pnum, content, emb))
-        if has_fts:
-            conn.execute("INSERT INTO kb_chunks_fts (content, chunk_id, doc_id) VALUES (?, ?, ?)", (content, cid, doc_id))
-    conn.execute(
-        "INSERT INTO kb_documents (id, filename, source_path, file_type, page_count, chunk_count, char_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (doc_id, filename, source_path or "", ext.lstrip("."), len(pages), len(chunks), sum(len(p) for p in pages), _now()),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        init_kb_tables(conn)
+        # Replace an earlier copy of the same file (same name + source) so re-indexing stays clean.
+        old = conn.execute("SELECT id FROM kb_documents WHERE filename = ? AND source_path = ?", (filename, source_path or "")).fetchall()
+        for r in old:
+            _delete_doc(conn, r["id"])
+        doc_id = _new_id("kbdoc")
+        has_fts = fts_available(conn)
+        for idx, (pnum, content) in enumerate(chunks):
+            cid = _new_id("kbchunk")
+            emb = json.dumps(embeddings[idx]) if embeddings and idx < len(embeddings) and embeddings[idx] else None
+            conn.execute("INSERT INTO kb_chunks (id, doc_id, chunk_index, page_num, content, embedding_json) VALUES (?, ?, ?, ?, ?, ?)", (cid, doc_id, idx, pnum, content, emb))
+            if has_fts:
+                conn.execute("INSERT INTO kb_chunks_fts (content, chunk_id, doc_id) VALUES (?, ?, ?)", (content, cid, doc_id))
+        conn.execute(
+            "INSERT INTO kb_documents (id, filename, source_path, file_type, page_count, chunk_count, char_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (doc_id, filename, source_path or "", ext.lstrip("."), len(pages), len(chunks), sum(len(p) for p in pages), _now()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return {"ok": True, "filename": filename, "id": doc_id, "pages": len(pages), "chunks": len(chunks), "embedded": bool(embeddings)}
 
 
@@ -471,7 +473,10 @@ def index_folder(folder: str, recursive: bool = True) -> dict:
             break
         count += 1
         try:
-            res = index_bytes(p.name, p.read_bytes(), source_path=str(p))
+            if p.stat().st_size > MAX_FILE_BYTES:
+                res = {"ok": False, "filename": p.name, "error": "File is larger than the 60 MB limit."}
+            else:
+                res = index_bytes(p.name, p.read_bytes(), source_path=str(p))
         except Exception as e:
             res = {"ok": False, "filename": p.name, "error": str(e)}
         (indexed if res.get("ok") else errors).append(res)
@@ -488,25 +493,28 @@ def _delete_doc(conn, doc_id: str) -> None:
 
 def delete_document(doc_id: str) -> dict:
     conn = db.get_conn()
-    init_kb_tables(conn)
-    row = conn.execute("SELECT id FROM kb_documents WHERE id = ?", (doc_id,)).fetchone()
-    if not row:
+    try:
+        init_kb_tables(conn)
+        row = conn.execute("SELECT id FROM kb_documents WHERE id = ?", (doc_id,)).fetchone()
+        if not row:
+            return {"ok": False, "error": "Document not found."}
+        _delete_doc(conn, doc_id)
+        conn.commit()
+    finally:
         conn.close()
-        return {"ok": False, "error": "Document not found."}
-    _delete_doc(conn, doc_id)
-    conn.commit()
-    conn.close()
     return {"ok": True, "deleted": doc_id}
 
 
 def list_documents() -> dict:
     conn = db.get_conn()
-    init_kb_tables(conn)
-    docs = [dict(r) for r in conn.execute("SELECT * FROM kb_documents ORDER BY created_at DESC, filename ASC").fetchall()]
-    total_chunks = conn.execute("SELECT COUNT(*) FROM kb_chunks").fetchone()[0]
-    total_pages = conn.execute("SELECT COALESCE(SUM(page_count), 0) FROM kb_documents").fetchone()[0]
-    fts = fts_available(conn)
-    conn.close()
+    try:
+        init_kb_tables(conn)
+        docs = [dict(r) for r in conn.execute("SELECT * FROM kb_documents ORDER BY created_at DESC, filename ASC").fetchall()]
+        total_chunks = conn.execute("SELECT COUNT(*) FROM kb_chunks").fetchone()[0]
+        total_pages = conn.execute("SELECT COALESCE(SUM(page_count), 0) FROM kb_documents").fetchone()[0]
+        fts = fts_available(conn)
+    finally:
+        conn.close()
     try:
         import pypdf  # noqa
         has_pypdf = True
@@ -549,70 +557,72 @@ def search(query: str, limit: int = 6) -> dict:
     if not query:
         return {"ok": False, "error": "Enter a search query.", "results": []}
     conn = db.get_conn()
-    init_kb_tables(conn)
-    terms = _query_terms(query)
-    scored = {}
-    mode = "fts5"
-    if fts_available(conn) and terms:
-        match = " OR ".join('"' + t.replace('"', '') + '"' for t in terms)
-        try:
-            rows = conn.execute(
-                "SELECT chunk_id, bm25(kb_chunks_fts) AS rank FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ? ORDER BY rank LIMIT 200",
-                (match,),
-            ).fetchall()
-            for r in rows:
-                # bm25() is negative (lower is better); expose a clean positive relevance score.
-                scored[r["chunk_id"]] = max(abs(float(r["rank"])), 1e-6)
-        except sqlite3.OperationalError:
-            scored = {}
-    if not scored:
-        mode = "like"
-        like_rows = conn.execute("SELECT id, content FROM kb_chunks").fetchall()
-        for r in like_rows:
-            low = r["content"].lower()
-            hits = sum(low.count(t) for t in terms)
-            if hits:
-                scored[r["id"]] = float(hits)
-    hybrid = False
-    if embeddings_enabled():
-        qv = embed_texts([query])
-        if qv and qv[0]:
-            hybrid = True
-            emb_rows = conn.execute("SELECT id, embedding_json FROM kb_chunks WHERE embedding_json IS NOT NULL").fetchall()
-            sims = {}
-            for r in emb_rows:
-                try:
-                    sims[r["id"]] = _cosine(qv[0], json.loads(r["embedding_json"]))
-                except Exception:
-                    pass
-            if sims:
-                mx = max(scored.values()) if scored else 1.0
-                mn = min(scored.values()) if scored else 0.0
-                span = (mx - mn) or 1.0
-                combined = {}
-                for cid in set(scored) | {k for k, v in sims.items() if v > 0.3}:
-                    bm = ((scored[cid] - mn) / span) if cid in scored else 0.0
-                    combined[cid] = 0.6 * bm + 0.4 * max(0.0, sims.get(cid, 0.0))
-                scored = combined
-                mode = "hybrid"
-    results = []
-    if scored:
-        top = sorted(scored.items(), key=lambda kv: kv[1], reverse=True)[:limit]
-        for cid, score in top:
-            row = conn.execute(
-                "SELECT c.id, c.doc_id, c.page_num, c.chunk_index, c.content, d.filename, d.file_type FROM kb_chunks c JOIN kb_documents d ON d.id = c.doc_id WHERE c.id = ?",
-                (cid,),
-            ).fetchone()
-            if not row:
-                continue
-            results.append({
-                "chunk_id": row["id"], "doc_id": row["doc_id"], "filename": row["filename"], "file_type": row["file_type"],
-                "page_num": row["page_num"], "chunk_index": row["chunk_index"],
-                "snippet": _snippet(row["content"], terms), "content": row["content"],
-                "score": max(round(float(score), 3), 0.001),
-                "citation": f"[{row['filename']}, p. {row['page_num']}]",
-            })
-    conn.close()
+    try:
+        init_kb_tables(conn)
+        terms = _query_terms(query)
+        scored = {}
+        mode = "fts5"
+        if fts_available(conn) and terms:
+            match = " OR ".join('"' + t.replace('"', '') + '"' for t in terms)
+            try:
+                rows = conn.execute(
+                    "SELECT chunk_id, bm25(kb_chunks_fts) AS rank FROM kb_chunks_fts WHERE kb_chunks_fts MATCH ? ORDER BY rank LIMIT 200",
+                    (match,),
+                ).fetchall()
+                for r in rows:
+                    # bm25() is negative (lower is better); expose a clean positive relevance score.
+                    scored[r["chunk_id"]] = max(abs(float(r["rank"])), 1e-6)
+            except sqlite3.OperationalError:
+                scored = {}
+        if not scored:
+            mode = "like"
+            like_rows = conn.execute("SELECT id, content FROM kb_chunks").fetchall()
+            for r in like_rows:
+                low = r["content"].lower()
+                hits = sum(low.count(t) for t in terms)
+                if hits:
+                    scored[r["id"]] = float(hits)
+        hybrid = False
+        if embeddings_enabled():
+            qv = embed_texts([query])
+            if qv and qv[0]:
+                hybrid = True
+                emb_rows = conn.execute("SELECT id, embedding_json FROM kb_chunks WHERE embedding_json IS NOT NULL").fetchall()
+                sims = {}
+                for r in emb_rows:
+                    try:
+                        sims[r["id"]] = _cosine(qv[0], json.loads(r["embedding_json"]))
+                    except Exception:
+                        pass
+                if sims:
+                    mx = max(scored.values()) if scored else 1.0
+                    mn = min(scored.values()) if scored else 0.0
+                    span = (mx - mn) or 1.0
+                    combined = {}
+                    for cid in set(scored) | {k for k, v in sims.items() if v > 0.3}:
+                        bm = ((scored[cid] - mn) / span) if cid in scored else 0.0
+                        combined[cid] = 0.6 * bm + 0.4 * max(0.0, sims.get(cid, 0.0))
+                    scored = combined
+                    mode = "hybrid"
+        results = []
+        if scored:
+            top = sorted(scored.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+            for cid, score in top:
+                row = conn.execute(
+                    "SELECT c.id, c.doc_id, c.page_num, c.chunk_index, c.content, d.filename, d.file_type FROM kb_chunks c JOIN kb_documents d ON d.id = c.doc_id WHERE c.id = ?",
+                    (cid,),
+                ).fetchone()
+                if not row:
+                    continue
+                results.append({
+                    "chunk_id": row["id"], "doc_id": row["doc_id"], "filename": row["filename"], "file_type": row["file_type"],
+                    "page_num": row["page_num"], "chunk_index": row["chunk_index"],
+                    "snippet": _snippet(row["content"], terms), "content": row["content"],
+                    "score": max(round(float(score), 3), 0.001),
+                    "citation": f"[{row['filename']}, p. {row['page_num']}]",
+                })
+    finally:
+        conn.close()
     return {"ok": True, "query": query, "mode": mode, "hybrid": hybrid, "results": results}
 
 

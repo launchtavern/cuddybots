@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local Bot Studio v1.5: Pure Python 3 stdlib backend.
+Cuddybots v2.1.0: Pure Python 3 stdlib backend.
 Serves the single-page UI + REST API + SSE streaming chat + safe local tools + routines + tasks.
 """
 import errno
@@ -40,7 +40,7 @@ import ollama_manager
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "2.0.5"
+APP_VERSION = "2.1.0"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
@@ -850,7 +850,7 @@ def get_gpu_status() -> dict:
             if _local_srv_proc is not None and _local_srv_proc.poll() is None:
                 stop_local_srv_server()
                 thermal_stopped = True
-            warning = f"GPU reached {temp_c}C (above 85C safety limit). Stopped the local llama-server that Local Bot Studio started."
+            warning = f"GPU reached {temp_c}C (above 85C safety limit). Stopped the local llama-server that Cuddybots started."
         return {
             "available": True,
             "name": name,
@@ -1447,7 +1447,7 @@ def get_hardware_status(force_fresh: bool = False) -> dict:
             if _local_srv_proc is not None and _local_srv_proc.poll() is None:
                 stop_local_srv_server()
                 thermal_stopped = True
-                msg += " Stopped the local llama-server that Local Bot Studio started."
+                msg += " Stopped the local llama-server that Cuddybots started."
             else:
                 msg += " Consider pausing long runs or improving cooling."
         except Exception:
@@ -2729,7 +2729,7 @@ def get_activity_snapshot() -> dict:
 # ---------------- v1.2 Read-Only Web Tools ----------------
 
 WEB_TEXT_LIMIT = 24000
-WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 LocalBotStudio/1.2"
+WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Cuddybots/2.1.0"
 
 
 def _allow_local_fetch() -> bool:
@@ -5616,7 +5616,7 @@ def test_model_connection(model_row) -> dict:
         return {"ok": False, "latency_ms": 0, "error": "No API key saved yet. Add your API key in Settings."}
 
     try:
-        headers = {"User-Agent": "LocalBotStudio/1.0"}
+        headers = {"User-Agent": "Cuddybots/2.1.0"}
         if provider == "anthropic":
             url = "https://api.anthropic.com/v1/models"
             headers["x-api-key"] = api_key
@@ -6041,7 +6041,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
             "Content-Type": "application/json",
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
-            "User-Agent": "LocalBotStudio/1.8",
+            "User-Agent": "Cuddybots/2.1.0",
         }
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         resp = _open_upstream(req, timeout=180)
@@ -6137,7 +6137,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         if all_tools:
             payload["tools"] = all_tools
             payload["tool_choice"] = "auto"
-    headers = {"Content-Type": "application/json", "User-Agent": "LocalBotStudio/1.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -6373,7 +6373,7 @@ def check_for_update() -> dict:
             return _update_check_silent()
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "LocalBotStudio", "Accept": "application/json"},
+            headers={"User-Agent": "Cuddybots/2.1.0", "Accept": "application/json"},
             method="GET",
         )
         opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -6627,7 +6627,7 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
             req = urllib.request.Request(
                 _ollama_native_chat_url(base_url),
                 data=json.dumps(native_payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": "LocalBotStudio/1.0"},
+                headers={"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.0"},
                 method="POST",
             )
             resp = _open_upstream(req, timeout=300)
@@ -8109,7 +8109,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 if auth.get("minimal_health"):
                     return self.send_json({
                         "ok": True,
-                        "app": "Local Bot Studio",
+                        "app": "Cuddybots",
                         "version": APP_VERSION,
                         "mobile_auth_required": True,
                     })
@@ -8119,7 +8119,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 local_srv = check_local_srv_status()
                 return self.send_json({
                     "ok": True,
-                    "app": "Local Bot Studio",
+                    "app": "Cuddybots",
                     "version": APP_VERSION,
                     "bots_count": bots_cnt,
                     "knowledge_count": know_cnt,
@@ -8300,7 +8300,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(chat_row["title"] or "chat")).strip("-")[:50] or "chat"
                 if fmt == "json":
                     payload = json.dumps({
-                        "app": "Local Bot Studio",
+                        "app": "Cuddybots",
                         "version": APP_VERSION,
                         "exported_at": db.utc_now(),
                         "chat": dict(chat_row),
@@ -8314,7 +8314,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     self.end_headers()
                     self.wfile.write(payload)
                     return
-                lines = [f"# {chat_row['title'] or 'Chat Export'}", "", f"Exported from Local Bot Studio v{APP_VERSION}", ""]
+                lines = [f"# {chat_row['title'] or 'Chat Export'}", "", f"Exported from Cuddybots v{APP_VERSION}", ""]
                 for msg in disp:
                     role_lbl = "You" if msg.get("role") == "user" else "Assistant"
                     ts = msg.get("created_at") or ""
@@ -8373,8 +8373,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
 
             if path == "/api/browser/test-page":
                 html_doc = (
-                    "<!doctype html><html><head><meta charset='utf-8'><title>Local Bot Studio Browser Test</title></head>"
-                    "<body><h1>Local Bot Studio Browser Test</h1><p id='status'>Browser engine is working properly.</p>"
+                    "<!doctype html><html><head><meta charset='utf-8'><title>Cuddybots Browser Test</title></head>"
+                    "<body><h1>Cuddybots Browser Test</h1><p id='status'>Browser engine is working properly.</p>"
                     "<table><tr><th>Item</th><th>Value</th></tr><tr><td>Engine</td><td>Ready</td></tr></table></body></html>"
                 ).encode("utf-8")
                 self.send_response(200)
@@ -10147,11 +10147,11 @@ def main():
         in_use = (exc.errno == errno.EADDRINUSE) or (getattr(exc, "winerror", None) in (10048, 10013))
         if in_use:
             msg = (
-                f"Local Bot Studio is already running on port {PORT} (or another app is using port {PORT}). "
+                f"Cuddybots is already running on port {PORT} (or another app is using port {PORT}). "
                 f"Open http://127.0.0.1:{PORT} in your browser, or set BOT_STUDIO_PORT to another port."
             )
         else:
-            msg = f"Local Bot Studio could not bind to {ACTIVE_BIND_HOST}:{PORT}: {exc}"
+            msg = f"Cuddybots could not bind to {ACTIVE_BIND_HOST}:{PORT}: {exc}"
         if sys.stderr is not None:
             try:
                 print(msg, file=sys.stderr, flush=True)
@@ -10161,7 +10161,7 @@ def main():
     # pythonw.exe (hidden launch) has no stdout, so guard the startup message.
     if sys.stdout is not None:
         try:
-            print(f"Local Bot Studio v{APP_VERSION} listening on http://{ACTIVE_BIND_HOST}:{PORT}", flush=True)
+            print(f"Cuddybots v{APP_VERSION} listening on http://{ACTIVE_BIND_HOST}:{PORT}", flush=True)
         except Exception:
             pass
     try:

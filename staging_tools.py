@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Local Bot Studio - Staging, optional Hostinger Staging MCP, WordPress Staging & SEO/AEO Auditor.
+Cuddybots - Staging, optional Hostinger Staging MCP, WordPress Staging & SEO/AEO Auditor.
 Pure Python 3.12 stdlib. Zero external dependencies.
 Security invariants:
   - Staging-only: hard-blocks live production domains, deletes, and WordPress Replace.
@@ -1223,7 +1223,7 @@ def _call_hostinger_mcp(mcp_tool: str, arguments: dict, timeout: int = 35):
             "params": {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "local-bot-studio", "version": "1.3.0"},
+                "clientInfo": {"name": "cuddybots", "version": "2.1.0"},
             },
         })
         init_r = read_resp(1)
@@ -1394,7 +1394,7 @@ def verify_staging_url(url: str, check_public_url_fn=None, allow_local: bool = F
             return {"ok": False, "url": target, "error": pub_err}
     req = urllib.request.Request(
         target,
-        headers={"User-Agent": "LocalBotStudio-Verifier/1.9", "Accept": "text/html,*/*;q=0.8"},
+        headers={"User-Agent": "Cuddybots-Verifier/2.1.0", "Accept": "text/html,*/*;q=0.8"},
         method="GET",
     )
     try:
@@ -1468,7 +1468,7 @@ def test_wpstaging_staging(cfg: dict, check_public_url_fn) -> dict:
     user = (cfg.get("username") or "").strip()
     pwd = (cfg.get("app_password") or "").strip()
     endpoint = norm_or_err + ("/wp-json/wp/v2/" + "users" + "/me" if (user and pwd) else "/wp-json/")
-    headers = {"User-Agent": "LocalBotStudio/1.3", "Accept": "application/json"}
+    headers = {"User-Agent": "Cuddybots/2.1.0", "Accept": "application/json"}
     if user and pwd:
         tok = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {tok}"

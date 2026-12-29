@@ -1,4 +1,4 @@
-"""Local Bot Studio v2.0.4 - 1-Click Ollama Model Downloader & VRAM Fit Badges."""
+"""Cuddybots v2.1.0 - 1-Click Ollama Model Downloader & VRAM Fit Badges."""
 
 from __future__ import annotations
 
@@ -390,7 +390,7 @@ def _pull_worker(base_url: str, model_tag: str) -> None:
         method="POST",
     )
     try:
-        resp = ollama_urlopen(req, timeout=15)
+        resp = ollama_urlopen(req, timeout=120)
         with _pull_lock:
             _pull_active_resp = resp
         while True:

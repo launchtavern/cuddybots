@@ -1,13 +1,17 @@
-/* Local Bot Studio v2.0.5 - Safe Network-First Service Worker (allowlisted shell assets only) */
-const CACHE_NAME = "lbs-shell-v205";
+/* Cuddybots v2.1.0 - Safe Network-First Service Worker (allowlisted shell assets only) */
+const CACHE_NAME = "cuddybots-shell-v210";
 const SHELL_ASSETS = [
   "/",
-  "/styles.css?v=205",
-  "/app.js?v=205",
+  "/styles.css?v=210",
+  "/app.js?v=210",
   "/manifest.json",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
-  "/icons/apple-touch-icon.png"
+  "/icons/apple-touch-icon.png",
+  "/icons/icon-maskable-512.png",
+  "/icons/favicon.svg",
+  "/icons/favicon-32.png",
+  "/icons/favicon.ico"
 ];
 const ALLOWED_SHELL_KEYS = new Set(SHELL_ASSETS);
 
