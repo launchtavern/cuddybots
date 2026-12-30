@@ -6,6 +6,8 @@
 
 For the exact current ZIP size and SHA-256 checksum, see the [latest GitHub release](https://github.com/launchtavern/cuddybots/releases/latest).
 
+Get one free email every week from Launch Tavern: [Launch Tavern newsletter](https://launchtavern.com/newsletter/)
+
 ## What is new in v2.1.0
 
 - **New name, same studio:** Local Bot Studio is now **Cuddybots** at [cuddybots.com](https://cuddybots.com/).
