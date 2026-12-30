@@ -19,7 +19,7 @@ Get one free email every week from Launch Tavern: [Launch Tavern newsletter](htt
 - **Pre-made bots + custom bot builder:** Start immediately with built-in specialists (research, writing, SEO, coding, store operations) or create custom bots with their own instructions, models, and tool permissions.
 - **Built-in Bot Store + Submit to Store:** Install starter bots, skills, and MCP connectors in one click, or submit your own via GitHub.
 - **Tools with approval controls:** Web search and fetch, CSV and PDF analysis (23 upload formats), WooCommerce and Shopify catalog exports (up to 10,000 products), SEO URL audits, local browser automation, and email drafting with human approval.
-- **All local engines supported:** Works with Ollama (plus 1-click model downloads with VRAM fit badges), LM Studio, llama.cpp, vLLM, KoboldCpp, LocalAI, and Strata, alongside optional cloud API keys.
+- **Eight local engines supported:** Works with eight local engines: Ollama (plus 1-click model downloads with VRAM fit badges), LM Studio, llama.cpp, Strata, Magnitude, vLLM, KoboldCpp and LocalAI, plus any OpenAI-compatible server and optional cloud API keys.
 - **Live GPU/CPU telemetry + Benchmark My Rig:** Watch real-time GPU/CPU temperature, VRAM, power draw, and tokens per second, and run a 3-prompt benchmark to generate a shareable Rig Score Card.
 - **Voice + 6 themes:** Built-in voice input and Read Aloud, plus 6 switchable themes including dark and light modes.
 - **Mobile Control PWA + QR Code Pairing:** Opt-in phone control over your local network or Tailscale with QR pairing and Add to Home Screen support.
