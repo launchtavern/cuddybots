@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cuddybots v2.1.1 - Lightweight JSON-RPC 2.0 MCP Client.
+Cuddybots v2.1.2 - Lightweight JSON-RPC 2.0 MCP Client.
 Supports:
   - stdio transport (NDJSON and Content-Length framing)
   - HTTP / Streamable HTTP & SSE transport
@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 MCP_PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "Cuddybots", "version": "2.1.1"}
+CLIENT_INFO = {"name": "Cuddybots", "version": "2.1.2"}
 
 READ_ONLY_PREFIXES = (
     "get_", "list_", "read_", "search_", "fetch", "query", "find_",
@@ -400,7 +400,7 @@ def call_http_mcp(
     base_headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
-        "User-Agent": "Cuddybots/2.1.1",
+        "User-Agent": "Cuddybots/2.1.2",
     }
     for k, v in (headers_in or {}).items():
         if k and v is not None:

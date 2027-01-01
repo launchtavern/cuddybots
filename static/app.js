@@ -272,7 +272,7 @@ function switchTab(tab) {
   if (tab === "tasks") loadTasks();
   if (tab === "knowledge") loadKnowledgeAndMemories();
   if (tab === "routines") loadRoutines();
-  if (tab === "models") { renderModels(); loadIntegrations(); loadBrowserStatus(); }
+  if (tab === "models") { renderModels(); loadIntegrations(); loadBrowserStatus(); loadAgentSettings(); }
   $("#sidebar").classList.remove("open");
 }
 
@@ -326,10 +326,16 @@ function updateChatModelBadge(modelId) {
 
 function populateModelSelects() {
   const sel = $("#chat-model-select");
-  sel.innerHTML = state.models.map((m) => {
-    const tag = m.is_local ? "[Local] " : "[Cloud] ";
-    return '<option value="' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m)) + "</option>";
-  }).join("");
+  if (!state.models.length) {
+    sel.innerHTML = '<option value="" disabled selected>No models detected — Open Settings</option>';
+    const hint = $("#composer-hint");
+    if (hint) hint.textContent = "No models detected yet. Start Ollama or llama-server, or add a cloud key in Settings.";
+  } else {
+    sel.innerHTML = state.models.map((m) => {
+      const tag = m.is_local ? "[Local] " : "[Cloud] ";
+      return '<option value="' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m)) + "</option>";
+    }).join("");
+  }
   populateHeaderModelSelect();
   updateChatModelBadge(sel.value);
   if (typeof populateArenaModelSelects === "function") populateArenaModelSelects();
@@ -356,7 +362,7 @@ function populateHeaderModelSelect() {
     }
     htmlStr += "</optgroup>";
   }
-  hsel.innerHTML = htmlStr;
+  hsel.innerHTML = htmlStr || '<option value="" disabled selected>No models — Open Settings</option>';
   const chat = state.chats.find((c) => c.id === state.activeChatId);
   const activeMid = (chat && chat.model_id) || $("#chat-model-select").value || "local-llama";
   if (ggufs.length && activeMid === "local-llama" && state.local_srvStatus && state.local_srvStatus.active_variant) {
@@ -589,11 +595,45 @@ async function sendChatMessage(e) {
   const renderStreamErrorHtml = (errPayload) => {
     const msg = (errPayload && errPayload.error) ? String(errPayload.error) : String(errPayload || "Unknown error");
     const isOff = !!(errPayload && errPayload.offline);
-    const btn = isOff
-      ? ' <button type="button" class="btn btn-sm btn-secondary lbs-switch-model-btn" style="margin-left:8px;vertical-align:middle">Switch Model</button>'
-      : "";
+    const needsSettings = !!(errPayload && (errPayload.code === "no_models" || errPayload.bad_key || /API key|Settings/i.test(msg)));
+    let btns = "";
+    if (isOff) {
+      btns += ' <button type="button" class="btn btn-sm btn-secondary lbs-switch-model-btn">Switch Model</button>';
+    }
+    if (needsSettings) {
+      btns += ' <button type="button" class="btn btn-sm btn-secondary lbs-open-settings-btn">Open Settings</button>';
+    }
+    btns += ' <button type="button" class="btn btn-sm btn-secondary lbs-retry-msg-btn">Retry</button>';
     return '<div class="stream-error-banner" role="alert" style="color:var(--danger);font-weight:500;line-height:1.45">' +
-      (isOff ? "<strong>Model server offline:</strong> " : "") + escHtml(msg) + btn + "</div>";
+      (isOff ? "<strong>Model server offline:</strong> " : "") + escHtml(msg) + btns + "</div>";
+  };
+  const wireStreamErrorButtons = (containerEl) => {
+    if (!containerEl) return;
+    const swBtn = containerEl.querySelector(".lbs-switch-model-btn");
+    if (swBtn) {
+      swBtn.onclick = () => {
+        const sel = $("#chat-model-select") || $("#header-model-select");
+        if (sel) { sel.focus(); sel.scrollIntoView({ behavior: "smooth", block: "center" }); }
+      };
+    }
+    const setBtn = containerEl.querySelector(".lbs-open-settings-btn");
+    if (setBtn) {
+      setBtn.onclick = () => {
+        const navBtn = document.querySelector('.nav-btn[data-tab="models"]');
+        if (navBtn) navBtn.click();
+      };
+    }
+    const retryBtn = containerEl.querySelector(".lbs-retry-msg-btn");
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        const inpEl = $("#chat-input");
+        if (inpEl && !state.streaming) {
+          inpEl.value = text;
+          inpEl.focus();
+          $("#chat-form").requestSubmit();
+        }
+      };
+    }
   };
   try {
     const res = await fetch("/api/chats/" + encodeURIComponent(streamChatId) + "/stream", {
@@ -609,7 +649,12 @@ async function sendChatMessage(e) {
       }
       throw new Error((errData && errData.error) || "Session expired or revoked. Pair this device again.");
     }
-    if (!res.ok) throw new Error("Stream error HTTP " + res.status);
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      const errObj = new Error((errJson && errJson.error) || ("Stream error HTTP " + res.status));
+      errObj.payload = errJson || { error: errObj.message };
+      throw errObj;
+    }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
@@ -663,13 +708,7 @@ async function sendChatMessage(e) {
         '<div class="msg-row assistant error-notice" id="' + errRowId + '"><div class="msg-meta"><span>' +
         escHtml((activeBot ? activeBot.emoji + " " + activeBot.name : "Bot")) +
         '</span></div><div class="msg-bubble">' + renderStreamErrorHtml(streamError) + "</div></div>");
-      const swBtn = document.querySelector("#" + errRowId + " .lbs-switch-model-btn");
-      if (swBtn) {
-        swBtn.onclick = () => {
-          const sel = $("#chat-model-select") || $("#header-model-select");
-          if (sel) { sel.focus(); sel.scrollIntoView({ behavior: "smooth", block: "center" }); }
-        };
-      }
+      wireStreamErrorButtons(document.getElementById(errRowId));
       scrollChatBottom();
     } else if ($("#chat-tts-toggle") && $("#chat-tts-toggle").checked && acc.trim()) {
       speakText(acc);
@@ -685,7 +724,10 @@ async function sendChatMessage(e) {
       if (rowEl) rowEl.querySelector(".stream-bubble").innerHTML = "<em>Connection paused in background. Refreshing chat when you return...</em>";
     } else {
       const rowEl = document.getElementById(streamId);
-      if (rowEl) rowEl.querySelector(".stream-bubble").innerHTML = renderStreamErrorHtml({ error: err.message });
+      if (rowEl) {
+        rowEl.querySelector(".stream-bubble").innerHTML = renderStreamErrorHtml(err.payload || { error: err.message });
+        wireStreamErrorButtons(rowEl);
+      }
     }
   } finally {
     state.streaming = false;
@@ -736,6 +778,8 @@ function openBotModal(bot = null) {
     if (isEdit) await api("/api/bots/" + bot.id, { method: "PUT", body: JSON.stringify(payload) });
     else await api("/api/bots", { method: "POST", body: JSON.stringify(payload) });
     closeModal(); toast(isEdit ? "Bot updated" : "Bot created"); await loadBotsAndModels();
+  if (typeof bindMicDeviceEvents === "function") bindMicDeviceEvents();
+  if (typeof loadAgentSettings === "function") loadAgentSettings();
   };
   const delBtn = $("#bm-delete");
   if (delBtn) delBtn.onclick = async () => {
@@ -1277,12 +1321,276 @@ function micProblemMessage(text, statusText) {
   micToast(text);
 }
 
+// v2.1.2 Local-first speech-to-text (faster-whisper) with mic picker, live input level meter,
+// devicechange auto-reacquire, 8-second silence hint, and browser SpeechRecognition fallback.
+let micSelectedDeviceId = safeStorageGet("cuddy_mic_device_id") || "default";
+let micActiveLabel = "your microphone";
+let micSilenceTimer = null;
+let micMediaStream = null;
+let micAudioCtx = null;
+let micAnalyser = null;
+let micProcessor = null;
+let micPcmChunks = [];
+let micSampleRate = 16000;
+let micPeakLevel = 0;
+let micMeterRaf = null;
+let micMode = "local"; // "local" | "browser"
+let micLocalRecording = false;
+let micHeardAnySpeech = false;
+let micBrowserGotResult = false;
+let micDeviceChangeBound = false;
+let micSpeechStatusCache = null;
+
+function shortMicName(label) {
+  const s = String(label || "microphone").trim();
+  return s.length > 28 ? s.slice(0, 25) + "..." : s;
+}
+
+function setMicMeterVisible(show, levelPct) {
+  const wrap = $("#mic-level-wrap");
+  const bar = $("#mic-level-bar");
+  if (!wrap || !bar) return;
+  if (!show) {
+    wrap.classList.add("hidden");
+    bar.style.width = "4%";
+    return;
+  }
+  wrap.classList.remove("hidden");
+  const pct = Math.max(4, Math.min(100, Math.round(levelPct || 0)));
+  bar.style.width = pct + "%";
+}
+
+function clearMicSilenceTimer() {
+  if (micSilenceTimer) { clearTimeout(micSilenceTimer); micSilenceTimer = null; }
+}
+
+async function fetchLocalSpeechStatus(force) {
+  if (!force && micSpeechStatusCache) return micSpeechStatusCache;
+  try {
+    const res = await fetch("/api/speech/status");
+    if (res.ok) {
+      micSpeechStatusCache = await res.json();
+      return micSpeechStatusCache;
+    }
+  } catch (_) {}
+  return { available: false, state: "unavailable" };
+}
+
+async function refreshMicDevices() {
+  const sel = $("#mic-device-select");
+  if (!sel || !navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") return [];
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    const mics = devs.filter((d) => d.kind === "audioinput");
+    if (!mics.length) {
+      sel.classList.add("hidden");
+      return [];
+    }
+    const prev = micSelectedDeviceId || "default";
+    sel.innerHTML = mics.map((d, idx) => {
+      const id = d.deviceId || ("mic-" + idx);
+      const lbl = (d.label && d.label.trim()) ? d.label.trim() : (id === "default" ? "Default Microphone" : ("Microphone " + (idx + 1)));
+      return '<option value="' + escHtml(id) + '">' + escHtml(shortMicName(lbl)) + "</option>";
+    }).join("");
+    const hasPrev = mics.some((d) => d.deviceId === prev);
+    if (hasPrev) {
+      sel.value = prev;
+    } else {
+      micSelectedDeviceId = mics[0].deviceId || "default";
+      sel.value = micSelectedDeviceId;
+      safeStorageSet("cuddy_mic_device_id", micSelectedDeviceId);
+    }
+    const chosen = mics.find((d) => d.deviceId === sel.value) || mics[0];
+    if (chosen && chosen.label) micActiveLabel = chosen.label;
+    sel.classList.remove("hidden");
+    return mics;
+  } catch (_) {
+    return [];
+  }
+}
+
+function bindMicDeviceEvents() {
+  if (micDeviceChangeBound) return;
+  micDeviceChangeBound = true;
+  const sel = $("#mic-device-select");
+  if (sel) {
+    sel.onchange = async () => {
+      micSelectedDeviceId = sel.value || "default";
+      safeStorageSet("cuddy_mic_device_id", micSelectedDeviceId);
+      const opt = sel.options[sel.selectedIndex];
+      if (opt && opt.textContent) micActiveLabel = opt.textContent;
+      if (micActive || micLocalRecording) {
+        stopMic(true);
+        setMicStatus("● Switching mic…");
+        setTimeout(() => toggleMic(), 150);
+      }
+    };
+  }
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === "function") {
+    navigator.mediaDevices.addEventListener("devicechange", async () => {
+      await refreshMicDevices();
+      if (micActive || micLocalRecording) {
+        stopMic(true);
+        setMicStatus("● Mic changed, reconnecting…");
+        setTimeout(() => toggleMic(), 250);
+      }
+    });
+  }
+  refreshMicDevices();
+}
+
+function cleanupLocalAudioNodes() {
+  if (micMeterRaf) { cancelAnimationFrame(micMeterRaf); micMeterRaf = null; }
+  setMicMeterVisible(false, 0);
+  if (micProcessor) {
+    try { micProcessor.disconnect(); } catch (_) {}
+    micProcessor = null;
+  }
+  if (micAnalyser) {
+    try { micAnalyser.disconnect(); } catch (_) {}
+    micAnalyser = null;
+  }
+  if (micAudioCtx) {
+    try { micAudioCtx.close(); } catch (_) {}
+    micAudioCtx = null;
+  }
+  if (micMediaStream) {
+    micMediaStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+    micMediaStream = null;
+  }
+}
+
+function encodePcmToWavBlob(chunks, inputSampleRate) {
+  let totalLen = 0;
+  for (const c of chunks) totalLen += c.length;
+  const merged = new Float32Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+  // Downsample to 16kHz mono for fast, tiny WAV upload
+  const targetRate = 16000;
+  let samples = merged;
+  if (inputSampleRate && inputSampleRate !== targetRate && merged.length > 1) {
+    const ratio = inputSampleRate / targetRate;
+    const outLen = Math.max(1, Math.round(merged.length / ratio));
+    samples = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const idx = Math.min(merged.length - 1, Math.floor(i * ratio));
+      samples[i] = merged[idx];
+    }
+  }
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+  let pos = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    pos += 2;
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+async function finishLocalMicAndTranscribe() {
+  const chunks = micPcmChunks.slice();
+  const srate = micSampleRate || 16000;
+  const peak = micPeakLevel;
+  const label = micActiveLabel || "your microphone";
+  micPcmChunks = [];
+  micLocalRecording = false;
+  micActive = false;
+  micStarting = false;
+  clearMicSilenceTimer();
+  cleanupLocalAudioNodes();
+  const btn = $("#btn-mic");
+  if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+
+  if (!chunks.length) {
+    micProblemMessage("No audio was recorded from " + label + ". Pick another mic or try again.", "● No audio recorded");
+    return;
+  }
+  if (peak < 0.004) {
+    micProblemMessage(
+      "No sound from " + label + ". Pick another mic, or reload the page/restart the browser if you just plugged one in.",
+      "● No sound from " + shortMicName(label)
+    );
+    return;
+  }
+
+  const wavBlob = encodePcmToWavBlob(chunks, srate);
+  const st = await fetchLocalSpeechStatus(true);
+  if (st && st.available && !st.cached && st.state !== "ready") {
+    setMicStatus("● Downloading local speech model (first use only)…");
+  } else {
+    setMicStatus("● Transcribing locally…");
+  }
+  try {
+    const res = await fetch("/api/speech/transcribe", {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav", "X-Filename": "dictation.wav" },
+      body: wavBlob,
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: "HTTP " + res.status }));
+    if (!res.ok || !data.ok) {
+      micProblemMessage(data.error || "Local speech transcription failed.", "● Transcription error");
+      return;
+    }
+    const text = String(data.text || "").trim();
+    if (!text) {
+      micProblemMessage(
+        data.detail || ("No speech was recognized from " + label + ". Check the level meter or pick another mic."),
+        "● No speech heard"
+      );
+      return;
+    }
+    const inp = $("#chat-input");
+    if (inp) {
+      inp.value = (micBaseText + text).trimStart();
+      inp.focus();
+    }
+    setMicStatus("");
+    if ($("#mic-autosend-toggle") && $("#mic-autosend-toggle").checked && inp && inp.value.trim() && !state.streaming) {
+      $("#chat-form").requestSubmit();
+    }
+  } catch (e) {
+    micProblemMessage("Could not transcribe locally: " + e.message, "● Transcription error");
+  }
+}
+
 function stopMic(keepStatus) {
   micStartToken++;
+  clearMicSilenceTimer();
   if (micAutoSendTimer) { clearTimeout(micAutoSendTimer); micAutoSendTimer = null; }
+  if (micMode === "local" && micLocalRecording) {
+    if (keepStatus) {
+      micLocalRecording = false;
+      micActive = false;
+      micStarting = false;
+      micPcmChunks = [];
+      cleanupLocalAudioNodes();
+      const b = $("#btn-mic");
+      if (b) { b.classList.remove("recording"); b.textContent = "🎤 Speak"; }
+      return;
+    }
+    finishLocalMicAndTranscribe();
+    return;
+  }
   if (recognition && (micActive || micStarting)) {
     try { recognition.stop(); } catch (_) {}
   }
+  cleanupLocalAudioNodes();
   micActive = false;
   micStarting = false;
   const btn = $("#btn-mic");
@@ -1297,11 +1605,11 @@ function micErrorMessage(code) {
     case "service-not-allowed":
       return ["The browser's speech service is not allowed. " + MIC_BROWSER_FALLBACK, "● Speech blocked by browser"];
     case "audio-capture":
-      return ["No microphone could be opened. Check that your mic is plugged in and selected under Windows Settings > System > Sound > Input, and that no other app has exclusive use of it.", "● No microphone"];
+      return ["No microphone could be opened. Check that your mic is plugged in and selected in the mic picker or Windows Settings > System > Sound > Input.", "● No microphone"];
     case "no-speech":
-      return ["No speech was heard. Check that the right microphone is selected (Windows Settings > System > Sound > Input), then click Speak and try again.", "● No speech heard"];
+      return ["No sound from " + micActiveLabel + ". Pick another mic, or reload the page/restart the browser if you just plugged one in.", "● No sound from " + shortMicName(micActiveLabel)];
     case "network":
-      return ["Speech recognition needs the browser's online speech service, and this browser could not reach it. " + MIC_BROWSER_FALLBACK, "● Speech service unreachable"];
+      return ["The browser's online speech service could not be reached (you may be offline or blocked by a firewall). Install faster-whisper (run install.bat) for 100% offline dictation, or press Win + H.", "● Speech network error"];
     case "language-not-supported":
       return ["This browser does not support English (en-US) dictation. " + MIC_BROWSER_FALLBACK, "● Language not supported"];
     case "bad-grammar":
@@ -1317,33 +1625,29 @@ function getUserMediaErrorMessage(err) {
     return ["Microphone permission was blocked. Click the lock/mic icon in the address bar, allow the microphone for localhost, then click Speak again. Also check Windows Settings > Privacy & security > Microphone.", "● Mic blocked"];
   }
   if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-    return ["No microphone was found. Plug in or enable your mic, then choose it under Windows Settings > System > Sound > Input.", "● No microphone"];
+    return ["No microphone was found. Plug in or enable your mic, then choose it in the mic picker or Windows Settings > System > Sound > Input.", "● No microphone"];
   }
   if (name === "NotReadableError" || name === "TrackStartError" || name === "AbortError") {
-    return ["The microphone could not be opened. It may be in use by another app (for example NVIDIA Broadcast, OBS, or a call). Close that app or pick another input under Windows Settings > System > Sound > Input, then try again.", "● Mic unavailable"];
+    return ["The microphone could not be opened. It may be in use by another app (for example OBS, Discord, or a call). Close that app or pick another mic, then try again.", "● Mic unavailable"];
   }
   if (name === "OverconstrainedError") {
-    return ["The selected microphone cannot be used. Pick a different input under Windows Settings > System > Sound > Input, then try again.", "● Mic unavailable"];
+    return ["The selected microphone cannot be used. Pick a different mic from the dropdown, then try again.", "● Mic unavailable"];
   }
   return ["Could not access the microphone" + (name ? " (" + name + ")" : "") + ". " + MIC_BROWSER_FALLBACK, "● Mic unavailable"];
 }
 
 async function toggleMic() {
-  if (micActive || micStarting) { stopMic(); return; }
+  bindMicDeviceEvents();
+  if (micActive || micStarting || micLocalRecording) { stopMic(); return; }
   micProblem = false;
-  // Phones on plain HTTP over home Wi-Fi are not a secure context, so the browser blocks the mic.
-  // Point the user to the keyboard microphone instead of a confusing permission error.
+  micHeardAnySpeech = false;
+  micBrowserGotResult = false;
   const micHost = location.hostname;
   if (!window.isSecureContext && micHost !== "localhost" && micHost !== "127.0.0.1") {
     micProblemMessage(
       "Your browser blocks the Speak button over plain HTTP Wi-Fi. Tap inside the chat box and use your phone keyboard's microphone button instead (or use localhost / HTTPS).",
       "● Use keyboard mic on HTTP"
     );
-    return;
-  }
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SR) {
-    micProblemMessage("This browser does not support the Speak button. " + MIC_BROWSER_FALLBACK, "● Speech not supported here");
     return;
   }
 
@@ -1353,12 +1657,132 @@ async function toggleMic() {
   if (btn) btn.textContent = "⏹ Stop Mic";
   setMicStatus("● Starting mic…");
 
-  // Ask for the microphone first so the browser shows its permission prompt and we can
-  // confirm a real mic is reachable. Release it right away so SpeechRecognition can use it.
+  const sttStatus = await fetchLocalSpeechStatus(true);
+  if (token !== micStartToken || !micStarting) return;
+
+  const audioConstraint = (micSelectedDeviceId && micSelectedDeviceId !== "default")
+    ? { deviceId: { ideal: micSelectedDeviceId }, echoCancellation: true, noiseSuppression: true }
+    : { echoCancellation: true, noiseSuppression: true };
+
+  // Local-first path: record with getUserMedia + Web Audio PCM WAV + live input level meter,
+  // then transcribe locally on the server with faster-whisper.
+  if (sttStatus && sttStatus.available && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+    } catch (err) {
+      if (token !== micStartToken) return;
+      micStarting = false;
+      if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+      const [msg, st] = getUserMediaErrorMessage(err);
+      micProblemMessage(msg, st);
+      return;
+    }
+    if (token !== micStartToken || !micStarting) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+      return;
+    }
+    const track = stream.getAudioTracks()[0];
+    if (track && track.label) micActiveLabel = track.label;
+    refreshMicDevices();
+
+    // Pre-warm/download the local Whisper model in the background on first use.
+    if (sttStatus.state !== "ready") {
+      fetch("/api/speech/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
+    }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+      micStarting = false;
+      micProblemMessage("Web Audio is not available in this browser.", "● Mic error");
+      return;
+    }
+
+    micMode = "local";
+    micMediaStream = stream;
+    micPcmChunks = [];
+    micPeakLevel = 0;
+    micBaseText = $("#chat-input").value.trim();
+    if (micBaseText) micBaseText += " ";
+
+    micAudioCtx = new AudioCtx();
+    micSampleRate = micAudioCtx.sampleRate || 16000;
+    const source = micAudioCtx.createMediaStreamSource(stream);
+    micAnalyser = micAudioCtx.createAnalyser();
+    micAnalyser.fftSize = 1024;
+    source.connect(micAnalyser);
+
+    micProcessor = micAudioCtx.createScriptProcessor(4096, 1, 1);
+    micProcessor.onaudioprocess = (ev) => {
+      if (!micLocalRecording) return;
+      const ch = ev.inputBuffer.getChannelData(0);
+      micPcmChunks.push(new Float32Array(ch));
+    };
+    source.connect(micProcessor);
+    micProcessor.connect(micAudioCtx.destination);
+
+    micLocalRecording = true;
+    micActive = true;
+    micStarting = false;
+    if (btn) { btn.classList.add("recording"); btn.textContent = "⏹ Stop Mic"; }
+    setMicStatus("● Recording (" + shortMicName(micActiveLabel) + ") — click Stop");
+    setMicMeterVisible(true, 6);
+
+    const dataArr = new Uint8Array(micAnalyser.fftSize);
+    let lastLoudAt = Date.now();
+    const tickMeter = () => {
+      if (!micLocalRecording || !micAnalyser) return;
+      micAnalyser.getByteTimeDomainData(dataArr);
+      let sum = 0;
+      for (let i = 0; i < dataArr.length; i++) {
+        const v = (dataArr[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / dataArr.length);
+      if (rms > micPeakLevel) micPeakLevel = rms;
+      if (rms > 0.015) {
+        micHeardAnySpeech = true;
+        lastLoudAt = Date.now();
+        clearMicSilenceTimer();
+      }
+      setMicMeterVisible(true, Math.min(100, rms * 420));
+      // Auto-send after 2.2s pause if user spoke and toggle is on
+      if ($("#mic-autosend-toggle") && $("#mic-autosend-toggle").checked && micHeardAnySpeech && (Date.now() - lastLoudAt > 2200)) {
+        stopMic();
+        return;
+      }
+      micMeterRaf = requestAnimationFrame(tickMeter);
+    };
+    micMeterRaf = requestAnimationFrame(tickMeter);
+
+    // 8-second silence watchdog: never stay silent without explaining why
+    clearMicSilenceTimer();
+    micSilenceTimer = setTimeout(() => {
+      if (micLocalRecording && !micHeardAnySpeech) {
+        const hint = "No sound from " + micActiveLabel + ". Pick another mic, or reload the page/restart the browser if you just plugged one in.";
+        setMicStatus("● No sound from " + shortMicName(micActiveLabel), true);
+        micToast(hint);
+      }
+    }, 8000);
+    return;
+  }
+
+  // Fallback path: browser SpeechRecognition (only if local faster-whisper is not installed)
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    micStarting = false;
+    if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+    micProblemMessage("Local speech engine is not installed and this browser does not support Web Speech. Run install.bat to enable offline dictation.", "● Speech unavailable");
+    return;
+  }
   if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      const track = stream.getAudioTracks()[0];
+      if (track && track.label) micActiveLabel = track.label;
       stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+      refreshMicDevices();
     } catch (err) {
       if (token !== micStartToken) return;
       micStarting = false;
@@ -1368,9 +1792,9 @@ async function toggleMic() {
       return;
     }
   }
-  // The user clicked Stop while the permission prompt was open.
   if (token !== micStartToken || !micStarting) return;
 
+  micMode = "browser";
   recognition = new SR();
   recognition.lang = "en-US";
   recognition.continuous = true;
@@ -1383,21 +1807,36 @@ async function toggleMic() {
     micStarting = false;
     $("#btn-mic").classList.add("recording");
     $("#btn-mic").textContent = "⏹ Stop Mic";
-    setMicStatus("● Listening…");
+    setMicStatus("● Listening (" + shortMicName(micActiveLabel) + ")…");
   };
   recognition.onaudiostart = () => {
-    if (micActive || micStarting) setMicStatus("● Mic on, listening…");
+    if (micActive || micStarting) setMicStatus("● Mic on (" + shortMicName(micActiveLabel) + ")…");
+    clearMicSilenceTimer();
+    micSilenceTimer = setTimeout(() => {
+      if (micActive && !micHeardAnySpeech && !micBrowserGotResult) {
+        const hint = "No sound from " + micActiveLabel + ". Pick another mic, or reload the page/restart the browser if you just plugged one in.";
+        setMicStatus("● No sound from " + shortMicName(micActiveLabel), true);
+        micToast(hint);
+      }
+    }, 8000);
   };
   recognition.onspeechstart = () => {
+    micHeardAnySpeech = true;
+    clearMicSilenceTimer();
     if (micActive) setMicStatus("● Hearing you…");
   };
   recognition.onsoundstart = () => {
+    micHeardAnySpeech = true;
+    clearMicSilenceTimer();
     if (micActive) setMicStatus("● Hearing sound…");
   };
   recognition.onspeechend = () => {
     if (micActive) setMicStatus("● Listening…");
   };
   recognition.onresult = (event) => {
+    micBrowserGotResult = true;
+    micHeardAnySpeech = true;
+    clearMicSilenceTimer();
     let finalPart = "";
     let interimPart = "";
     for (let i = 0; i < event.results.length; i++) {
@@ -1418,6 +1857,7 @@ async function toggleMic() {
     }
   };
   recognition.onerror = (ev) => {
+    clearMicSilenceTimer();
     const code = (ev && ev.error) || "unknown";
     if (code === "aborted") { stopMic(); return; }
     const [msg, st] = micErrorMessage(code);
@@ -1426,6 +1866,7 @@ async function toggleMic() {
     micProblemMessage(msg, st);
   };
   recognition.onend = () => {
+    clearMicSilenceTimer();
     if (micProblem) {
       micActive = false;
       micStarting = false;
@@ -1433,7 +1874,14 @@ async function toggleMic() {
       if (b) { b.classList.remove("recording"); b.textContent = "🎤 Speak"; }
       return;
     }
-    stopMic();
+    const endedSilently = micActive && !micBrowserGotResult;
+    stopMic(endedSilently);
+    if (endedSilently) {
+      micProblemMessage(
+        "No sound from " + micActiveLabel + " (browser speech stopped with no text). Pick another mic, reload the page, or run install.bat for local offline speech.",
+        "● No speech heard"
+      );
+    }
   };
   try {
     recognition.start();
@@ -1441,6 +1889,36 @@ async function toggleMic() {
     micStarting = false;
     if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
     micProblemMessage("Could not start the mic: " + e.message + ". " + MIC_BROWSER_FALLBACK, "● Mic error");
+  }
+}
+
+async function loadAgentSettings() {
+  const sel = $("#settings-max-tool-steps");
+  if (!sel) return;
+  try {
+    const res = await fetch("/api/settings");
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.max_tool_steps) {
+        const val = String(data.max_tool_steps);
+        if ([...sel.options].some((o) => o.value === val)) sel.value = val;
+      }
+    }
+  } catch (_) {}
+  if (!sel.dataset.bound) {
+    sel.dataset.bound = "1";
+    sel.onchange = async () => {
+      try {
+        const r = await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ max_tool_steps: Number(sel.value) }),
+        });
+        if (r.ok) toast("Research budget saved (" + sel.value + " steps)");
+      } catch (e) {
+        toast("Could not save setting: " + e.message);
+      }
+    };
   }
 }
 
@@ -3841,7 +4319,7 @@ function drawArenaCard(result) {
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v2.1.1  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.1.2  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cuddybots v2.1.1: Pure Python 3 stdlib backend.
+Cuddybots v2.1.2: Pure Python 3 stdlib backend.
 Serves the single-page UI + REST API + SSE streaming chat + safe local tools + routines + tasks.
 """
 import errno
@@ -35,13 +35,14 @@ import knowledge_base
 import mobile_auth
 import ollama_manager
 import model_dropdown
+import speech_stt
 
 # Windows: never let child console programs (nvidia-smi, netstat, tasklist, taskkill,
 # llama-server, tool commands) pop up or flash a console window.
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
@@ -2730,7 +2731,7 @@ def get_activity_snapshot() -> dict:
 # ---------------- v1.2 Read-Only Web Tools ----------------
 
 WEB_TEXT_LIMIT = 24000
-WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Cuddybots/2.1.1"
+WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Cuddybots/2.1.2"
 
 
 def _allow_local_fetch() -> bool:
@@ -4613,7 +4614,7 @@ def export_store_catalog(
     """Paginate a public WooCommerce or Shopify store catalog and write all products to a workspace CSV."""
     clean_domain = _clean_catalog_domain(domain)
     if not clean_domain:
-        return "Error: provide a valid public store domain or URL (for example solarfactoryoutlet.net or https://sungoldpower.com)."
+        return "Error: provide a valid public store domain or URL (for example shop.example.com or https://store.example.com)."
     ssrf_err = check_public_url(f"https://{clean_domain}/")
     if ssrf_err:
         return f"Blocked: {ssrf_err}"
@@ -5226,7 +5227,133 @@ AUTO_TOOLS_ALWAYS = (
     "create_csv", "create_zip", "copy_to_desktop", "csv_summary", "csv_query",
     "hostinger_list_staging",
 )
-MAX_TOOL_STEPS = 8
+MAX_TOOL_STEPS = 25
+MIN_TOOL_STEPS = 5
+MAX_TOOL_STEPS_LIMIT = 60
+MAX_CONSEC_NUDGES = 3
+MAX_TOTAL_NUDGES = 6
+
+
+def normalize_max_tool_steps(value) -> int:
+    try:
+        n = int(value)
+    except Exception:
+        return MAX_TOOL_STEPS
+    return max(MIN_TOOL_STEPS, min(MAX_TOOL_STEPS_LIMIT, n))
+
+
+def load_max_tool_steps() -> int:
+    try:
+        val = db.get_setting("max_tool_steps", MAX_TOOL_STEPS)
+        return normalize_max_tool_steps(val)
+    except Exception:
+        return MAX_TOOL_STEPS
+
+
+def save_max_tool_steps(value) -> int:
+    n = normalize_max_tool_steps(value)
+    try:
+        db.set_setting("max_tool_steps", n)
+    except Exception:
+        pass
+    return n
+
+
+_CONTINUE_PROMPT_RE = re.compile(
+    r"^\s*(?:keep\s+going|continue|go\s+on|carry\s+on|keep\s+researching|keep\s+working|resume|next\s+batch|finish\s+(?:it|the\s+list|the\s+table|the\s+search|up)|more\s+please|please\s+continue)\b",
+    re.I,
+)
+
+_UNFINISHED_ANNOUNCEMENT_RE = re.compile(
+    r"(?:\b(?:i['\u2019]?ll|i\s+will|i['\u2019]?m\s+(?:going\s+to|switching\s+to|now\s+going\s+to|about\s+to|moving\s+on\s+to|pulling|fetching|checking|searching|running|looking\s+up|compiling|building|gathering)|i\s+am\s+(?:going\s+to|switching\s+to|moving\s+on\s+to|pulling|fetching|checking|searching)|next[,\s]+i['\u2019]?ll|next[,\s]+i\s+will|now\s+i['\u2019]?ll|now\s+let\s+me|let\s+me|switching\s+to|moving\s+on\s+to|going\s+to\s+(?:search|fetch|check|pull|look\s+up|query|run|audit|read|build|compile|gather))\b)",
+    re.I,
+)
+
+_UNFINISHED_DELIVERABLE_RE = re.compile(
+    r"\b(?:build|compile|create|put\s+together|assemble|generate|write\s+up)\s+(?:a|the|your)?\s*(?:table|list|csv|report|summary|lead\s+list|spreadsheet|audit)\b",
+    re.I,
+)
+
+_MALFORMED_TOOL_RE = re.compile(
+    r'(?:\[TOOL:|<tool_call>|\b(?:web_search|web_fetch|browser_open|audit_url|read_file|list_dir|read_workspace_file|write_workspace_file|create_csv|csv_query|csv_summary|search_knowledge_base)\s*\(|"tool"\s*:\s*"[a-z_]+")',
+    re.I,
+)
+
+
+def _is_continue_request(user_text: str) -> bool:
+    t = (user_text or "").strip()
+    return bool(t and len(t) <= 120 and _CONTINUE_PROMPT_RE.search(t))
+
+
+def _has_malformed_tool_call(raw_reply: str, extra_known=None) -> bool:
+    t = (raw_reply or "").strip()
+    if not t:
+        return False
+    if _MALFORMED_TOOL_RE.search(t):
+        return True
+    if extra_known:
+        for nm in extra_known:
+            if nm and (f"[TOOL:{nm}" in t or f"{nm}(" in t):
+                return True
+    return False
+
+
+def _has_delivered_table_or_list(text: str) -> bool:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    table_rows = sum(1 for ln in lines if ln.startswith("|") and ln.count("|") >= 3)
+    if table_rows >= 4:
+        return True
+    numbered = sum(1 for ln in lines if re.match(r"^(?:\d+[.)]|[-*])\s+\S", ln))
+    if numbered >= 5 and len(text or "") >= 500:
+        return True
+    return False
+
+
+def looks_like_unfinished_turn(visible: str, raw_reply: str = "", user_text: str = "", tools_ran: int = 0, extra_known=None):
+    '''Return (should_nudge: bool, reason: str) when a model ended without a tool call
+    but clearly announced unfinished work, printed a malformed tool call, or returned empty.'''
+    vis = (visible or "").strip()
+    raw = (raw_reply or "").strip()
+    if _has_malformed_tool_call(raw, extra_known=extra_known):
+        return True, "malformed_tool"
+    if not vis:
+        return True, "empty"
+    # Never nudge when the bot is asking the user a clarifying question at the end.
+    tail = vis[-320:].strip()
+    if tail.endswith("?") and len(vis) < 600:
+        return False, ""
+    delivered = _has_delivered_table_or_list(vis)
+    # Check the last two sentences for explicit next-step / unfinished-work announcements.
+    if _UNFINISHED_ANNOUNCEMENT_RE.search(tail):
+        if not delivered or len(vis) < 900:
+            return True, "unfinished_announcement"
+    if looks_like_stall(tail):
+        if not delivered or len(vis) < 900:
+            return True, "stall_promise"
+    if not delivered and len(vis) < 700 and _UNFINISHED_DELIVERABLE_RE.search(vis):
+        if re.search(r"\b(?:i['\u2019]?ll|i\s+will|next|let\s+me|going\s+to|plan\s+to)\b", vis, re.I):
+            return True, "promised_deliverable"
+    return False, ""
+
+
+def _compact_work_hist_if_needed(work_hist: list, is_local: bool) -> list:
+    '''Proactively trim older tool-result messages in long multi-step turns to avoid context overflow.'''
+    if not work_hist or len(work_hist) <= 6:
+        return work_hist
+    char_limit = 22000 if is_local else 65000
+    total_chars = sum(len(str(m.get("content") or "")) for m in work_hist)
+    if total_chars <= char_limit:
+        return work_hist
+    out = [dict(m) for m in work_hist]
+    # Preserve the first message and the last 4 messages verbatim; compact middle tool results.
+    for i in range(1, max(1, len(out) - 4)):
+        c = str(out[i].get("content") or "")
+        if len(c) > 900:
+            head = c[:450].rstrip()
+            tail = c[-250:].lstrip()
+            out[i]["content"] = f"{head}\n\n[... earlier tool output trimmed to fit context ...]\n\n{tail}"
+    return out
+
 FENCE = chr(96) * 3
 
 
@@ -5617,7 +5744,7 @@ def test_model_connection(model_row) -> dict:
         return {"ok": False, "latency_ms": 0, "error": "No API key saved yet. Add your API key in Settings."}
 
     try:
-        headers = {"User-Agent": "Cuddybots/2.1.1"}
+        headers = {"User-Agent": "Cuddybots/2.1.2"}
         if provider == "anthropic":
             url = "https://api.anthropic.com/v1/models"
             headers["x-api-key"] = api_key
@@ -5813,7 +5940,7 @@ def apply_local_thinking(payload: dict, model_row) -> None:
 
 LOCAL_TOOL_SCHEMAS = [
     {"type": "function", "function": {"name": "web_search", "description": "Search the public web. Use this when the user asks to look up, pull, or check a site.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["query"]}}},
-    {"type": "function", "function": {"name": "export_store_catalog", "description": "Pull and export ALL products (hundreds or thousands of items) from a public WooCommerce or Shopify store directly into a downloadable workspace CSV file. Use this instead of web_search whenever the user asks for all products, a full catalog, or bulk store export.", "parameters": {"type": "object", "properties": {"domain": {"type": "string", "description": "Store domain or URL, e.g. solarfactoryoutlet.net or https://sungoldpower.com"}, "query": {"type": "string", "description": "Optional keyword filter across title, SKU, category, or tags. Leave empty for all products."}, "platform": {"type": "string", "enum": ["auto", "woocommerce", "shopify"], "description": "Store platform (default auto)."}, "max_products": {"type": "integer", "description": "Maximum products to export (default 5000, max 10000)."}, "filename": {"type": "string", "description": "Optional output CSV filename inside workspace/."}}, "required": ["domain"]}}},
+    {"type": "function", "function": {"name": "export_store_catalog", "description": "Pull and export ALL products (hundreds or thousands of items) from a public WooCommerce or Shopify store directly into a downloadable workspace CSV file. Use this instead of web_search whenever the user asks for all products, a full catalog, or bulk store export.", "parameters": {"type": "object", "properties": {"domain": {"type": "string", "description": "Store domain or URL, e.g. shop.example.com or https://store.example.com"}, "query": {"type": "string", "description": "Optional keyword filter across title, SKU, category, or tags. Leave empty for all products."}, "platform": {"type": "string", "enum": ["auto", "woocommerce", "shopify"], "description": "Store platform (default auto)."}, "max_products": {"type": "integer", "description": "Maximum products to export (default 5000, max 10000)."}, "filename": {"type": "string", "description": "Optional output CSV filename inside workspace/."}}, "required": ["domain"]}}},
     {"type": "function", "function": {"name": "web_fetch", "description": "Fetch a public http(s) page and return readable text, products, and prices.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
     {"type": "function", "function": {"name": "browser_open", "description": "Open a public page in a headless browser when web_fetch is incomplete.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "mode": {"type": "string"}}, "required": ["url"]}}},
     {"type": "function", "function": {"name": "read_workspace_file", "description": "Read a file from the workspace, including uploaded files.", "parameters": {"type": "object", "properties": {"rel_path": {"type": "string"}}, "required": ["rel_path"]}}},
@@ -6042,10 +6169,21 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
             "Content-Type": "application/json",
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
-            "User-Agent": "Cuddybots/2.1.1",
+            "User-Agent": "Cuddybots/2.1.2",
         }
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        resp = _open_upstream(req, timeout=180)
+        try:
+            resp = _open_upstream(req, timeout=180)
+        except urllib.error.HTTPError as e:
+            if _cancel_requested():
+                return
+            err_body = _read_http_error_body(e)
+            raise RuntimeError(_format_http_model_error(model_row, e.code, err_body, str(e.reason)))
+        except (urllib.error.URLError, ConnectionRefusedError, ConnectionResetError, TimeoutError, http.client.RemoteDisconnected, OSError) as e:
+            if _cancel_requested():
+                return
+            reason = getattr(e, "reason", None) or str(e)
+            raise ModelOfflineError(_format_offline_model_error(model_row, base_url, str(reason)))
         try:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "text/event-stream" not in ctype:
@@ -6138,7 +6276,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         if all_tools:
             payload["tools"] = all_tools
             payload["tool_choice"] = "auto"
-    headers = {"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.1"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.2"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -6300,7 +6438,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
                 "The local model ran out of context space for this request, even after trimming older tool results. "
                 "Start a new chat or ask a shorter question, then try again."
             )
-        raise RuntimeError(f"Model server returned HTTP {e.code}: {err_body or e.reason}")
+        raise RuntimeError(_format_http_model_error(model_row, e.code, err_body, str(e.reason)))
     except (urllib.error.URLError, ConnectionRefusedError, ConnectionResetError, TimeoutError, http.client.RemoteDisconnected, OSError) as e:
         if _cancel_requested():
             return
@@ -6374,7 +6512,7 @@ def check_for_update() -> dict:
             return _update_check_silent()
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "Cuddybots/2.1.1", "Accept": "application/json"},
+            headers={"User-Agent": "Cuddybots/2.1.2", "Accept": "application/json"},
             method="GET",
         )
         opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -6628,7 +6766,7 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
             req = urllib.request.Request(
                 _ollama_native_chat_url(base_url),
                 data=json.dumps(native_payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.1"},
+                headers={"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.2"},
                 method="POST",
             )
             resp = _open_upstream(req, timeout=300)
@@ -6736,6 +6874,42 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
 class ModelOfflineError(RuntimeError):
     """Raised when the configured model server cannot be reached."""
     pass
+
+
+def _format_http_model_error(model_row, code: int, err_body: str = "", reason: str = "") -> str:
+    m = dict(model_row) if model_row is not None else {}
+    name = m.get("name") or m.get("model_id") or "this model"
+    mid = m.get("model_id") or ""
+    is_local = bool(m.get("is_local"))
+    detail = (err_body or reason or "").strip()
+    if len(detail) > 220:
+        detail = detail[:217] + "..."
+    if code in (401, 403):
+        return (
+            f"Authentication failed for '{name}' (HTTP {code}). "
+            "Your API key appears invalid, expired, or lacks permission. Open Settings -> Models to check or update your key."
+        )
+    if code == 404:
+        if is_local:
+            return (
+                f"Model '{mid or name}' was not found on your local server (HTTP 404). "
+                "Make sure the model is still downloaded/loaded, or pick another model from the dropdown."
+            )
+        return (
+            f"Model '{mid or name}' was not found by '{name}' (HTTP 404). "
+            "Open Settings -> Models to check the model ID or choose another model."
+        )
+    if code == 429:
+        return (
+            f"Rate limit or quota reached for '{name}' (HTTP 429). "
+            "Wait a moment and try again, or switch to a local model."
+        )
+    if code >= 500:
+        return (
+            f"'{name}' returned a temporary server error (HTTP {code}). "
+            "Wait a moment and retry, or switch to another model."
+        )
+    return f"'{name}' returned HTTP {code}: {detail}" if detail else f"'{name}' returned HTTP {code}."
 
 
 def _format_offline_model_error(model_row, base_url: str, reason: str = "") -> str:
@@ -7784,6 +7958,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
     def _check_json_content_type(self, path: str) -> bool:
         ctype = (self.headers.get("Content-Type") or "").strip().lower()
         media = ctype.split(";", 1)[0].strip()
+        if path == "/api/speech/transcribe" and (media.startswith("audio/") or media in ("application/octet-stream", "application/json")):
+            return True
         if self._is_upload_route(path):
             if media == "multipart/form-data":
                 return True
@@ -8092,8 +8268,21 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
 
+            if path == "/api/speech/status":
+                return self.send_json(speech_stt.get_status())
+
             if path == "/api/thinking":
                 return self.send_json({"ok": True, "mode": load_thinking_mode(), "modes": list(THINKING_MODES)})
+
+            if path == "/api/settings":
+                return self.send_json({
+                    "ok": True,
+                    "max_tool_steps": load_max_tool_steps(),
+                    "min_tool_steps": MIN_TOOL_STEPS,
+                    "max_tool_steps_limit": MAX_TOOL_STEPS_LIMIT,
+                    "default_max_tool_steps": MAX_TOOL_STEPS,
+                    "thinking_mode": load_thinking_mode(),
+                })
 
             if path == "/api/tools":
                 return self.send_json({
@@ -8582,10 +8771,57 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             ok_c, msg_c, dest = staging_tools.copy_workspace_to_desktop(rel, desktop_dir())
             return self.send_json({"ok": ok_c, "message": msg_c, "path": dest}, 200 if ok_c else 400)
 
+        if path == "/api/speech/prepare":
+            return self.send_json(speech_stt.ensure_model_async())
+
+        if path == "/api/speech/transcribe":
+            ctype = (self.headers.get("Content-Type") or "").strip().lower()
+            media = ctype.split(";", 1)[0].strip()
+            if media == "application/json":
+                try:
+                    body = self.read_json()
+                except Exception:
+                    return self.send_json({"ok": False, "error": "Invalid JSON body."}, 400)
+                import base64 as _b64
+                b64_data = str(body.get("audio_b64") or "").strip()
+                if not b64_data:
+                    return self.send_json({"ok": False, "error": "Missing audio_b64 payload."}, 400)
+                try:
+                    audio_bytes = _b64.b64decode(b64_data)
+                except Exception:
+                    return self.send_json({"ok": False, "error": "Invalid base64 audio data."}, 400)
+                res = speech_stt.transcribe_audio_bytes(audio_bytes, content_type=str(body.get("mime_type") or ""), filename=str(body.get("filename") or ""))
+            else:
+                try:
+                    cl = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    cl = 0
+                if cl <= 0:
+                    return self.send_json({"ok": False, "error": "Empty audio body."}, 400)
+                if cl > speech_stt.MAX_AUDIO_BYTES:
+                    return self.send_json({"ok": False, "error": "Audio recording exceeds 25 MB limit."}, 413)
+                self._body_consumed = True
+                audio_bytes = self.rfile.read(cl)
+                res = speech_stt.transcribe_audio_bytes(audio_bytes, content_type=ctype, filename=self.headers.get("X-Filename") or "")
+            return self.send_json(res, 200 if res.get("ok") else 400)
+
         if path == "/api/thinking":
             body = self.read_json()
             mode = save_thinking_mode(body.get("mode") or body.get("reasoning_effort"))
             return self.send_json({"ok": True, "mode": mode})
+
+        if path == "/api/settings":
+            body = self.read_json()
+            out = {"ok": True}
+            if "max_tool_steps" in body:
+                out["max_tool_steps"] = save_max_tool_steps(body.get("max_tool_steps"))
+            else:
+                out["max_tool_steps"] = load_max_tool_steps()
+            if "thinking_mode" in body or "reasoning_effort" in body:
+                out["thinking_mode"] = save_thinking_mode(body.get("thinking_mode") or body.get("reasoning_effort"))
+            else:
+                out["thinking_mode"] = load_thinking_mode()
+            return self.send_json(out)
 
         if path == "/api/export-desktop":
             if self._require_localhost_admin(auth):
@@ -9525,19 +9761,47 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             _thinking_local.mode = load_thinking_mode()
 
         explicit_model_id = (body.get("model_id") or "").strip()
-        model_id = explicit_model_id or chat["model_id"] or active_bot["default_model_id"] or "local-llama"
-        model = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+        requested_model_id = explicit_model_id or chat["model_id"] or active_bot["default_model_id"] or "local-llama"
+        model = conn.execute("SELECT * FROM models WHERE id = ?", (requested_model_id,)).fetchone()
+        fallback_from = ""
+        # If the chat's saved model is missing or hidden/stale (e.g., after upgrade or removing a model),
+        # fall back cleanly to an available live model from the dropdown without corrupting saved rows.
+        if not model or (not explicit_model_id and model):
+            try:
+                live_models = model_dropdown.build_dropdown_models(conn)
+            except Exception:
+                live_models = []
+            live_ids = [m["id"] for m in live_models if m.get("id")]
+            needs_fallback = (model is None)
+            if not needs_fallback and live_ids and model["id"] not in live_ids:
+                # Only treat a non-dropdown local row as stale if its endpoint is not reachable right now.
+                if bool(model["is_local"]):
+                    if _probe_openai_local_endpoint(model["base_url"] or "", timeout=0.35) is None:
+                        needs_fallback = True
+                elif not (model["api_key"] or "").strip():
+                    needs_fallback = True
+            if needs_fallback and live_ids:
+                for lid in live_ids:
+                    cand = conn.execute("SELECT * FROM models WHERE id = ?", (lid,)).fetchone()
+                    if cand:
+                        fallback_from = requested_model_id
+                        model = cand
+                        break
         if not model:
             model = conn.execute("SELECT * FROM models WHERE id = 'local-llama'").fetchone()
         if not model:
             model = conn.execute("SELECT * FROM models ORDER BY is_local DESC, id ASC LIMIT 1").fetchone()
         if not model:
             conn.close()
-            return self.send_json({"error": "No models configured. Add a model in Settings first."}, 400)
+            return self.send_json({
+                "error": "No AI model is ready yet. Start Ollama, LM Studio, or llama-server on this computer, or add a cloud API key in Settings -> Models.",
+                "code": "no_models",
+            }, 400)
         if model and not explicit_model_id and model["id"] == "local-llama":
             if _probe_openai_local_endpoint(model["base_url"] or "", timeout=0.35) is None:
                 for cand in conn.execute("SELECT * FROM models WHERE is_local = 1 AND id != 'local-llama' ORDER BY id ASC").fetchall():
                     if _probe_openai_local_endpoint(cand["base_url"] or "", timeout=0.35) is not None:
+                        fallback_from = fallback_from or model["id"]
                         model = cand
                         break
 
@@ -9583,6 +9847,17 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 f"\n\n[TEAM HANDOFF] The user tagged you (@{handoff_bot['name']}) inside {primary_bot['name']}'s chat. "
                 "Answer directly as yourself in your specialty."
             )
+        if _is_continue_request(user_text):
+            prev_ledger = db.get_setting(f"chat_progress:{chat_id}", None)
+            resume_note = (
+                "\n\n[CONTINUATION] The user asked you to keep going from your previous reply. "
+                "Pick up right where you left off, avoid repeating searches or items already completed, "
+                "and call tools immediately to finish the remaining work."
+            )
+            if isinstance(prev_ledger, list) and prev_ledger:
+                recent_steps = "\n".join("- " + str(x) for x in prev_ledger[-20:])
+                resume_note += f"\nSteps already completed in the previous turn:\n{recent_steps}"
+            system_prompt += resume_note
         conn.close()
 
         bot_id = active_bot["id"]
@@ -9641,14 +9916,19 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             })
 
             work_hist = list(history)
+            step_budget = load_max_tool_steps()
             steps = 0
             nudged = False
+            consec_nudges = 0
+            total_nudges = 0
+            hit_step_limit = False
             tools_ran = 0
             final_text = ""
             chunks = []
             last_tool_sig = None
             dup_tool_streak = 0
             while True:
+                work_hist = _compact_work_hist_if_needed(work_hist, model_is_local)
                 if cancel_state["cancel_event"].is_set():
                     break
                 native = []
@@ -9767,6 +10047,45 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         self.send_sse("stats", get_usage_stats_with_last(gen_summary))
                         final_text = strip_tool_markup("".join(chunks).strip())
                         break
+                    # Agent-loop continuation guard (v2.1.2): catch unfinished-work announcements
+                    # ("I'll switch to...", "Next I'll...", "Let me..."), malformed tool calls, or
+                    # empty completions at ANY step (including after tools_ran > 0), bounded to
+                    # MAX_CONSEC_NUDGES in a row and MAX_TOTAL_NUDGES per turn.
+                    should_nudge, nudge_reason = looks_like_unfinished_turn(
+                        visible, raw_reply=reply, user_text=user_text, tools_ran=tools_ran, extra_known=mcp_known_names
+                    )
+                    if (tools_enabled and should_nudge and steps < step_budget
+                            and consec_nudges < MAX_CONSEC_NUDGES and total_nudges < MAX_TOTAL_NUDGES):
+                        consec_nudges += 1
+                        total_nudges += 1
+                        if visible and nudge_reason != "malformed_tool":
+                            transcript.append(visible)
+                        if nudge_reason == "malformed_tool":
+                            nudge_msg = (
+                                "Your previous reply included an incomplete or malformed tool call that could not be executed. "
+                                'Emit a valid tool call now using [TOOL:tool_name]{"arg":"value"}[/TOOL] (or native tool calling), '
+                                "or give the complete final answer directly."
+                            )
+                            nudge_detail = "Retrying malformed tool call..."
+                        elif nudge_reason == "empty":
+                            nudge_msg = (
+                                "Your previous reply was empty. Call the next needed tool now, "
+                                "or write the complete final answer for the user."
+                            )
+                            nudge_detail = "Retrying empty reply..."
+                        else:
+                            nudge_msg = (
+                                "You announced your next step without calling a tool, so nothing ran yet. "
+                                "Do not stop to narrate what you plan to do next. Either call the tool right now "
+                                "to perform that step, or if you already have everything needed, write the complete final answer now."
+                            )
+                            nudge_detail = f"Continuing unfinished step ({consec_nudges}/{MAX_CONSEC_NUDGES})..."
+                        work_hist = work_hist + [
+                            {"role": "assistant", "content": visible or reply or "(no tool call)"},
+                            {"role": "user", "content": nudge_msg},
+                        ]
+                        self.send_sse("tool_status", {"tool": "nudge", "status": "running", "detail": nudge_detail, "step": steps})
+                        continue
                     final_text = visible
                     break
 
@@ -9802,20 +10121,24 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     final_text = strip_tool_markup("".join(chunks).strip(), extra_known=mcp_known_names)
                     break
 
-                # Execute calls (usually one per step). Stop at MAX_TOOL_STEPS (8) tool steps.
+                # Execute calls (usually one per step). Stop at configurable step_budget.
                 pending_results = []
                 stop_for_approval = False
                 for call in calls:
-                    if steps >= MAX_TOOL_STEPS:
+                    if steps >= step_budget:
                         break
                     tname = call["tool"]
                     targs = call["args"] or {}
                     if tools_enabled and (tname in AUTO_TOOLS_ALWAYS or tname in ("read_file", "list_dir")):
                         steps += 1
+                        consec_nudges = 0
                         detail = tool_detail(tname, targs)
                         set_activity(bot_id, "tool", detail, chat_id=chat_id)
                         self.send_sse("tool_status", {"tool": tname, "status": "running", "detail": detail, "step": steps})
-                        tool_out = execute_readonly_tool(tname, targs)
+                        try:
+                            tool_out = execute_readonly_tool(tname, targs)
+                        except Exception as tool_exc:
+                            tool_out = f"Error running {tname}: {tool_exc}"
                         tool_outputs.append(tool_out)
                         tool_names_ran.append(tname)
                         tools_ran += 1
@@ -9876,10 +10199,14 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                         auto_ok = bool(msrv.get("auto_approve_reads", 1)) and mcp_client.is_read_only_tool(mtool)
                         if auto_ok:
                             steps += 1
+                            consec_nudges = 0
                             detail = tool_detail(tname, targs)
                             set_activity(bot_id, "tool", detail, chat_id=chat_id)
                             self.send_sse("tool_status", {"tool": tname, "status": "running", "detail": detail, "step": steps})
-                            mres = mcp_client.call_tool(msrv, minfo["raw_name"], targs)
+                            try:
+                                mres = mcp_client.call_tool(msrv, minfo["raw_name"], targs)
+                            except Exception as tool_exc:
+                                mres = {"ok": False, "error": f"Error running {detail}: {tool_exc}"}
                             tool_out = str(mres.get("text") or mres.get("error") or "")
                             tool_outputs.append(tool_out)
                             tool_names_ran.append(tname)
@@ -9913,10 +10240,12 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 if not pending_results:
                     final_text = visible
                     break
-                if steps >= MAX_TOOL_STEPS:
+                if steps >= step_budget:
+                    hit_step_limit = True
                     follow_note = "\n\n".join(pending_results) + (
-                        "\n\nYou have reached the tool limit for this turn. Give the user the final answer now using only the data above. "
-                        "If something could not be retrieved, say so plainly. Do not call more tools."
+                        f"\n\nYou have reached the {step_budget}-step tool limit for this turn. "
+                        "Present everything you gathered so far clearly using only the data above, "
+                        "note what remains to be done, and tell the user they can reply 'keep going' to continue. Do not call more tools."
                     )
                 else:
                     audit_in_batch = any((c.get("tool") == "audit_url") for c in calls)
@@ -9937,7 +10266,8 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     {"role": "assistant", "content": reply or "(tool call)"},
                     {"role": "user", "content": follow_note},
                 ]
-                if steps >= MAX_TOOL_STEPS:
+                if steps >= step_budget:
+                    hit_step_limit = True
                     # Final no-tools synthesis pass so the model cannot emit another tool call and must deliver the answer.
                     native = []
                     chunks = []
@@ -10023,6 +10353,20 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             if not assistant_text:
                 assistant_text = "(No reply was generated.)"
 
+            if hit_step_limit and "keep going" not in assistant_text.lower():
+                assistant_text = (
+                    assistant_text.rstrip()
+                    + f"\n\n---\n*Stopped at the {step_budget}-step tool limit (adjustable in Settings). Reply **keep going** to continue from here.*"
+                )
+            if tool_notes:
+                try:
+                    prev_notes = db.get_setting(f"chat_progress:{chat_id}", []) if _is_continue_request(user_text) else []
+                    if not isinstance(prev_notes, list):
+                        prev_notes = []
+                    db.set_setting(f"chat_progress:{chat_id}", (prev_notes + tool_notes)[-40:])
+                except Exception:
+                    pass
+
             assistant_text = redact_secrets(assistant_text)
             asst_msg_id = db.new_id("msg")
             c3 = db.get_conn()
@@ -10043,7 +10387,7 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                     summary = summary[:107] + "..."
                 prefix = f"Answered after {tools_ran} web/tool step(s): " if tools_ran else "Replied: "
                 set_activity(bot_id, "idle", "Idle", chat_id=chat_id, last_action=prefix + summary)
-            self.send_sse("done", {"message_id": asst_msg_id, "approval": approval_obj, "content": assistant_text})
+            self.send_sse("done", {"message_id": asst_msg_id, "approval": approval_obj, "content": assistant_text, "hit_step_limit": hit_step_limit, "steps_used": steps, "step_budget": step_budget})
         except Exception as e:
             if cancel_state["cancel_event"].is_set() or isinstance(e, ChatStreamCanceled):
                 cancel_state["cancel_event"].set()
@@ -10061,11 +10405,35 @@ class BotStudioHandler(BaseHTTPRequestHandler):
             m_dict = dict(model) if model is not None else {}
             if is_offline and not isinstance(e, ModelOfflineError):
                 err_msg = _format_offline_model_error(m_dict, m_dict.get("base_url") or "", err_msg)
+            if tool_notes:
+                try:
+                    db.set_setting(f"chat_progress:{chat_id}", tool_notes[-40:])
+                except Exception:
+                    pass
+                partial_pieces = [p for p in (partial_holder.get("transcript") or []) if p]
+                if partial_pieces:
+                    try:
+                        partial_save = redact_secrets(
+                            "\n\n".join(partial_pieces).strip()
+                            + f"\n\n---\n*Interrupted after {len(tool_notes)} tool step(s): {err_msg}. Reply **keep going** once the model is ready.*"
+                        )
+                        c_err = db.get_conn()
+                        c_err.execute(
+                            "INSERT INTO messages (id, chat_id, role, sender_name, sender_bot_id, content, model_used, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)",
+                            (db.new_id("msg"), chat_id, active_bot["name"], bot_id, partial_save, m_dict.get("name", ""), db.utc_now()),
+                        )
+                        c_err.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (db.utc_now(), chat_id))
+                        c_err.commit()
+                        db.sync_chat_json(c_err, chat_id)
+                        c_err.close()
+                    except Exception:
+                        pass
             set_activity(bot_id, "error", f"Error: {err_msg}", chat_id=chat_id, last_action=f"Error: {err_msg}")
             try:
                 self.send_sse("error", {
                     "error": err_msg,
                     "offline": bool(is_offline),
+                    "bad_key": bool("API key" in err_msg or "Authentication failed" in err_msg),
                     "model_id": m_dict.get("id", ""),
                     "model_name": m_dict.get("name", ""),
                     "base_url": m_dict.get("base_url") or "",

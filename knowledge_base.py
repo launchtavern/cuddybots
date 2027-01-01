@@ -1,4 +1,4 @@
-"""Local Knowledge Base for Cuddybots (v2.1.1).
+"""Local Knowledge Base for Cuddybots (v2.1.2).
 
 Zero-Docker document search: PDFs, TXT, Markdown, CSV, JSON, HTML and more are
 extracted, chunked, and indexed in SQLite FTS5 (BM25). Optional local embeddings

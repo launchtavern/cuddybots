@@ -1,12 +1,19 @@
-# Cuddybots v2.1.1 by Launch Tavern
+# Cuddybots v2.1.2 by Launch Tavern
 
 **Cuddybots: your local AI bot studio.** Formerly Local Bot Studio, Cuddybots is a free, MIT open-source desktop app for Windows, macOS, and Linux that runs specialized AI bots on your own hardware and lets you control them from your phone.
 
-[**Download the v2.1.1 ZIP**](https://cuddybots.com/) | [Official site](https://cuddybots.com/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
+[**Download the v2.1.2 ZIP**](https://cuddybots.com/) | [Official site](https://cuddybots.com/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
 
 For the exact current ZIP size and SHA-256 checksum, see the [latest GitHub release](https://github.com/launchtavern/cuddybots/releases/latest).
 
 Get one free email every week from Launch Tavern: [Launch Tavern newsletter](https://launchtavern.com/newsletter/)
+
+## What is new in v2.1.2
+
+- **Bots keep working through long multi-step tasks:** Multi-step research, lead hunts, and site audits run to completion automatically without stalling mid-task.
+- **Bigger research budget, adjustable in Settings:** Tool step budgets are now higher by default (25 steps, adjustable from 5 to 60 in Settings) with smooth "keep going" continuation.
+- **Local-first voice dictation with mic picker and live level meter:** The Speak button records and transcribes locally on your computer with faster-whisper (no cloud speech service required), shows a live input level meter, and lets you switch microphones on the fly.
+- **Clearer first-run guidance:** Helpful next steps when no models are running yet, when a cloud key needs attention, or when a saved model is unavailable.
 
 ## What is new in v2.1.1
 
@@ -35,22 +42,26 @@ Get one free email every week from Launch Tavern: [Launch Tavern newsletter](htt
 Cuddybots needs **Python 3.10 or newer**. Download and unpack the ZIP, then follow the steps for your system.
 
 ### Windows
-1. Unpack `cuddybots-v2.1.1.zip` to a folder on your PC.
+1. Unpack `cuddybots-v2.1.2.zip` to a folder on your PC.
 2. Double-click `install.bat` (first run only).
 3. Double-click `start.bat`. Cuddybots starts and opens in your browser.
 
 ### macOS
-1. Unpack `cuddybots-v2.1.1.zip`.
+1. Unpack `cuddybots-v2.1.2.zip`.
 2. Double-click `Cuddybots.command` in Finder. The first run installs dependencies, then starts the app and opens your browser.
 
 ### Linux
-1. Unpack `cuddybots-v2.1.1.zip`.
+1. Unpack `cuddybots-v2.1.2.zip`.
 2. In the Cuddybots folder, run `chmod +x install.sh start.sh`.
 3. Run `./install.sh` once, then `./start.sh`.
 
 ## Upgrading from Local Bot Studio v2.0.x
 
-Unpack v2.1.1 and copy your existing `data/` folder into the new folder (or point `BOT_STUDIO_DATA_DIR` at your existing data folder). All bots, chats, settings, memory, Knowledge Base documents, routines, and Mobile Control sessions load automatically.
+Unpack v2.1.2 and copy your existing `data/` folder into the new folder (or point `BOT_STUDIO_DATA_DIR` at your existing data folder). All bots, chats, settings, memory, Knowledge Base documents, routines, and Mobile Control sessions load automatically.
+
+## Uninstalling
+
+Close Cuddybots, then delete the unpacked Cuddybots folder. Everything stays inside that folder (no registry keys or background services). If you want to keep your chats, bots, Knowledge Base, and settings for later, copy the `data/` subfolder somewhere safe first.
 
 ## License
 

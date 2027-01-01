@@ -1,4 +1,4 @@
-/* Cuddybots v2.1.1 - Safe Network-First Service Worker (allowlisted shell assets only) */
+/* Cuddybots v2.1.2 - Safe Network-First Service Worker (allowlisted shell assets only) */
 const CACHE_NAME = "cuddybots-shell-v211";
 const SHELL_ASSETS = [
   "/",

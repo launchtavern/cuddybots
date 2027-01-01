@@ -1,4 +1,4 @@
-"""Cuddybots v2.1.1 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
+"""Cuddybots v2.1.2 - Mobile Control Auth, Rate Limiting & Pure-Python SVG QR Generator."""
 
 from __future__ import annotations
 

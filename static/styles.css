@@ -2091,3 +2091,37 @@ body > .app-shell { flex: 1 1 auto; height: auto; min-height: 0; }
 #mobile-auth-backdrop {
   z-index: 150;
 }
+
+/* v2.1.2 Mic picker, live level meter & error action buttons */
+.mic-device-select {
+  max-width: 190px;
+  font-size: 12px;
+  padding: 3px 6px;
+  height: 28px;
+}
+.mic-level-wrap {
+  display: inline-flex;
+  align-items: center;
+  width: 58px;
+  height: 10px;
+  background: var(--bg-panel-alt, rgba(255,255,255,0.08));
+  border: 1px solid var(--border, rgba(255,255,255,0.14));
+  border-radius: 999px;
+  overflow: hidden;
+  vertical-align: middle;
+}
+.mic-level-bar {
+  display: block;
+  height: 100%;
+  width: 4%;
+  background: linear-gradient(90deg, #22c55e, #eab308, #ef4444);
+  transition: width 60ms linear;
+}
+.stream-error-banner .btn {
+  margin-left: 6px;
+  margin-top: 4px;
+  vertical-align: middle;
+}
+@media (max-width: 640px) {
+  .mic-device-select { max-width: 130px; }
+}

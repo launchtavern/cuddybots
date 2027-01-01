@@ -1,3 +1,4 @@
 # Cuddybots needs only Python 3.10+ (standard library).
-# pypdf is installed by install.bat / install.sh so PDFs from Chrome, Word, and LibreOffice extract cleanly.
+# pypdf extracts PDFs cleanly; faster-whisper powers local-first offline voice dictation (CPU int8).
 pypdf>=4.0.0
+faster-whisper>=1.0.0

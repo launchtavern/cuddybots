@@ -1,4 +1,4 @@
-"""Cuddybots v2.1.1 - 1-Click Ollama Model Downloader & VRAM Fit Badges."""
+"""Cuddybots v2.1.2 - 1-Click Ollama Model Downloader & VRAM Fit Badges."""
 
 from __future__ import annotations
 

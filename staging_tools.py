@@ -1223,7 +1223,7 @@ def _call_hostinger_mcp(mcp_tool: str, arguments: dict, timeout: int = 35):
             "params": {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "cuddybots", "version": "2.1.1"},
+                "clientInfo": {"name": "cuddybots", "version": "2.1.2"},
             },
         })
         init_r = read_resp(1)
@@ -1394,7 +1394,7 @@ def verify_staging_url(url: str, check_public_url_fn=None, allow_local: bool = F
             return {"ok": False, "url": target, "error": pub_err}
     req = urllib.request.Request(
         target,
-        headers={"User-Agent": "Cuddybots-Verifier/2.1.1", "Accept": "text/html,*/*;q=0.8"},
+        headers={"User-Agent": "Cuddybots-Verifier/2.1.2", "Accept": "text/html,*/*;q=0.8"},
         method="GET",
     )
     try:
@@ -1468,7 +1468,7 @@ def test_wpstaging_staging(cfg: dict, check_public_url_fn) -> dict:
     user = (cfg.get("username") or "").strip()
     pwd = (cfg.get("app_password") or "").strip()
     endpoint = norm_or_err + ("/wp-json/wp/v2/" + "users" + "/me" if (user and pwd) else "/wp-json/")
-    headers = {"User-Agent": "Cuddybots/2.1.1", "Accept": "application/json"}
+    headers = {"User-Agent": "Cuddybots/2.1.2", "Accept": "application/json"}
     if user and pwd:
         tok = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
         headers["Authorization"] = f"Basic {tok}"
