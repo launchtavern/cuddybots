@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Cuddybots v2.1.0: Pure Python 3 stdlib backend.
+Cuddybots v2.1.1: Pure Python 3 stdlib backend.
 Serves the single-page UI + REST API + SSE streaming chat + safe local tools + routines + tasks.
 """
 import errno
@@ -34,13 +34,14 @@ import store_catalog
 import knowledge_base
 import mobile_auth
 import ollama_manager
+import model_dropdown
 
 # Windows: never let child console programs (nvidia-smi, netstat, tasklist, taskkill,
 # llama-server, tool commands) pop up or flash a console window.
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 BASE_DIR = Path(__file__).resolve().parent
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 STATIC_DIR = BASE_DIR / "static"
 DATA_DIR = Path(os.environ.get("BOT_STUDIO_DATA_DIR") or (BASE_DIR / "data"))
 HOST_ENV_SET = bool((os.environ.get("BOT_STUDIO_HOST") or "").strip())
@@ -2729,7 +2730,7 @@ def get_activity_snapshot() -> dict:
 # ---------------- v1.2 Read-Only Web Tools ----------------
 
 WEB_TEXT_LIMIT = 24000
-WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Cuddybots/2.1.0"
+WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 Cuddybots/2.1.1"
 
 
 def _allow_local_fetch() -> bool:
@@ -5616,7 +5617,7 @@ def test_model_connection(model_row) -> dict:
         return {"ok": False, "latency_ms": 0, "error": "No API key saved yet. Add your API key in Settings."}
 
     try:
-        headers = {"User-Agent": "Cuddybots/2.1.0"}
+        headers = {"User-Agent": "Cuddybots/2.1.1"}
         if provider == "anthropic":
             url = "https://api.anthropic.com/v1/models"
             headers["x-api-key"] = api_key
@@ -6041,7 +6042,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
             "Content-Type": "application/json",
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
-            "User-Agent": "Cuddybots/2.1.0",
+            "User-Agent": "Cuddybots/2.1.1",
         }
         req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         resp = _open_upstream(req, timeout=180)
@@ -6137,7 +6138,7 @@ def stream_llm(model_row, system_prompt: str, history_msgs: list, native_calls=N
         if all_tools:
             payload["tools"] = all_tools
             payload["tool_choice"] = "auto"
-    headers = {"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.0"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.1"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -6373,7 +6374,7 @@ def check_for_update() -> dict:
             return _update_check_silent()
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "Cuddybots/2.1.0", "Accept": "application/json"},
+            headers={"User-Agent": "Cuddybots/2.1.1", "Accept": "application/json"},
             method="GET",
         )
         opener = urllib.request.build_opener(_NoRedirectHandler())
@@ -6627,7 +6628,7 @@ def _retry_after_context_overflow(model_row, base_url, payload, headers, native_
             req = urllib.request.Request(
                 _ollama_native_chat_url(base_url),
                 data=json.dumps(native_payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.0"},
+                headers={"Content-Type": "application/json", "User-Agent": "Cuddybots/2.1.1"},
                 method="POST",
             )
             resp = _open_upstream(req, timeout=300)
@@ -8225,8 +8226,12 @@ class BotStudioHandler(BaseHTTPRequestHandler):
                 return self.send_json({"bots": [dict(r) for r in rows]})
 
             if path == "/api/models":
-                rows = conn.execute("SELECT * FROM models ORDER BY is_local DESC, created_at ASC").fetchall()
-                return self.send_json({"models": [db.serialize_model(r) for r in rows]})
+                # Per-computer dropdown: detected local models + cloud entries with a key.
+                # ?all=1 returns every saved row (including hidden stale ones).
+                if (qs.get("all") or ["0"])[0] in ("1", "true", "yes"):
+                    rows = conn.execute("SELECT * FROM models ORDER BY is_local DESC, created_at ASC").fetchall()
+                    return self.send_json({"models": [db.serialize_model(r) for r in rows]})
+                return self.send_json({"models": model_dropdown.build_dropdown_models(conn)})
 
             if path == "/api/knowledge":
                 rows = conn.execute("SELECT * FROM knowledge ORDER BY category, title").fetchall()

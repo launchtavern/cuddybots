@@ -1,9 +1,9 @@
-/* Cuddybots v2.1.0 - Safe Network-First Service Worker (allowlisted shell assets only) */
-const CACHE_NAME = "cuddybots-shell-v210";
+/* Cuddybots v2.1.1 - Safe Network-First Service Worker (allowlisted shell assets only) */
+const CACHE_NAME = "cuddybots-shell-v211";
 const SHELL_ASSETS = [
   "/",
-  "/styles.css?v=210",
-  "/app.js?v=210",
+  "/styles.css?v=211",
+  "/app.js?v=211",
   "/manifest.json",
   "/icons/icon-192.png",
   "/icons/icon-512.png",

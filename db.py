@@ -71,88 +71,10 @@ TEAM_STYLE_RULES = (
 )
 
 
+# No preset model entries are seeded. The model dropdown is built per computer
+# from the local engines and models detected on that computer, plus cloud
+# entries that have an API key (see model_dropdown.build_dropdown_models).
 DEFAULT_MODELS = [
-    {
-        "id": "local-llama",
-        "name": "Local llama-server (http://127.0.0.1:8080/v1)",
-        "provider": "openai_compat",
-        "base_url": "http://127.0.0.1:8080/v1",
-        "model_id": "local-model",
-        "is_local": 1,
-        "notes": "Default local model. Start llama.cpp's llama-server on port 8080 with any GGUF model, then chat."
-    },
-    {
-        "id": "local-strata",
-        "name": "Strata (Local)",
-        "provider": "openai_compat",
-        "base_url": "http://127.0.0.1:8090/v1",
-        "model_id": "local-model",
-        "is_local": 1,
-        "notes": "Strata local OpenAI-compatible server (http://127.0.0.1:8090/v1). Note: Strata does not auto-start on reboot, so start Strata before chatting."
-    },
-    {
-        "id": "local-magnitude",
-        "name": "Magnitude Local Server (http://127.0.0.1:10100/inference/v1)",
-        "provider": "openai_compat",
-        "base_url": "http://127.0.0.1:10100/inference/v1",
-        "model_id": "local-model",
-        "is_local": 1,
-        "notes": "Magnitude local server (OpenAI-compatible endpoint), for example running Mistral 5 Nano 95B."
-    },
-    {
-        "id": "lan-worker",
-        "name": "Another computer on your network (LAN)",
-        "provider": "openai_compat",
-        "base_url": "http://192.168.1.100:8080/v1",
-        "model_id": "local-model",
-        "is_local": 1,
-        "notes": "Edit the LAN IP and port to point at another computer running llama-server or another OpenAI-compatible server."
-    },
-    {
-        "id": "cloud-gemini",
-        "name": "Google Gemini (Cloud)",
-        "provider": "openai_compat",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "model_id": "gemini-2.5-flash",
-        "is_local": 0,
-        "notes": "Add your Google AI Studio API key in Settings."
-    },
-    {
-        "id": "cloud-openai",
-        "name": "OpenAI (Cloud)",
-        "provider": "openai_compat",
-        "base_url": "https://api.openai.com/v1",
-        "model_id": "gpt-4o-mini",
-        "is_local": 0,
-        "notes": "Add your OpenAI API key in Settings."
-    },
-    {
-        "id": "cloud-xai",
-        "name": "xAI / Grok (Cloud)",
-        "provider": "openai_compat",
-        "base_url": "https://api.x.ai/v1",
-        "model_id": "grok-3-mini",
-        "is_local": 0,
-        "notes": "Add your xAI API key in Settings."
-    },
-    {
-        "id": "cloud-anthropic",
-        "name": "Anthropic Claude (Cloud)",
-        "provider": "anthropic",
-        "base_url": "https://api.anthropic.com/v1/messages",
-        "model_id": "claude-sonnet-4-20250514",
-        "is_local": 0,
-        "notes": "Add your Anthropic API key in Settings."
-    },
-    {
-        "id": "cloud-openrouter",
-        "name": "OpenRouter (Cloud)",
-        "provider": "openai_compat",
-        "base_url": "https://openrouter.ai/api/v1",
-        "model_id": "anthropic/claude-3.5-sonnet",
-        "is_local": 0,
-        "notes": "Add your OpenRouter API key in Settings."
-    },
 ]
 
 
