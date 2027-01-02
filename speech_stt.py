@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Cuddybots v2.1.2 - Local-first Speech-to-Text (faster-whisper, CPU int8, zero cloud)."""
+"""Cuddybots v2.1.4 - Local-first Speech-to-Text (faster-whisper, CPU float32, zero cloud)."""
 
+import functools
 import json
 import re
 import importlib.util
@@ -18,6 +19,19 @@ DEFAULT_MODEL = (os.environ.get("CUDDYBOTS_WHISPER_MODEL") or "base.en").strip()
 MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB
 
 _lock = threading.Lock()
+_load_lock = threading.RLock()
+_transcribe_lock = threading.RLock()
+
+
+def _serialized(lock):
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            with lock:
+                return fn(*args, **kwargs)
+        return wrapped
+    return decorate
+
 _model = None
 _model_name = DEFAULT_MODEL
 _state = "idle"  # idle | downloading | loading | ready | error | unavailable
@@ -93,6 +107,7 @@ def get_status() -> dict:
     }
 
 
+@_serialized(_load_lock)
 def _load_model_sync():
     global _model, _state, _detail, _last_error
     if not is_engine_installed():
@@ -118,14 +133,9 @@ def _load_model_sync():
         from faster_whisper import WhisperModel
 
         cdir = _cache_dir()
-        # Mixed precision keeps recognition stable on CPUs where full int8
-        # decoding can produce garbled or different text for the same recording.
-        try:
-            import ctranslate2
-            supported = ctranslate2.get_supported_compute_types("cpu")
-        except Exception:
-            supported = set()
-        compute_type = "int8_float32" if "int8_float32" in supported else "float32"
+        # Full precision avoids the garbled or truncated text that quantized
+        # decoding can intermittently produce on CPU.
+        compute_type = "float32"
         m = WhisperModel(
             DEFAULT_MODEL,
             device="cpu",
@@ -315,9 +325,11 @@ def clean_transcript(value):
         return ""
     t = re.sub(r'[{}\[\]\\]', " ", t)
     t = t.strip(" \t\r\n\",:")
+    t = "".join(c for c in t if c != chr(65533) and c not in "\u2605\u2606")
     t = re.sub(r"\s+", " ", t).strip()
     return t if any(c.isalnum() for c in t) else ""
 
+@_serialized(_transcribe_lock)
 def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename: str = "") -> dict:
     """Transcribe recorded audio bytes locally using faster-whisper."""
     if not audio_bytes or len(audio_bytes) < 64:
@@ -418,7 +430,12 @@ def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename:
                 kw["vad_parameters"] = {"min_silence_duration_ms": 400, "speech_pad_ms": 400}
             else:
                 kw["temperature"] = 0.0
-            segs, inf = model.transcribe(audio_input, **kw)
+            decode_audio = audio_input
+            if not vad:
+                # Give the full-audio retry a clear end after an abruptly stopped recording.
+                decode_audio = np.concatenate((np.asarray(audio_input, dtype=np.float32),
+                                               np.zeros(4800, dtype=np.float32)))
+            segs, inf = model.transcribe(decode_audio, **kw)
             segments_list = list(segs)
             kept = []
             for seg in segments_list:
@@ -433,6 +450,13 @@ def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename:
             scores = [float(getattr(seg, "avg_logprob", 0.0) or 0.0) for seg in segments_list]
             score = sum(scores) / len(scores) if scores else -10.0
             repeated = bool(re.search(r"\b(\w+)(?:[\s,]+\1){2,}\b", text, flags=re.I))
+            tokens = re.findall(r"\w+", text.lower())
+            if len(tokens) >= 8:
+                counts = {}
+                for token in tokens:
+                    counts[token] = counts.get(token, 0) + 1
+                if max(counts.values()) >= max(6, len(tokens) * 0.5):
+                    repeated = True
             if repeated:
                 score -= 1.0
             return text, inf, score, repeated
@@ -451,7 +475,12 @@ def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename:
                 threshold = max(0.008, float(np.percentile(energy, 90)) * 0.18)
                 active_seconds = float(np.count_nonzero(energy >= threshold)) * frame / 16000.0
         words = re.findall(r"\w+", transcript)
-        possibly_short = active_seconds >= 1.8 and len(words) < max(3, int(active_seconds * 1.1))
+        detected_seconds = sum(max(0, int(seg["end"]) - int(seg["start"])) for seg in speech) / 16000.0
+        rhythm_seconds = max(active_seconds, detected_seconds)
+        possibly_short = (
+            (active_seconds >= 1.8 and len(words) < max(3, int(active_seconds * 1.1)))
+            or (rhythm_seconds >= 2.0 and len(words) < int(rhythm_seconds * 1.9))
+        )
         if len(audio_input) and (not transcript or score < -0.65 or repeated or possibly_short):
             alternate, alternate_info, alternate_score, alternate_repeated = decode(False)
             alternate_words = re.findall(r"\w+", alternate)

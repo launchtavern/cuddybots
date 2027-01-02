@@ -2092,8 +2092,7 @@ let micDeviceChangeBound = false;
 let micSpeechStatusCache = null;
 
 function shortMicName(label) {
-  const s = String(label || "microphone").trim();
-  return s.length > 28 ? s.slice(0, 25) + "..." : s;
+  return String(label || "microphone").trim();
 }
 
 function setMicMeterVisible(show, levelPct) {

@@ -3127,3 +3127,30 @@ html[data-theme="forest"] .msg-row.user .msg-bubble a { color: inherit; text-dec
 .md-table th, .md-table td { min-width: 90px; overflow-wrap: break-word; }
 #files-drawer .ws-file-info { flex: 1 1 140px; min-width: 0; }
 #files-drawer .ws-file-actions { margin-left: auto; flex-wrap: wrap; }
+
+/* Readable shortcuts, bot descriptions, and status links at every width. */
+html body .keyboard-shortcuts-list kbd {
+  display: inline-block;
+  flex: 0 0 auto;
+  max-width: 48%;
+  overflow-wrap: normal;
+  word-break: normal;
+  hyphens: manual;
+}
+html body .sidebar-nav .bot-role,
+html body #bot-list .bot-role {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
+}
+html body .ollama-status-bar a {
+  color: var(--text) !important;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  font-weight: 600;
+}
+html body label[for="mobile-pair-pin-input"] {
+  display: block;
+  margin-top: 10px;
+}
