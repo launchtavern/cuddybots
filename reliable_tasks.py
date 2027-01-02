@@ -588,6 +588,19 @@ def standard_tip_request(request):
     return all(w in allowed for w in words)
 
 
+def standard_pomodoro_request(request):
+    """Basic Pomodoro timers use the verified built-in app; customized designs are generated."""
+    t = str(request or "").lower()
+    if "pomodoro" not in t.split() and "pomodoro timer" not in t:
+        return False
+    t = re.sub(r"[A-Za-z0-9_./-]+[.]html?", " ", t)
+    allowed = set("""build create make generate write code develop a an the simple basic clean responsive
+    single file html html5 js javascript pomodoro timer countdown mini app mini-app web webapp and save it to in as into
+    staging pomodoro-timer so i can open live preview with please me for one working complete""".split())
+    words = re.findall(r"[a-z0-9]+(?:[-/][a-z0-9]+)*", t)
+    return "pomodoro" in words and all(w in allowed for w in words)
+
+
 def builtin_app(request):
     t = (request or "").lower()
     if re.search(r"\btip[\s-]*calc", t):

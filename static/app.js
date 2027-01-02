@@ -1434,10 +1434,10 @@ async function openModelModal(m = null) {
     presetBlock +
     '<form id="mod-form">' +
     '<div class="form-group"><label>Display Name</label><input class="text-input" id="mm-name" required value="' + escHtml(m ? m.name : "") + '" /></div>' +
-    '<div class="form-group"><label>Provider Type</label><select class="select-input" id="mm-prov"><option value="openai_compat"' + (!m || m.provider === "openai_compat" ? " selected" : "") + '>OpenAI-Compatible (OpenAI, Gemini, xAI, OpenRouter, DeepSeek, Ollama, LM Studio, llama.cpp)</option><option value="anthropic"' + (m && m.provider === "anthropic" ? " selected" : "") + '>Anthropic Messages API (/v1/messages)</option></select></div>' +
+    '<div class="form-group"><label>Provider Type</label><select class="select-input" id="mm-prov"><option value="openai_compat"' + (!m || m.provider === "openai_compat" ? " selected" : "") + '>OpenAI-Compatible</option><option value="anthropic"' + (m && m.provider === "anthropic" ? " selected" : "") + '>Anthropic Messages API (/v1/messages)</option></select></div>' +
     '<div class="form-group"><label>Base URL</label><input class="text-input" id="mm-url" required value="' + escHtml(m ? m.base_url : "http://127.0.0.1:8080/v1") + '" /></div>' +
     '<div class="form-group"><label>Model ID</label><input class="text-input" id="mm-mid" required value="' + escHtml(m ? m.model_id : "local-model") + '" /><div class="model-example-chips" id="mm-examples"></div></div>' +
-    '<div class="form-group"><label>API Key ' + (m && m.has_key ? "(saved: " + escHtml(m.key_hint) + ", leave blank to keep)" : "(stored locally in SQLite, masked)") + '</label><input type="password" class="text-input" id="mm-key" placeholder="Paste API key (leave blank for local models)..." /></div>' +
+    '<div class="form-group"><label>API Key ' + (m && m.has_key ? "(saved: " + escHtml(m.key_hint) + ", leave blank to keep)" : "(stored locally in SQLite, masked)") + '</label><input type="password" class="text-input" id="mm-key" placeholder="API key (optional for local)" /></div>' +
     '<div class="form-group"><label class="toggle-wrap"><input type="checkbox" id="mm-local" ' + (!m || m.is_local ? "checked" : "") + ' /><span>Local / LAN model (free; counts toward $ Saved vs Cloud)</span></label></div>' +
     '<div class="card-footer">' + (isEdit && m.id !== "local-llama" ? '<button type="button" class="btn btn-danger btn-sm" id="mm-del">Delete</button>' : "<span></span>") +
     '<button type="submit" class="btn btn-primary">Save Model</button></div></form>'
@@ -2095,7 +2095,7 @@ async function refreshMicDevices() {
     sel.innerHTML = mics.map((d, idx) => {
       const id = d.deviceId || ("mic-" + idx);
       const lbl = (d.label && d.label.trim()) ? d.label.trim() : (id === "default" ? "Default Microphone" : ("Microphone " + (idx + 1)));
-      return '<option value="' + escHtml(id) + '">' + escHtml(shortMicName(lbl)) + "</option>";
+      return '<option value="' + escHtml(id) + '" title="' + escHtml(lbl) + '">' + escHtml(lbl) + "</option>";
     }).join("");
     const hasPrev = mics.some((d) => d.deviceId === prev);
     if (hasPrev) {
@@ -6719,3 +6719,19 @@ document.addEventListener("click", (e) => {
   }
 }, true);
 
+
+// Keep modal dialogs below the notification bar when a notification is visible.
+(() => {
+  const wrap = document.getElementById("toast-wrap");
+  if (!wrap) return;
+  const syncToastSpace = () => {
+    const visible = wrap.childElementCount > 0;
+    const height = visible ? wrap.getBoundingClientRect().bottom : 0;
+    document.body.classList.toggle("toast-visible", visible);
+    document.body.style.setProperty("--toast-height", Math.ceil(Math.max(0, height)) + "px");
+  };
+  new MutationObserver(syncToastSpace).observe(wrap, { childList: true, subtree: true, characterData: true });
+  if (window.ResizeObserver) new ResizeObserver(syncToastSpace).observe(wrap);
+  window.addEventListener("resize", syncToastSpace);
+  syncToastSpace();
+})();

@@ -11327,7 +11327,7 @@ if(folderButton.tagName==='BUTTON'){
                         )
                         build_hist = [{"role": "user", "content": user_text}]
                         document, problem = "", ""
-                        standard_tip = reliable_tasks.standard_tip_request(user_text)
+                        standard_tip = (reliable_tasks.standard_tip_request(user_text) or reliable_tasks.standard_pomodoro_request(user_text))
                         if standard_tip:
                             document = reliable_tasks.builtin_app(user_text)
                             problem = reliable_tasks.html_problem(document, user_text)

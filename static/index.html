@@ -479,7 +479,7 @@
           <div class="card kbdocs-folder">
             <label for="kbdocs-folder-input"><strong>Index Local Folder</strong></label>
             <div class="kbdocs-folder-row">
-              <input type="text" id="kbdocs-folder-input" class="text-input" placeholder="Folder path, for example C:\Documents\Manuals or /home/user/manuals" />
+              <input type="text" id="kbdocs-folder-input" class="text-input" placeholder="Full path to a folder" />
               <button type="button" class="btn btn-primary" id="kbdocs-folder-btn">Index Folder</button>
             </div>
             <p class="muted">Indexes every supported file in the folder and its subfolders, including hundreds of PDFs in one click.</p>
@@ -503,7 +503,7 @@
         <!-- Subtab: Shared Memory -->
         <div class="subtab-panel" id="subpanel-shared-mem">
           <form class="card form-inline" id="shared-mem-form">
-            <input type="text" id="shared-mem-input" class="text-input" placeholder="Add a durable fact all bots should remember..." required />
+            <input type="text" id="shared-mem-input" class="text-input" placeholder="Fact for all bots to remember..." required />
             <button type="submit" class="btn btn-primary">Save Memory</button>
           </form>
           <div class="cards-stack" id="shared-mem-list"></div>
@@ -893,7 +893,7 @@
 
         <!-- Custom Tag Pull -->
         <form class="ollama-custom-form" id="ollama-custom-form">
-          <input type="text" id="ollama-custom-tag" class="text-input" placeholder="Pull any Ollama tag (e.g. qwen2.5:7b, llama3.2:3b, deepseek-r1:14b)" autocomplete="off" />
+          <input type="text" id="ollama-custom-tag" class="text-input" placeholder="Ollama tag, e.g. qwen2.5:7b" autocomplete="off" />
           <button type="submit" class="btn btn-sm btn-primary" id="btn-ollama-custom-pull">⬇ Pull Model</button>
         </form>
 

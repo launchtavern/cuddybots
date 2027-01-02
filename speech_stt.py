@@ -118,10 +118,18 @@ def _load_model_sync():
         from faster_whisper import WhisperModel
 
         cdir = _cache_dir()
+        # Mixed precision keeps recognition stable on CPUs where full int8
+        # decoding can produce garbled or different text for the same recording.
+        try:
+            import ctranslate2
+            supported = ctranslate2.get_supported_compute_types("cpu")
+        except Exception:
+            supported = set()
+        compute_type = "int8_float32" if "int8_float32" in supported else "float32"
         m = WhisperModel(
             DEFAULT_MODEL,
             device="cpu",
-            compute_type="int8",
+            compute_type=compute_type,
             download_root=str(cdir),
         )
         with _lock:
