@@ -3154,3 +3154,22 @@ html body label[for="mobile-pair-pin-input"] {
   display: block;
   margin-top: 10px;
 }
+
+/* Keep the chat list and its controls visible when the team contains many bots. */
+html body #sidebar > .sidebar-section:has(> #bot-list) {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 48%;
+  overflow-y: auto;
+}
+html body #sidebar > .chats-section {
+  flex: 1 0 140px;
+  min-height: 140px;
+}
+html body #sidebar .chats-section > .section-label-row,
+html body #sidebar .chats-section > .chat-search-wrap {
+  flex-shrink: 0;
+}
+html body #sidebar {
+  overflow-y: auto;
+}

@@ -104,7 +104,16 @@ function renderMarkdown(raw) {
   });
   text = escHtml(text);
   text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
-  text = text.replace(/(https?:\/\/[^\s<>"'\)\]]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  // Render labeled Markdown links before autolinking bare URLs.
+  text = text.split(/(<code>[\s\S]*?<\/code>)/g).map(part => {
+    if (part.startsWith("<code>")) return part;
+    part = part.replace(/\[([^\[\]\n]+)\]\((https?:\/\/[^\s<>"\)]+)\)/g,
+      (_, label, url) => '<a href="' + url + '" target="_blank" rel="noopener">' + label + '</a>');
+    return part.split(/(<a\b[^>]*>[\s\S]*?<\/a>)/g).map(piece => {
+      if (piece.startsWith("<a ")) return piece;
+      return piece.replace(/(https?:\/\/[^\s<>"'\)\]]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+    }).join("");
+  }).join("");
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/\*([^*]+)\*/g, "<em>$1</em>");
   text = text.replace(/^### (.+)$/gm, "<h4>$1</h4>");
@@ -3230,7 +3239,17 @@ function renderActivity() {
     const cls = err ? " is-error" : waiting ? " is-waiting" : active ? " is-active" : "";
     const mine = b.bot_id === state.activeBotId ? " active-bot" : "";
     const detail = (active || waiting || err) ? (b.detail || "") : "Idle";
-    const last = b.last_action ? ("Last: " + b.last_action + (b.last_updated_at ? " · " + fmtAgo(b.last_updated_at) : "")) : "No activity yet";
+    const plainActivity = value => {
+      let v = String(value || "")
+        .replace(/\[([^\[\]\n]*)\]\((https?:\/\/[^\s\)]+)\)/g, "$1")
+        .replace(/\*\*/g, "")
+        .replace(/^\s*#{1,6}\s+/gm, "");
+      if (/\|\s*[-:]{3,}/.test(v) || (v.match(/\|/g) || []).length >= 3) {
+        v = v.split("|").map(x => x.trim()).filter(x => x && !/^:?-{3,}:?$/.test(x)).join(" / ");
+      }
+      return v;
+    };
+    const last = b.last_action ? ("Last: " + plainActivity(b.last_action) + (b.last_updated_at ? " · " + fmtAgo(b.last_updated_at) : "")) : "No activity yet";
     return '<button type="button" class="activity-card' + cls + mine + '" data-activity-bot="' + escHtml(b.bot_id) + '" data-activity-chat="' + escHtml(b.chat_id || "") + '">' +
       '<div class="activity-top"><span class="act-dot ' + dot + '"></span><span class="activity-name">' + escHtml((b.emoji || "") + " " + b.name) + '</span>' +
       '<span class="activity-state">' + escHtml(statusLabel(b, elapsed)) + "</span></div>" +
