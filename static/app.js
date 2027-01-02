@@ -114,7 +114,54 @@ function renderMarkdown(raw) {
   const lines = text.split("\n");
   const out = [];
   let inList = false;
-  for (const line of lines) {
+  const tableCells = line => {
+    let value = line.trim();
+    if (value.startsWith("|")) value = value.slice(1);
+    if (value.endsWith("|") && !value.endsWith("\\|")) value = value.slice(0, -1);
+    const cells = [];
+    let cell = "";
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] === "\\" && value[i + 1] === "|") {
+        cell += "|";
+        i++;
+      } else if (value[i] === "|") {
+        cells.push(cell.trim());
+        cell = "";
+      } else {
+        cell += value[i];
+      }
+    }
+    cells.push(cell.trim());
+    return cells;
+  };
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex];
+    if (line.includes("|") && lineIndex + 1 < lines.length && lines[lineIndex + 1].includes("|")) {
+      const headers = tableCells(line);
+      const separators = tableCells(lines[lineIndex + 1]);
+      if (headers.length === separators.length && separators.every(cell => /^:?-+:?$/.test(cell))) {
+        if (inList) { out.push("</ul>"); inList = false; }
+        const align = separators.map(cell => {
+          if (cell.endsWith(":")) return cell.startsWith(":") ? "center" : "right";
+          return cell.startsWith(":") ? "left" : "";
+        });
+        const renderCell = (tag, value, i) => "<" + tag + (tag === "th" ? ' scope="col"' : "") +
+          (align[i] ? ' style="text-align:' + align[i] + '"' : "") + ">" + value + "</" + tag + ">";
+        let table = '<div class="md-table-wrap"><table class="md-table"><thead><tr>' +
+          headers.map((cell, i) => renderCell("th", cell, i)).join("") + "</tr></thead><tbody>";
+        lineIndex += 2;
+        while (lineIndex < lines.length && lines[lineIndex].trim() && lines[lineIndex].includes("|") &&
+               !/^@@CODEBLOCK_/.test(lines[lineIndex])) {
+          const row = tableCells(lines[lineIndex]);
+          const count = Math.max(headers.length, row.length);
+          table += "<tr>" + Array.from({length: count}, (_, i) => renderCell("td", row[i] || "", i)).join("") + "</tr>";
+          lineIndex++;
+        }
+        lineIndex--;
+        out.push(table + "</tbody></table></div>");
+        continue;
+      }
+    }
     if (/^[-*] /.test(line)) {
       if (!inList) { out.push("<ul>"); inList = true; }
       out.push("<li>" + line.slice(2) + "</li>");
@@ -4704,7 +4751,7 @@ function openCuratedMcpModal(connector) {
 
   openModal("Install MCP: " + connector.name,
     '<form id="curated-mcp-form">' +
-      '<p class="muted">' + escHtml(connector.description) + ' (Runtime: ' + escHtml(connector.runtime) + ')</p>' +
+      '<p class="muted">' + escHtml(connector.description) + (connector.runtime ? ' (Runtime: ' + escHtml(connector.runtime) + ')' : '') + '</p>' +
       fieldsHtml +
       '<div class="form-group"><label class="toggle-wrap"><input type="checkbox" id="cmcp-auto" checked /><span>Auto-approve read-only tools</span></label></div>' +
       '<div class="card-footer"><span></span><button type="submit" class="btn btn-primary">Save &amp; Install</button></div>' +

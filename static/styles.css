@@ -3066,3 +3066,64 @@ html body .composer:has(#mic-device-select:not(.hidden)) .composer-right-control
 @media screen {
   html body > .app-shell { isolation: isolate; position: relative; z-index: 0; }
 }
+
+/* Readable primary controls and message bubbles across themes. */
+html[data-theme="dark"] .btn-primary,
+html[data-theme="dark"] .nav-btn.active,
+html[data-theme="dark"] .subtab-btn.active,
+html[data-theme="dark"] .store-filter-btn.active,
+html[data-theme="dark"] .msg-row.user .msg-bubble { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+html[data-theme="dark"] .btn-primary:hover:not(:disabled) { background: #1e40af; color: #fff; }
+html[data-theme="dark"] .msg-row.user .msg-bubble a { color: inherit; text-decoration: underline; }
+html:not([data-theme]) .btn-primary,
+html:not([data-theme]) .nav-btn.active,
+html:not([data-theme]) .subtab-btn.active,
+html:not([data-theme]) .store-filter-btn.active,
+html:not([data-theme]) .msg-row.user .msg-bubble { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+html:not([data-theme]) .btn-primary:hover:not(:disabled) { background: #1e40af; color: #fff; }
+html:not([data-theme]) .msg-row.user .msg-bubble a { color: inherit; text-decoration: underline; }
+html[data-theme="midnight"] .btn-primary,
+html[data-theme="midnight"] .nav-btn.active,
+html[data-theme="midnight"] .subtab-btn.active,
+html[data-theme="midnight"] .store-filter-btn.active,
+html[data-theme="midnight"] .msg-row.user .msg-bubble { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+html[data-theme="midnight"] .btn-primary:hover:not(:disabled) { background: #1e40af; color: #fff; }
+html[data-theme="midnight"] .msg-row.user .msg-bubble a { color: inherit; text-decoration: underline; }
+html[data-theme="forest"] .btn-primary,
+html[data-theme="forest"] .nav-btn.active,
+html[data-theme="forest"] .subtab-btn.active,
+html[data-theme="forest"] .store-filter-btn.active,
+html[data-theme="forest"] .msg-row.user .msg-bubble { background: #10b981; border-color: #10b981; color: #07130e; }
+html[data-theme="forest"] .btn-primary:hover:not(:disabled) { background: #34d399; color: #07130e; }
+html[data-theme="forest"] .msg-row.user .msg-bubble a { color: inherit; text-decoration: underline; }
+
+.btn-danger { background: #b91c1c; color: #fff; }
+.btn-success { background: #047857; color: #fff; }
+.modal-backdrop { background: rgba(0, 0, 0, 0.78); }
+#attach-progress button { white-space: nowrap; flex-shrink: 0; }
+#attach-progress { flex-wrap: wrap; }
+
+.msg-bubble:has(.md-table-wrap) { min-width: min(100%, 320px); max-width: 100%; }
+.md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.md-table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 1.45; }
+.md-table th, .md-table td {
+  padding: 7px 10px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.md-table th { background: var(--bg-elev-2); font-weight: 700; white-space: normal; }
+.md-table tbody tr:last-child td { border-bottom: 0; }
+.msg-row.user .md-table th, .msg-row.user .md-table td { color: inherit; border-color: currentColor; }
+.msg-row.user .md-table th { background: transparent; }
+
+.md-table th, .md-table td { min-width: 90px; overflow-wrap: break-word; }
+#files-drawer .ws-file-info { flex: 1 1 140px; min-width: 0; }
+#files-drawer .ws-file-actions { margin-left: auto; flex-wrap: wrap; }
