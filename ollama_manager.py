@@ -304,27 +304,28 @@ def compute_vram_fit(
             "reason": f"Needs ~{req:.1f} GB VRAM; your GPU has {vram:.1f} GB.",
         }
 
-    # CPU-only fallback using system RAM
+    # CPU-only fallback (0 GB GPU VRAM): match "What Fits My GPU?" so 7B+ models
+    # are never mislabeled green "Fits Great" on CPU-only machines.
     eff_ram = ram if ram > 0 else 8.0
-    if req <= eff_ram * 0.45:
+    if req <= 3.0 and req <= eff_ram * 0.40:
         return {
             "tier": "fits_great",
-            "label": "Fits Great",
+            "label": "CPU Friendly",
             "basis": "ram",
-            "reason": f"CPU mode: ~{req:.1f} GB fits comfortably in {eff_ram:.0f} GB RAM.",
+            "reason": f"CPU-only (0 GB VRAM): compact ~{req:.1f} GB model runs well in {eff_ram:.0f} GB RAM.",
         }
-    if req <= eff_ram * 0.70:
+    if req <= 6.5 and req <= eff_ram * 0.60:
         return {
             "tier": "tight_fit",
-            "label": "Tight Fit",
+            "label": "CPU Only (Slow)",
             "basis": "ram",
-            "reason": f"CPU mode: ~{req:.1f} GB is tight on {eff_ram:.0f} GB RAM.",
+            "reason": f"CPU-only (0 GB VRAM): ~{req:.1f} GB model will run slowly on CPU ({eff_ram:.0f} GB RAM).",
         }
     return {
         "tier": "too_large",
-        "label": "Too Large",
+        "label": "Too Large (Needs GPU)",
         "basis": "ram",
-        "reason": f"CPU mode: ~{req:.1f} GB exceeds safe headroom on {eff_ram:.0f} GB RAM.",
+        "reason": f"CPU-only (0 GB VRAM): ~{req:.1f} GB model needs a dedicated GPU or more RAM.",
     }
 
 

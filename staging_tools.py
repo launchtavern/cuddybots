@@ -207,6 +207,11 @@ def _safe_resolve(root: Path, rel_path: str):
 # ---------------- Scoped Staging & Workspace Tools ----------------
 
 def write_staging_file(project: str, rel_path: str, content: str, host: str = "localhost", port: int = 8765) -> str:
+    if str(rel_path or "").lower().endswith((".html", ".htm")):
+        import reliable_tasks
+        problem = reliable_tasks.html_problem(str(content if content is not None else ""))
+        if problem:
+            return f"Error: Nothing was saved because {problem}. Provide the complete HTML document, including all content and code."
     init_staging_dirs()
     slug, err = validate_project_slug(project)
     if err:
@@ -226,10 +231,18 @@ def write_staging_file(project: str, rel_path: str, content: str, host: str = "l
         rel_clean = target.relative_to(proj_dir.resolve()).as_posix()
         preview_root = f"http://{host}:{port}/preview/{slug}/"
         preview_file = f"http://{host}:{port}/preview/{slug}/{rel_clean}"
+        actual = ""
+        if target.suffix.lower() in (".html", ".htm"):
+            actual = "\nSaved page controls: " + inventory_text(inspect_staging_page(target))
+        actual += (
+            "\nTo verify this page, use read_workspace_file on staging/" + slug + "/" + rel_clean +
+            " or web_fetch on its local preview URL, which reads the saved file internally."
+            " Describe only the controls actually present in the saved file."
+        )
         return (
             f"Wrote {len(text)} chars to staging/{slug}/{rel_clean}\n"
             f"Local Preview: {preview_root}\n"
-            f"File URL: {preview_file}"
+            f"File URL: {preview_file}" + actual
         )
     except Exception as e:
         return f"Error writing staging file: {e}"
@@ -469,9 +482,39 @@ def append_workspace_file(rel_path: str, content: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("a", encoding="utf-8") as fh:
             fh.write(content or "")
-        return f"Appended {len(content or '')} characters to workspace/{target.relative_to(WORKSPACE_DIR.resolve()).as_posix()} (total {target.stat().st_size:,} bytes)"
+        rel_app = target.relative_to(WORKSPACE_DIR.resolve()).as_posix()
+        result = f"Appended {len(content or '')} characters to workspace/{rel_app} (total {target.stat().st_size:,} bytes)"
+        if target.suffix.lower() == ".csv":
+            result += ". " + csv_facts_text(rel_app, csv_file_facts(target))
+        return result
     except Exception as e:
         return f"Error appending workspace file: {e}"
+
+
+def csv_file_facts(target: Path) -> dict:
+    """Read the actual CSV dimensions from disk. Row counts exclude the header."""
+    raw = target.read_text(encoding="utf-8-sig", errors="replace")
+    parsed = [r for r in csv.reader(io.StringIO(raw, newline="")) if r]
+    headers = parsed[0] if parsed else []
+    return {
+        "rows": max(0, len(parsed) - 1),
+        "columns": max((len(r) for r in parsed), default=0),
+        "headers": headers,
+        "bytes": target.stat().st_size,
+        "empty": not raw.strip(),
+    }
+
+
+def csv_facts_text(rel: str, facts: dict) -> str:
+    rows, cols = facts["rows"], facts["columns"]
+    names = ", ".join(str(h) for h in facts["headers"][:30])
+    if len(facts["headers"]) > 30:
+        names += ", ..."
+    state = "The file is empty." if facts["empty"] else "The file is not empty."
+    return (f"Verified from disk: workspace/{rel} contains {rows} data row{'s' if rows != 1 else ''} "
+            f"and {cols} column{'s' if cols != 1 else ''}"
+            + (f" ({names})" if names else "")
+            + f", {facts['bytes']:,} bytes. Data rows exclude the header row. {state}")
 
 
 def create_csv(rel_path: str, headers, rows) -> str:
@@ -510,7 +553,9 @@ def create_csv(rel_path: str, headers, rows) -> str:
                 row_count += 1
         target.write_text(buf.getvalue(), encoding="utf-8", newline="")
         rel = target.relative_to(WORKSPACE_DIR.resolve()).as_posix()
-        return f"Created CSV workspace/{rel} ({row_count} rows, {len(hdr)} columns, {target.stat().st_size:,} bytes)."
+        facts = csv_file_facts(target)
+        return (f"Created CSV workspace/{rel} ({facts['rows']} rows, {facts['columns']} columns, {facts['bytes']:,} bytes). "
+                + csv_facts_text(rel, facts) + " Use these verified counts in your answer.")
     except Exception as e:
         return f"Error creating CSV: {e}"
 
@@ -567,10 +612,15 @@ def create_zip(rel_path: str, source_paths) -> str:
         return f"Error creating ZIP: {e}"
 
 
-def copy_workspace_to_desktop(rel_path: str, desktop_path: Path) -> tuple:
+def copy_workspace_to_desktop(rel_path: str, desktop_path: Path, source: str = "") -> tuple:
     """Safely copy a workspace file into Desktop/LocalBot-Exports/ without overwriting existing files."""
     init_staging_dirs()
-    target, err = _safe_resolve(WORKSPACE_DIR, rel_path)
+    if source == "staging" and rel_path.startswith("staging/"):
+        target, err = _safe_resolve(STAGING_DIR, rel_path[len("staging/"):])
+    elif source == "staging":
+        target, err = None, "Error: invalid staged file path."
+    else:
+        target, err = _safe_resolve(WORKSPACE_DIR, rel_path)
     if err:
         return False, err, None
     if not target.exists() or not target.is_file():
@@ -606,7 +656,10 @@ def write_workspace_file(rel_path: str, content: str) -> str:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
         rel_clean = target.relative_to(WORKSPACE_DIR.resolve()).as_posix()
-        return f"Wrote {len(text)} chars to workspace/{rel_clean}"
+        result = f"Wrote {len(text)} chars to workspace/{rel_clean}"
+        if target.suffix.lower() == ".csv":
+            result += ". " + csv_facts_text(rel_clean, csv_file_facts(target))
+        return result
     except Exception as e:
         return f"Error writing workspace file: {e}"
 
@@ -670,10 +723,14 @@ def csv_summary(rel_path: str) -> str:
         non_empty = {c: 0 for c in cols}
         num_vals = {c: [] for c in cols}
         total_rows = 0
+        all_parsed_rows = []
         for i, r in enumerate(reader):
             total_rows += 1
-            if i < 5:
-                rows.append({c: r.get(c, "") for c in cols})
+            row_dict = {c: r.get(c, "") for c in cols}
+            if i < 15:
+                rows.append(row_dict)
+            if total_rows <= 5000:
+                all_parsed_rows.append(row_dict)
             for c in cols:
                 v = (r.get(c) or "").strip()
                 if v != "":
@@ -694,18 +751,44 @@ def csv_summary(rel_path: str) -> str:
                 st["min"] = round(min(vals), 4)
                 st["max"] = round(max(vals), 4)
                 st["avg"] = round(sum(vals) / len(vals), 4)
+                st["sum"] = round(sum(vals), 4)
                 st["zero_count"] = zeros
                 if pos:
                     st["min_positive"] = round(min(pos), 4)
             col_stats[c] = st
-        return json.dumps({
+        # Compute derived revenue summary when quantity + unit_price columns exist
+        qty_col = next((c for c in cols if c.lower().strip() in ("units", "qty", "quantity", "units_sold")), None)
+        price_col = next((c for c in cols if c.lower().strip() in ("unit_price", "price", "price_usd", "unit_cost")), None)
+        prod_col = next((c for c in cols if c.lower().strip() in ("product", "item", "product_name", "name", "sku")), None)
+        computed_revenue = None
+        if qty_col and price_col and all_parsed_rows:
+            total_rev = 0.0
+            by_prod = {}
+            for r in all_parsed_rows:
+                q_num = _parse_csv_number(r.get(qty_col, ""))
+                p_num = _parse_csv_number(r.get(price_col, ""))
+                if q_num is not None and p_num is not None:
+                    rev = q_num * p_num
+                    total_rev += rev
+                    if prod_col:
+                        pk = (r.get(prod_col) or "Unknown").strip()
+                        by_prod[pk] = round(by_prod.get(pk, 0.0) + rev, 2)
+            computed_revenue = {
+                "formula": f"{qty_col} * {price_col}",
+                "total_revenue": round(total_rev, 2),
+                "by_product": sorted(by_prod.items(), key=lambda kv: kv[1], reverse=True)[:10] if by_prod else [],
+            }
+        payload = {
             "file": rel_clean,
             "row_count": total_rows,
             "columns": cols,
             "column_stats": col_stats,
             "sample_rows": rows,
-            "tip": "Use csv_query to filter, sort, or get top-N rows from large CSVs.",
-        }, indent=2)
+            "tip": "Use csv_query to filter, sort, or get top-N rows from large CSVs, and create_csv to export a summary CSV.",
+        }
+        if computed_revenue:
+            payload["computed_revenue"] = computed_revenue
+        return json.dumps(payload, indent=2)
     except Exception as e:
         return f"Error summarizing CSV: {e}"
 
@@ -1810,3 +1893,291 @@ def audit_url(url: str, check_public_url_fn, safe_redirect_cls, user_agent: str)
         "issues": issues,
     }
     return json.dumps(report, indent=2)
+
+# ---------------- Staged page inventory and verification ----------------
+class _PageInventory(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.buttons = []
+        self.fields = []
+        self.scripts = []
+        self._button = None
+        self._script = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "script":
+            self._script = True
+        if tag == "button" or a.get("role") == "button":
+            self._button = {"tag": tag, "text": [], "aria": a.get("aria-label") or a.get("title") or ""}
+        kind = (a.get("type") or "text").lower() if tag == "input" else tag
+        if tag == "input" and kind in ("button", "submit", "reset"):
+            self.buttons.append(a.get("value") or kind.title())
+        elif tag in ("input", "select", "textarea") and kind != "hidden":
+            name = a.get("aria-label") or a.get("placeholder") or a.get("name") or a.get("id") or kind
+            self.fields.append(str(name) + " (" + kind + ")")
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self._script = False
+        if self._button is not None and tag == self._button["tag"]:
+            label = " ".join(" ".join(self._button["text"]).split()) or self._button["aria"]
+            if label:
+                self.buttons.append(label)
+            self._button = None
+
+    def handle_data(self, data):
+        if self._script:
+            self.scripts.append(data)
+        elif self._button is not None:
+            self._button["text"].append(data)
+
+
+def staging_page_files(project: str) -> list:
+    slug, err = validate_project_slug(project)
+    if err:
+        return []
+    root = (STAGING_DIR / slug).resolve()
+    if not root.is_dir() or not root.is_relative_to(STAGING_DIR.resolve()):
+        return []
+    out = []
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink() and not _is_bundle_excluded(p.relative_to(root)) and p.resolve().is_relative_to(root):
+            out.append(p)
+            if len(out) >= 300:
+                break
+    return out
+
+
+def list_ui_files_json() -> list:
+    items = list_workspace_files_json()
+    if not STAGING_DIR.is_dir():
+        return items
+    staged = []
+    for project in sorted(STAGING_DIR.iterdir()):
+        if not project.is_dir() or not PROJECT_SLUG_RE.match(project.name):
+            continue
+        for p in staging_page_files(project.name):
+            rel = p.relative_to((STAGING_DIR / project.name).resolve()).as_posix()
+            st = p.stat()
+            entry = {
+                "relative_path": "staging/" + project.name + "/" + rel,
+                "name": p.name,
+                "ext": p.suffix.lower(),
+                "size_bytes": st.st_size,
+                "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                "source": "staging",
+            }
+            if p.suffix.lower() in (".html", ".htm"):
+                suffix = "" if rel == "index.html" else urllib.parse.quote(rel, safe="/")
+                entry["preview_path"] = "/preview-view/" + project.name + "/" + suffix
+            staged.append(entry)
+    staged.sort(key=lambda x: x["modified_at"], reverse=True)
+    return sorted(items + staged[:300], key=lambda x: x["modified_at"], reverse=True)
+
+
+def inspect_staging_page(target: Path) -> dict:
+    text = target.read_text(encoding="utf-8", errors="replace")
+    parser = _PageInventory()
+    parser.feed(text)
+    raw = text
+    try:
+        project = target.resolve().relative_to(STAGING_DIR.resolve()).parts[0]
+    except (ValueError, IndexError):
+        project = ""
+    assets = list(dict.fromkeys(staging_page_files(project))) if project else []
+    for p in assets:
+        if p.suffix.lower() in (".js", ".css") and p.stat().st_size < 2000000:
+            extra = p.read_text(encoding="utf-8", errors="replace")
+            raw += "\n" + extra
+            if p.suffix.lower() == ".js":
+                parser.scripts.append(extra)
+    scripts = "\n".join(parser.scripts)
+    dynamic = []
+    if re.search(r"createElement\s*\(|<button\b|\b(?:innerHTML|insertAdjacentHTML)\b", scripts, re.I):
+        for m in re.finditer(r"<button\b[^>]*>(.*?)</button>", scripts, re.I | re.S):
+            label = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+            if label and "$" not in label:
+                dynamic.append(html.unescape(label))
+        dynamic.extend(m.group(2).strip() for m in re.finditer(
+            r"""\.(?:textContent|innerText|innerHTML)\s*=\s*(['"])([^'"]{1,80})\1""", scripts))
+        for m in re.finditer(r"\[([^\[\]\n]{1,300})\]", scripts):
+            values = [v.strip().strip("'\"") for v in m.group(1).split(",")]
+            if all(re.fullmatch(r"-?\d+(?:\.\d+)?%?", v) for v in values):
+                dynamic.extend(values)
+    return {
+        "buttons": list(dict.fromkeys(parser.buttons)),
+        "dynamic": list(dict.fromkeys(dynamic)),
+        "fields": list(dict.fromkeys(parser.fields)),
+        "raw": raw,
+    }
+
+
+def inventory_text(info: dict, include_dynamic: bool = True) -> str:
+    parts = ["Buttons: " + (", ".join(info["buttons"][:30]) if info["buttons"] else "none declared in HTML")]
+    if include_dynamic:
+        dyn = [v for v in info["dynamic"] if v not in info["buttons"]]
+        if dyn:
+            parts.append("Possible script-generated values: " + ", ".join(dyn[:30]))
+    if info["fields"]:
+        parts.append("Input fields: " + ", ".join(info["fields"][:20]))
+    return ". ".join(parts) + "."
+
+
+def read_internal_preview(url: str, port: int = 8765):
+    """Read this app's own staged preview from disk. Other URLs return None."""
+    value = str(url or "").strip().strip("<>\"'")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        requested_port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme:
+        if parts.scheme not in ("http", "https"):
+            return None
+        if (parts.hostname or "").lower() not in ("localhost", "127.0.0.1", "::1"):
+            return None
+        if parts.username or parts.password:
+            return None
+        effective = requested_port or (443 if parts.scheme == "https" else 80)
+        # Built-in instructions mention the default port. This only reads a staged file.
+        if effective not in (int(port), 8765):
+            return None
+    elif parts.netloc or not value.startswith(("/preview/", "/preview-view/")):
+        return None
+    m = re.match(r"^/(?:preview|preview-view)/([^/]+)(?:/(.*))?$", parts.path)
+    if not m:
+        return None
+    slug, err = validate_project_slug(urllib.parse.unquote(m.group(1)))
+    if err:
+        return err
+    sub = urllib.parse.unquote(m.group(2) or "")
+    if not sub or sub.endswith("/"):
+        sub += "index.html"
+    project = (STAGING_DIR / slug).resolve()
+    if not project.is_relative_to(STAGING_DIR.resolve()):
+        return "Blocked: preview path escapes staging."
+    target, err = _safe_resolve(project, sub)
+    if err:
+        return err
+    if target.is_dir():
+        target = target / "index.html"
+    if not target.is_file():
+        return "Error: preview file not found: staging/" + slug + "/" + sub
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+        rel = target.relative_to(project).as_posix()
+        result = "Verified local preview from saved file staging/" + slug + "/" + rel + " (" + str(target.stat().st_size) + " bytes)."
+        if target.suffix.lower() in (".html", ".htm"):
+            import reliable_tasks
+            problem = reliable_tasks.html_problem(text)
+            result += "\nHTML check: " + (str(problem) if problem else "complete document.")
+            result += "\n" + inventory_text(inspect_staging_page(target))
+        return result + "\n\n" + (text if len(text) <= 12000 else text[:12000] + "\n... [truncated]")
+    except OSError as e:
+        return "Error reading preview: " + str(e)
+
+
+def _norm_label(value: str) -> str:
+    return re.sub(r"[^\w%+]+", " ", str(value or "").lower()).strip()
+
+
+def verify_page_reply(reply: str, written_files: list) -> str:
+    """Replace inaccurate descriptions of a saved page with controls read from disk."""
+    pages = []
+    for f in dict.fromkeys(written_files or []):
+        f = str(f).replace("\\", "/")
+        if f.startswith("staging/") and f.lower().endswith((".html", ".htm")):
+            target, err = _safe_resolve(STAGING_DIR, f[len("staging/"):])
+            if not err and target and target.is_file():
+                try:
+                    pages.append((f, inspect_staging_page(target)))
+                except OSError:
+                    pass
+    if not pages or not reply:
+        return reply
+    buttons = [b for _, inf in pages for b in inf["buttons"] + inf["dynamic"]]
+    button_norm = {_norm_label(b) for b in buttons}
+    numeric = set()
+    raw = "\n".join(inf["raw"] for _, inf in pages).lower()
+    for b in buttons:
+        for n in re.findall(r"\d+(?:\.\d+)?%?", b):
+            numeric.update((n, n.rstrip("%")))
+
+    features = [
+        (r"\bdark[ -]mode\b|\bdark theme\b", r"dark|theme"),
+        (r"\breset button\b|\bbutton (?:to|for) reset\b", r"reset|clear|start over"),
+        (r"\bprint(?:ing)? button\b|\bbutton (?:to|for) print\b", r"print"),
+        (r"\b(?:download|export) (?:button|option|feature)\b|\bbutton (?:to|for) (?:download|export)\b", r"download|export|\.csv"),
+        (r"\bcopy button\b|\bbutton (?:to|for) copy\b", r"copy|clipboard"),
+        (r"\bundo button\b|\bbutton (?:to|for) undo\b", r"undo"),
+        (r"\bcustom (?:number|split|people|percentage|percent|tip) (?:input|field)\b", r"<input\b|<select\b|<textarea\b|createelement"),
+        (r"\bsearch (?:bar|box|input)\b", r"search|filter|<input\b"),
+        (r"\bdropdown\b", r"<select\b|dropdown|details|menu"),
+    ]
+    num = r"\d+(?:\.\d+)?%?"
+    sep = r"\s*(?:,\s*(?:and\s+|or\s+)?|and\s+|or\s+|/\s*)"
+    q = re.escape("\"“”‘’" + chr(96))
+
+    def missing(values):
+        return any(v not in numeric and v.rstrip("%") not in numeric for v in values)
+
+    def inaccurate(sentence):
+        if re.search(r"\b(?:I can|I could|would you like|want me to|if you want|you can ask|could add|can add)\b", sentence, re.I):
+            return False
+        if re.search(r"\b(?:no|not|without|doesn't|don't|isn't|instead of)\b", sentence, re.I):
+            return False
+        if re.search(r"\bbuttons?\b|\bpresets?\b", sentence, re.I):
+            pattern = r"\b(?:buttons?|presets?)\b(?:\s+(?:for|of|with|labelled|labeled|showing))?\s*[:(]?\s*(" + num + "(?:" + sep + num + ")*)"
+            for m in re.finditer(pattern, sentence, re.I):
+                listed = re.findall(num, m.group(1))
+                tail = sentence[m.end():]
+                range_m = re.match(r"\s*(?:-|to|through)\s*(\d+)", tail, re.I)
+                if range_m and len(listed) == 1 and listed[0].isdigit():
+                    start, end = int(listed[0]), int(range_m.group(1))
+                    if 0 <= end - start <= 100:
+                        listed = [str(i) for i in range(start, end + 1)]
+                if missing(listed):
+                    return True
+            for m in re.finditer("(" + num + "(?:" + sep + num + ")+)" + r"\s+(?:quick\s+)?buttons\b", sentence, re.I):
+                if missing(re.findall(num, m.group(1))):
+                    return True
+            quoted = []
+            for pat in (
+                "[" + q + "]([^" + q + r"\n]{1,60})[" + q + r"]\s+button\b",
+                r"\bbuttons?\s+(?:(?:named|called|labelled|labeled)\s+)?[" + q + "]([^" + q + r"\n]{1,60})[" + q + "]",
+            ):
+                quoted.extend(m.group(1) for m in re.finditer(pat, sentence, re.I))
+            for label in quoted:
+                n = _norm_label(label)
+                if n and not any(re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", b) for b in button_norm):
+                    return True
+        return any(re.search(p, sentence, re.I) and not re.search(e, raw, re.I) for p, e in features)
+
+    changed = False
+    result = []
+    in_code = False
+    fence = chr(96) * 3
+    for line in reply.split("\n"):
+        if line.lstrip().startswith(fence):
+            in_code = not in_code
+            result.append(line)
+            continue
+        if in_code or not line.strip():
+            result.append(line)
+            continue
+        kept = []
+        for piece in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line):
+            if inaccurate(piece):
+                changed = True
+                urls = re.findall(r"https?://[^\s)<>]+", piece)
+                if urls:
+                    kept.append("**Live Preview:** " + urls[0])
+            else:
+                kept.append(piece)
+        if kept:
+            result.append(" ".join(kept))
+    if not changed:
+        return reply
+    factual = ["Checked saved file **" + name + "**. " + inventory_text(info, include_dynamic=False) for name, info in pages]
+    return ("\n".join(result).strip() + "\n\n" + "\n\n".join(factual)).strip()

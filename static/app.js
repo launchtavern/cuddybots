@@ -20,16 +20,54 @@ const state = {
   renamingChatId: null,
   currentMessages: [],
   speakingMsgId: null,
+  streamingChats: new Map(),
 };
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+function fmtLocalTime(isoStr) {
+  if (!isoStr) return "";
+  try {
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return String(isoStr);
+    return d.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+  } catch (_) {
+    return String(isoStr);
+  }
+}
+
+function syncComposerStreamUi() {
+  const isCurStreaming = !!(state.activeChatId && state.streamingChats && state.streamingChats.has(state.activeChatId));
+  const sendBtn = $("#btn-send");
+  const stopBtn = $("#btn-stop");
+  if (sendBtn) {
+    sendBtn.disabled = isCurStreaming;
+    sendBtn.textContent = isCurStreaming ? "Thinking..." : "Send";
+    sendBtn.classList.toggle("hidden", isCurStreaming);
+  }
+  if (stopBtn) {
+    stopBtn.classList.toggle("hidden", !isCurStreaming);
+    stopBtn.disabled = false;
+  }
+}
+
 function toast(msg) {
   const wrap = $("#toast-wrap");
+  if (!wrap) return;
+  const text = String(msg || "");
+  const cat = text.split("(")[0].trim().slice(0, 28).toLowerCase();
+  // P4: deduplicate rapid repeated toasts with same prefix & cap stack to 3
+  Array.from(wrap.children).forEach((child) => {
+    if (child.dataset && child.dataset.toastCat === cat) child.remove();
+  });
+  while (wrap.children.length >= 3) {
+    wrap.firstElementChild.remove();
+  }
   const el = document.createElement("div");
   el.className = "toast";
-  el.textContent = msg;
+  el.dataset.toastCat = cat;
+  el.textContent = text;
   wrap.appendChild(el);
   setTimeout(() => el.remove(), 3500);
 }
@@ -148,6 +186,179 @@ function ggufOptionLabel(label) {
   return "[Local] " + (n || "GGUF model");
 }
 
+function fitModelLabel(full, available, measure) {
+  full = String(full || "");
+  const basic = fitBasicModelLabel(full, available, measure);
+  if (!available || basic === full || !/starts when picked/i.test(full)) return basic;
+  const prefix = (full.match(/^\[(Local|Cloud)\]\s*/) || [""])[0];
+  const name = full.slice(prefix.length).replace(/\s*\([^()]*\)/g, " ")
+    .replace(/\s*\[[^\[\]]*\]/g, " ").replace(/[\[\]()]/g, "")
+    .replace(/\.gguf\b/ig, "").replace(/\s+/g, " ").trim();
+  const provider = /^Ollama:\s*/i.test(name) ? "Ollama: " : "";
+  const model = name.slice(provider.length);
+  const tokens = model.split(/[\s_-]+/).filter(Boolean);
+  const useful = tokens.filter(t => !/^(llama\.cpp|Instruct|GGUF|Latest|Uncensored)$/i.test(t));
+  const quant = useful.filter(t => /^(I?Q\d|F16|BF16|F32)/i.test(t));
+  const core = useful.filter(t => !quant.includes(t));
+  const family = [];
+  for (const t of core) {
+    family.push(t);
+    if (family.length >= 2) break;
+  }
+  const params = core.find(t => /^\d+(?:\.\d+)?[bm]$/i.test(t));
+  const detailed = [prefix + name, provider + model, name, provider + useful.join("-"),
+    useful.join("-"), provider + core.join("-"), core.join("-")];
+  const compact = [];
+  const minimal = [];
+  if (family.length) {
+    const f = family[0];
+    const two = family.length > 1 && !/^(?:\d+(?:\.\d+)?)[bm]?$/i.test(family[1]) ? family.join("-") : f;
+    for (const base of [two, f]) {
+      const n = params && !base.split("-").includes(params) ? base + "-" + params : base;
+      compact.push(provider + n, n);
+      minimal.push(base);
+    }
+  }
+  const fullStatus = " (starts when picked)";
+  const shortStatus = " · on demand";
+  // Preserve identifying model details before shortening the startup status.
+  const tiers = [
+    [detailed.concat(compact.filter(n => n && (!params || /-/.test(n)))), fullStatus],
+    [detailed.concat(compact), shortStatus],
+    [minimal, fullStatus],
+    [minimal, shortStatus]
+  ];
+  for (const [names, status] of tiers) {
+    for (const n of names) {
+      if (n && measure(n + status) <= available) return n + status;
+    }
+  }
+  return basic;
+}
+
+function fitBasicModelLabel(full, available, measure) {
+  full = String(full || "");
+  if (!available || measure(full) <= available) return full;
+  const prefixMatch = full.match(/^\[(Local|Cloud)\]\s*/);
+  const prefix = prefixMatch ? prefixMatch[0] : "";
+  let name = full.slice(prefixMatch ? prefixMatch[0].length : 0).trim();
+  const size = name.match(/(\d+(?:\.\d+)?)\s*GB/i);
+  const suffix = size ? " " + size[1] + "GB" : "";
+  name = name.replace(/\s*\([^()]*\)/g, " ").replace(/\s*\[[^\[\]]*\]/g, " ")
+    .replace(/[\[\]()]/g, "").replace(/\.gguf\b/ig, "").replace(/\s+/g, " ").trim();
+
+  let tokens = name.split(/[\s_-]+/).filter(Boolean);
+  const redundant = /^(llama\.cpp|Instruct|GGUF|Latest|Uncensored|Ollama:)$/i;
+  const useful = tokens.filter((t, i) => i === 0 || !redundant.test(t));
+  const join = (ts) => ts.join("-");
+  const candidates = [
+    prefix + name + suffix,
+    prefix + name,
+    name + suffix,
+    name,
+    join(useful) + suffix,
+    join(useful)
+  ];
+  const quant = useful.filter(t => /^(I?Q\d|F16|BF16|F32)/i.test(t));
+  const core = useful.filter(t => !quant.includes(t));
+  candidates.push(join(core));
+  if (core.length) {
+    // Keep the model family and parameter count as complete words.
+    const family = core[0];
+    const params = core.find(t => /^\d+(?:\.\d+)?[bm]$/i.test(t));
+    if (params && params !== family) {
+      candidates.push(family + "-" + params + (quant.length ? " " + quant[quant.length - 1] : ""));
+      candidates.push(family + "-" + params + suffix);
+      candidates.push(family + "-" + params);
+    }
+    for (let n = core.length - 1; n >= 1; n--) candidates.push(join(core.slice(0, n)));
+  }
+  for (const c of candidates) {
+    if (!c) continue;
+    if (measure(c) <= available) return c;
+  }
+  // Extremely narrow controls: keep a complete smaller token when possible.
+  const fitting = tokens.filter(t => measure(t) <= available).sort((x, y) => measure(y) - measure(x));
+  if (fitting.length) return fitting[0];
+  let n = name.length;
+  while (n > 1 && measure(name.slice(0, n)) > available) n--;
+  return name.slice(0, n);
+}
+
+function fitModelSelectOptions() {
+  const canvas = fitModelSelectOptions.canvas || (fitModelSelectOptions.canvas = document.createElement("canvas"));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  document.querySelectorAll("select").forEach((sel) => {
+    const isModel = sel.matches("#header-model-select, #chat-model-select") ||
+      Array.from(sel.options).some((o) => o.dataset.fullModelLabel || /^\[(Local|Cloud)\] /.test(o.textContent));
+    if (!isModel) return;
+    if (fitModelSelectOptions.resize && !sel.__modelFitObserved) {
+      fitModelSelectOptions.resize.observe(sel);
+      sel.__modelFitObserved = true;
+    }
+    // Refit if changing a label changes the intrinsic width of the select.
+    for (let pass = 0; pass < 4; pass++) {
+      const cs = getComputedStyle(sel);
+      ctx.font = (cs.fontStyle || "normal") + " " + cs.fontWeight + " " + cs.fontSize + " " + cs.fontFamily;
+      const width = sel.getBoundingClientRect().width;
+      const available = Math.max(40, (width > 0 ? width : 200) - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) - 36);
+      const measure = (text) => ctx.measureText(text).width;
+      let changed = false;
+      Array.from(sel.options).forEach((opt) => {
+        if (!opt.dataset.fullModelLabel) {
+          if (!/^\[(Local|Cloud)\] /.test(opt.textContent)) return;
+          opt.dataset.fullModelLabel = opt.textContent;
+        }
+        const full = opt.dataset.fullModelLabel;
+        const label = fitModelLabel(full, available, measure);
+        if (opt.textContent !== label) {
+          opt.textContent = label;
+          changed = true;
+        }
+      });
+      const selected = sel.options[sel.selectedIndex];
+      if (selected && selected.dataset.fullModelLabel) sel.title = selected.dataset.fullModelLabel;
+      const after = sel.getBoundingClientRect().width;
+      if (changed && width > 0 && after < width) {
+        sel.style.width = "280px";
+        sel.style.maxWidth = "100%";
+        const stabilized = sel.getBoundingClientRect().width;
+        if (stabilized < 180 && sel.parentElement) {
+          sel.style.width = Math.min(280, Math.max(180, sel.parentElement.clientWidth)) + "px";
+        }
+        continue;
+      }
+      if (!changed || after === width) break;
+    }
+    Array.from(sel.options).forEach(opt => {
+      if (opt.dataset.fullModelLabel) opt.title = opt.dataset.fullModelLabel;
+    });
+  });
+}
+
+if (window.ResizeObserver) {
+  fitModelSelectOptions.resize = new ResizeObserver(() => scheduleModelLabelFit());
+}
+
+function scheduleModelLabelFit() {
+  requestAnimationFrame(fitModelSelectOptions);
+}
+document.addEventListener("DOMContentLoaded", () => {
+  scheduleModelLabelFit();
+  const observer = new MutationObserver((records) => {
+    if (records.some((r) => r.addedNodes && Array.from(r.addedNodes).some((n) =>
+      n.nodeType === 1 && (n.matches("option, optgroup, select") || (n.querySelector && n.querySelector("option")))))) {
+      scheduleModelLabelFit();
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  document.addEventListener("change", (e) => {
+    if (e.target && e.target.matches && e.target.matches("select")) scheduleModelLabelFit();
+  });
+});
+window.addEventListener("resize", scheduleModelLabelFit);
+
 // ---------------- Safe Storage ----------------
 function safeStorageGet(key, fallback = null) {
   try {
@@ -175,11 +386,16 @@ function applyTheme(theme) {
   const btn = $("#btn-theme");
   if (btn) {
     btn.textContent = theme === "light" ? "☀️" : "🌙";
+    btn.setAttribute("aria-label", "Theme: " + theme + ". Toggle light or dark theme");
     btn.title = "Theme: " + theme + " (click to toggle Dark/Light)";
   }
   const sel = $("#settings-theme-select");
   if (sel) sel.value = theme;
-  $$("[data-theme-pick]").forEach((b) => b.classList.toggle("active", b.dataset.themePick === theme));
+  $$("[data-theme-pick]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.themePick === theme);
+    b.setAttribute("aria-pressed", b.dataset.themePick === theme ? "true" : "false");
+  });
+  document.documentElement.style.colorScheme = theme === "light" ? "light" : "dark";
 }
 
 function applyTempColor(mode) {
@@ -215,17 +431,32 @@ function toggleTheme() {
 function openModal(title, htmlStr) {
   $("#modal-title").textContent = title;
   $("#modal-body").innerHTML = htmlStr;
+  const card = $("#modal-card");
+  card.setAttribute("role", "dialog");
+  card.setAttribute("aria-modal", "true");
+  card.setAttribute("aria-labelledby", "modal-title");
+  card.setAttribute("tabindex", "-1");
+  if ($("#modal-backdrop").classList.contains("hidden")) window.__modalReturnFocus = document.activeElement;
   $("#modal-backdrop").classList.remove("hidden");
 }
 function closeModal() {
   $("#modal-backdrop").classList.add("hidden");
   $("#modal-body").innerHTML = "";
+  const previous = window.__modalReturnFocus;
+  window.__modalReturnFocus = null;
+  if (previous && previous.isConnected && typeof previous.focus === "function") {
+    try { previous.focus({ preventScroll: true }); } catch (_) {}
+  }
 }
 
 // ---------------- LocalSrv 1.5 Status ----------------
+let localStatusPollInFlight = false;
 async function refreshLocalSrvStatus() {
+  if (localStatusPollInFlight) return;
+  localStatusPollInFlight = true;
   try {
     const st = await api("/api/local-server/status");
+    if (st.refreshing) return;
     state.local_srvOnline = !!st.online;
     state.local_srvStatus = st;
     state.localGgufs = st.local_ggufs || [];
@@ -237,14 +468,20 @@ async function refreshLocalSrvStatus() {
       ? ("Online · " + (st.server_label || "Local model server"))
       : "Offline · Local model server";
     btn.textContent = st.online ? "Stop" : "Start";
-    btn.disabled = (!st.can_control && !st.online) || (st.online && st.batch_job_running);
+    btn.disabled = !st.can_control || (st.online && st.batch_job_running);
     if (st.batch_job_running) {
       btn.title = "Batch job is running on this PC; stop/switch disabled until it finishes";
+    } else if (st.online && !st.can_control) {
+      btn.title = "Started outside Cuddybots; stop it from the app that launched it";
     } else {
       btn.title = st.online ? "Stop the local llama-server" : (st.can_control ? "Start the local llama-server" : "Start llama-server or Magnitude yourself, or set LOCAL_LLAMA_EXE and LOCAL_MODELS_DIR");
     }
     populateHeaderModelSelect();
-  } catch (_) {}
+    updateActiveModelHeader();
+  } catch (_) {
+  } finally {
+    localStatusPollInFlight = false;
+  }
 }
 
 async function toggleLocalSrvServer() {
@@ -294,6 +531,7 @@ async function loadBotsAndModels() {
   const [bRes, mRes] = await Promise.all([api("/api/bots"), api("/api/models")]);
   state.bots = bRes.bots || [];
   state.models = mRes.models || [];
+  modelsInitialized = true;
   if (!state.bots.find((b) => b.id === state.activeBotId) && state.bots.length) {
     state.activeBotId = state.bots[0].id;
   }
@@ -315,6 +553,63 @@ function renderBots() {
   }).join("");
 }
 
+let modelSelectionRevision = 0;
+let modelsInitialized = false;
+
+function applyChatModelUi(mid) {
+  const csel = $("#chat-model-select");
+  if (!csel) return;
+  const resolved = resolveLiveModelId(mid);
+  if (resolved) csel.value = resolved;
+  syncHeaderModelSelect(resolved);
+  updateChatModelBadge(resolved);
+  const m = getModel(resolved);
+  const hint = $("#composer-hint");
+  if (hint && resolved) hint.textContent = "Model: " + (m ? modelOptionLabel(m) : resolved);
+}
+
+function rememberChatSelection(chatId, mid) {
+  modelSelectionRevision++;
+  const chat = state.chats.find((c) => c.id === chatId);
+  if (chat) chat.model_id = mid;
+  if (chatId === state.activeChatId) applyChatModelUi(mid);
+}
+
+function updateActiveModelHeader() {
+  const csel = $("#chat-model-select");
+  const lbl = $("#local_srv-label");
+  const dot = $("#local_srv-dot");
+  const btn = $("#btn-local_srv-toggle");
+  const pill = $("#local_srv-pill");
+  if (!csel || !lbl || !dot || !btn) return;
+  const m = getModel(csel.value);
+  if (m && !m.is_local) {
+    lbl.textContent = "Cloud · " + modelOptionLabel(m).replace(/^\s*\[?Cloud\]?\s*[·:]?\s*/i, "");
+    dot.className = "status-dot online";
+    btn.style.display = "none";
+    if (pill) pill.title = "Active cloud model: " + m.name;
+  } else {
+    const st = state.local_srvStatus;
+    if (st) {
+      lbl.textContent = st.online
+        ? ("Online · " + (st.server_label || "Local model server"))
+        : "Offline · Local model server";
+      dot.className = "status-dot " + (st.online ? "online" : "offline");
+    }
+    btn.style.display = "";
+    if (pill) pill.title = "Local model server status (llama-server, Strata, or Magnitude)";
+  }
+}
+
+function messageTimestampHtml(value) {
+  if (!value) return "";
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return "";
+  const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return '<time class="msg-time" datetime="' + escHtml(d.toISOString()) + '" title="' +
+    escHtml(d.toLocaleString()) + '">' + escHtml(time) + "</time>";
+}
+
 function updateChatModelBadge(modelId) {
   const badge = $("#chat-model-badge");
   if (!badge) return;
@@ -322,19 +617,64 @@ function updateChatModelBadge(modelId) {
   const isLocal = !m || !!m.is_local;
   badge.textContent = isLocal ? "Local" : "Cloud";
   badge.className = "pill " + (isLocal ? "pill-local" : "pill-cloud");
+  updateActiveModelHeader();
+}
+
+function resolveLiveModelId(preferred) {
+  if (!state.models.length) return "";
+  if (preferred && state.models.some((m) => m.id === preferred)) return preferred;
+  const live = state.models.find((m) => m.running !== false && !m.starts_on_demand);
+  return (live || state.models[0]).id;
+}
+
+async function maybeActivateModel(modelId) {
+  const m = getModel(modelId);
+  if (!m || !m.starts_on_demand) return modelId;
+  const hsel = $("#header-model-select");
+  const csel = $("#chat-model-select");
+  const hint = $("#composer-hint");
+  if (hsel) hsel.disabled = true;
+  if (csel) csel.disabled = true;
+  if (hint) hint.textContent = "Loading model: " + m.name + "...";
+  toast("Loading model: " + m.name + "...");
+  try {
+    const res = await api("/api/models/activate", {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId }),
+    });
+    if (!res.ok) {
+      toast(res.error || "Could not start model.");
+      return resolveLiveModelId("");
+    }
+    toast(res.message || ("Model ready: " + m.name));
+    await loadBotsAndModels();
+    const liveId = (res.model && res.model.id) || resolveLiveModelId(modelId);
+    return liveId;
+  } catch (e) {
+    toast("Could not start model: " + (e.message || e));
+    return resolveLiveModelId("");
+  } finally {
+    if (hsel) hsel.disabled = false;
+    if (csel) csel.disabled = false;
+    if (hint) hint.textContent = "";
+  }
 }
 
 function populateModelSelects() {
   const sel = $("#chat-model-select");
   if (!state.models.length) {
-    sel.innerHTML = '<option value="" disabled selected>No models detected — Open Settings</option>';
+    sel.innerHTML = '<option value="" disabled selected>No models detected - Open Settings</option>';
     const hint = $("#composer-hint");
     if (hint) hint.textContent = "No models detected yet. Start Ollama or llama-server, or add a cloud key in Settings.";
   } else {
     sel.innerHTML = state.models.map((m) => {
-      const tag = m.is_local ? "[Local] " : "[Cloud] ";
-      return '<option value="' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m)) + "</option>";
+      const rec = m.recommended_largest ? " [Largest fit]" : "";
+      return '<option value="' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m) + rec) + "</option>";
     }).join("");
+    const chat = state.chats.find((c) => c.id === state.activeChatId);
+    const bot = getBot(state.activeBotId);
+    const activeMid = resolveLiveModelId((chat && chat.model_id) || (bot && bot.default_model_id) || sel.value);
+    if (activeMid) sel.value = activeMid;
   }
   populateHeaderModelSelect();
   updateChatModelBadge(sel.value);
@@ -354,32 +694,56 @@ function populateHeaderModelSelect() {
     htmlStr += "</optgroup>";
   }
   const others = ggufs.length ? state.models.filter((m) => m.id !== "local-llama") : state.models.slice();
-  if (others.length) {
-    htmlStr += '<optgroup label="' + (ggufs.length ? "Cloud &amp; Other Models" : "Models") + '">';
-    for (const m of others) {
-      const tag = m.is_local ? "[Local] " : "[Cloud] ";
-      htmlStr += '<option value="model:' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m)) + '</option>';
+  const localOthers = others.filter((m) => m && m.is_local);
+  const cloudOthers = others.filter((m) => m && !m.is_local);
+  if (localOthers.length) {
+    htmlStr += '<optgroup label="Local Models">';
+    for (const m of localOthers) {
+      const rec = m.recommended_largest ? " [Largest fit]" : "";
+      htmlStr += '<option value="model:' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m) + rec) + '</option>';
     }
     htmlStr += "</optgroup>";
   }
-  hsel.innerHTML = htmlStr || '<option value="" disabled selected>No models — Open Settings</option>';
+  if (cloudOthers.length) {
+    htmlStr += '<optgroup label="Cloud Models">';
+    for (const m of cloudOthers) {
+      const rec = m.recommended_largest ? " [Largest fit]" : "";
+      htmlStr += '<option value="model:' + escHtml(m.id) + '">' + escHtml(modelOptionLabel(m) + rec) + '</option>';
+    }
+    htmlStr += "</optgroup>";
+  }
+  if (!modelsInitialized) {
+    hsel.innerHTML = '<option value="" disabled selected>Loading models...</option>';
+    return;
+  }
+  hsel.innerHTML = htmlStr || '<option value="" disabled selected>No models - Open Settings</option>';
   const chat = state.chats.find((c) => c.id === state.activeChatId);
-  const activeMid = (chat && chat.model_id) || $("#chat-model-select").value || "local-llama";
+  const bot = getBot(state.activeBotId);
+  const activeMid = resolveLiveModelId((chat && chat.model_id) || (bot && bot.default_model_id) || $("#chat-model-select").value);
   if (ggufs.length && activeMid === "local-llama" && state.local_srvStatus && state.local_srvStatus.active_variant) {
     hsel.value = "local:" + state.local_srvStatus.active_variant;
-  } else {
+  } else if (activeMid) {
     hsel.value = "model:" + activeMid;
+  }
+  if (hsel.selectedIndex === -1 && hsel.options.length > 0) {
+    hsel.selectedIndex = 0;
   }
 }
 
 function syncHeaderModelSelect(mid) {
   const hsel = $("#header-model-select");
-  if (!hsel || !mid) return;
+  const csel = $("#chat-model-select");
+  const resolved = resolveLiveModelId(mid);
+  if (csel && resolved) csel.value = resolved;
+  if (!hsel || !resolved) return;
   const ggufs = state.localGgufs || [];
-  if (ggufs.length && mid === "local-llama" && state.local_srvStatus && state.local_srvStatus.active_variant) {
+  if (ggufs.length && resolved === "local-llama" && state.local_srvStatus && state.local_srvStatus.active_variant) {
     hsel.value = "local:" + state.local_srvStatus.active_variant;
   } else {
-    hsel.value = "model:" + mid;
+    hsel.value = "model:" + resolved;
+  }
+  if (hsel.selectedIndex === -1 && hsel.options.length > 0) {
+    hsel.selectedIndex = 0;
   }
 }
 
@@ -395,8 +759,17 @@ async function loadChatsForBot(botId) {
   const params = new URLSearchParams({ bot_id: botId });
   if (state.chatSearchQuery) params.set("q", state.chatSearchQuery);
   if (state.showArchivedChats) params.set("archived", "1");
+  const revision = modelSelectionRevision;
   const res = await api("/api/chats?" + params.toString());
+  if (botId !== state.activeBotId) return;
+  const previousChats = state.chats;
   state.chats = res.chats || [];
+  if (revision !== modelSelectionRevision) {
+    for (const c of state.chats) {
+      const prev = previousChats.find((x) => x.id === c.id);
+      if (prev) c.model_id = prev.model_id;
+    }
+  }
   state.archivedCount = res.archived_count || 0;
   updateArchivedToggleBtn();
   if (!state.chats.length && !state.chatSearchQuery && !state.showArchivedChats) {
@@ -460,9 +833,14 @@ function renderChats() {
 
 async function loadMessages(chatId) {
   const chat = state.chats.find((c) => c.id === chatId);
+  const revision = modelSelectionRevision;
+  if (chat && chat.bot_id) {
+    safeStorageSet("cuddybots_last_chat", JSON.stringify({ bot_id: chat.bot_id, chat_id: chat.id }));
+  }
   const bot = getBot(state.activeBotId);
+  syncComposerStreamUi();
   if (chat) {
-    $("#chat-model-select").value = chat.model_id || (bot && bot.default_model_id) || "local-llama";
+    $("#chat-model-select").value = resolveLiveModelId(chat.model_id || (bot && bot.default_model_id) || "local-llama");
     updateChatModelBadge($("#chat-model-select").value);
     $("#chat-tools-toggle").checked = !!chat.tools_enabled;
     const m = getModel($("#chat-model-select").value);
@@ -471,6 +849,14 @@ async function loadMessages(chatId) {
   }
   const res = await api("/api/chats/" + encodeURIComponent(chatId) + "/messages");
   if (state.activeChatId !== chatId) return;
+  if (res.chat && revision === modelSelectionRevision) {
+    const current = state.chats.find((c) => c.id === chatId);
+    if (current) {
+      current.model_id = res.chat.model_id;
+      const activeBot = getBot(current.bot_id || state.activeBotId);
+      applyChatModelUi(current.model_id || (activeBot && activeBot.default_model_id) || "local-llama");
+    }
+  }
   const msgs = res.messages || [];
   state.currentMessages = msgs;
   const approvals = res.approvals || [];
@@ -497,17 +883,37 @@ function renderMessageHtml(m) {
     const mentioned = state.bots.filter((b) => b.id !== state.activeBotId && new RegExp("@" + escRe(b.name.split(" ")[0]), "i").test(m.content || ""));
     const chips = mentioned.map((b) => '<button type="button" class="btn btn-xs btn-secondary handoff-chip" data-handoff-bot="' + escHtml(b.id) + '">Ask ' + escHtml(b.emoji + " " + b.name) + "</button>").join("");
     const mid = escHtml(m.id || ("m-" + Math.random().toString(36).slice(2, 8)));
-    handoffChips = '<div class="msg-actions">' + chips +
+    const prevUrlMatch = String(m.content || "").match(/(?:https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?)?(\/preview\/[a-zA-Z0-9._-]+\/[^\s)<>"']*)/i);
+    const livePreviewBtn = prevUrlMatch
+      ? '<a class="btn btn-xs btn-primary live-preview-btn" href="' + escHtml(previewViewPath(prevUrlMatch[1])) + '" target="_blank" rel="noopener">🔗 Live Preview</a>'
+      : "";
+    const isTrunc = /reached the length limit|may be incomplete\. Click \*\*Continue\*\*/i.test(m.content || "");
+    const continueBtn = isTrunc
+      ? '<button type="button" class="btn btn-xs btn-primary continue-reply-btn">▶ Continue</button>'
+      : "";
+    handoffChips = '<div class="msg-actions">' + livePreviewBtn + continueBtn + chips +
       '<button type="button" class="btn btn-xs btn-secondary check-writing-btn" data-check-msg="' + mid + '">✓ Check Writing</button>' +
-      '<button type="button" class="btn btn-xs btn-ghost speak-msg-btn" data-speak-msg="' + mid + '">🔊 Speak</button>' +
+      '<button type="button" class="btn btn-xs btn-ghost speak-msg-btn" data-speak-msg="' + mid + '">🔊 Read Aloud</button>' +
       '<button type="button" class="btn btn-xs btn-ghost ask-teammate-msg" data-msg-text="' + escHtml((m.content || "").slice(0, 300)) + '">↪ Ask Teammate</button>' +
       '<button type="button" class="btn btn-xs btn-ghost reply-action-btn copy-reply-btn" data-reply-msg="' + mid + '" title="Copy this reply">📋 Copy</button>' +
       '<button type="button" class="btn btn-xs btn-ghost reply-action-btn save-reply-btn" data-reply-msg="' + mid + '" title="Save this reply to your Desktop">💾 Save to Desktop</button></div>' +
       '<div class="writing-check-slot" id="wc-' + mid + '"></div>';
   }
+  let savedTools = "";
+  if (!isUser && Array.isArray(m.tools) && m.tools.length) {
+    savedTools = '<div class="tool-status-stack" aria-label="Tool history">' + m.tools.map((t) => {
+      const status = ["done", "error", "running"].includes(t.status) ? t.status : "done";
+      const prefix = status === "done" ? "✓ " : status === "error" ? "✕ " : "";
+      return '<div class="tool-pill ' + status + '" data-tool="' + escHtml(t.tool || "") + '">' +
+        escHtml(prefix + toolPillIcon(t.tool) + " " + (t.detail || t.tool || "Working")) + "</div>";
+    }).join("") + "</div>";
+  }
+  let content = m.content;
+  if (!isUser && typeof content === "string") content = content.replace(/Running tool(?:\.\.\.|…)/gi, "");
   return '<div class="msg-row ' + (isUser ? "user" : "assistant") + '">' +
-    '<div class="msg-meta"><span>' + escHtml(label) + '</span>' + handoffBadge + '<span>' + modelTag + '</span></div>' +
-    '<div class="msg-bubble">' + (isUser ? escHtml(m.content).replace(/\n/g, "<br/>") : renderMarkdown(m.content)) + '</div>' +
+    '<div class="msg-meta"><span>' + escHtml(label) + '</span>' + handoffBadge + '<span>' + modelTag + '</span>' +
+    messageTimestampHtml(m.created_at) + '</div>' + savedTools +
+    '<div class="msg-bubble">' + (isUser ? escHtml(m.content).replace(/\n/g, "<br/>") : renderMarkdown(content)) + '</div>' +
     handoffChips + "</div>";
 }
 
@@ -535,14 +941,41 @@ function renderApprovalHtml(a) {
 
 function scrollChatBottom() {
   const w = $("#messages-wrap");
+  if (!w) return;
+  if (!state.currentMessages || !state.currentMessages.length) {
+    w.scrollTop = 0;
+    return;
+  }
   w.scrollTop = w.scrollHeight;
 }
 
 async function sendChatMessage(e) {
   e.preventDefault();
-  if (state.streaming || !state.activeChatId) return;
+  if (!state.activeChatId || state.streamingChats.has(state.activeChatId)) return;
+  if (state.uploadingAttachments > 0) {
+    toast("Wait for the attachment to finish uploading, or cancel the upload.");
+    return;
+  }
   const input = $("#chat-input");
   let text = input.value.trim();
+  if (/^\/(?:new|newchat)$/i.test(text) && !(state.attachments || []).length) {
+    input.value = "";
+    if (typeof window.__closeSlashPopover === "function") window.__closeSlashPopover();
+    await $("#btn-new-chat").onclick();
+    return;
+  }
+  // m1: warn if user @mentions a bot handle that does not exist
+  const atMatches = text.match(/@([A-Za-z0-9_-]{2,32})/g) || [];
+  for (const tag of atMatches) {
+    const handle = tag.slice(1).toLowerCase();
+    const matchedBot = state.bots.find((b) => {
+      const n = String(b.name || "").toLowerCase();
+      return n === handle || n.startsWith(handle) || n.split(/\s+/)[0] === handle;
+    });
+    if (!matchedBot) {
+      toast("No bot named " + tag + " is installed. Install it from Bot Store or pick an installed bot.");
+    }
+  }
   const attached = (state.attachments || []).slice();
   if (!text && !attached.length) return;
   if (attached.length) {
@@ -558,12 +991,10 @@ async function sendChatMessage(e) {
   state.attachments = [];
   renderAttachChips();
   $("#empty-chat").style.display = "none";
-  state.streaming = true;
   const streamChatId = state.activeChatId;
   const abortController = new AbortController();
   let stoppedByUser = false;
-  state.streamAbort = abortController;
-  state.stopStream = () => {
+  const stopThisStream = () => {
     if (stoppedByUser) return;
     stoppedByUser = true;
     try {
@@ -576,21 +1007,22 @@ async function sendChatMessage(e) {
     } catch (_) {}
     try { abortController.abort(); } catch (_) {}
   };
-  $("#btn-send").disabled = true;
-  $("#btn-send").textContent = "Thinking...";
-  $("#btn-send").classList.add("hidden");
-  const stopBtnEl = $("#btn-stop");
-  if (stopBtnEl) { stopBtnEl.classList.remove("hidden"); stopBtnEl.disabled = false; }
+  state.streamingChats.set(streamChatId, { abortController, stopStream: stopThisStream });
+  state.streaming = state.streamingChats.size > 0;
+  state.streamAbort = abortController;
+  state.stopStream = stopThisStream;
+  syncComposerStreamUi();
 
   const list = $("#messages-list");
-  list.insertAdjacentHTML("beforeend", renderMessageHtml({ role: "user", content: text }));
+  list.insertAdjacentHTML("beforeend", renderMessageHtml({ role: "user", content: text, created_at: new Date().toISOString() }));
   const streamId = "stream-" + Date.now();
   const activeBot = getBot(handoffBotId || state.activeBotId);
   list.insertAdjacentHTML("beforeend", '<div class="msg-row assistant" id="' + streamId + '"><div class="msg-meta"><span class="stream-sender">' +
-    escHtml((activeBot ? activeBot.emoji + " " + activeBot.name : "Bot")) + '</span></div><div class="msg-bubble stream-bubble"><em>...</em></div></div>');
+    escHtml((activeBot ? activeBot.emoji + " " + activeBot.name : "Bot")) + '</span>' + messageTimestampHtml(new Date().toISOString()) + '</div><div class="msg-bubble stream-bubble"><em>...</em></div></div>');
   scrollChatBottom();
 
   let acc = "";
+  let separateStreamTurn = false;
   let streamError = null;
   const renderStreamErrorHtml = (errPayload) => {
     const msg = (errPayload && errPayload.error) ? String(errPayload.error) : String(errPayload || "Unknown error");
@@ -677,13 +1109,35 @@ async function sendChatMessage(e) {
         if (ev === "meta" && rowEl) {
           rowEl.querySelector(".stream-sender").textContent = (payload.bot_emoji || "") + " " + payload.bot_name + (payload.is_handoff ? " (Teammate Handoff)" : "");
         } else if (ev === "delta" && rowEl) {
-          acc += payload.text || "";
-          rowEl.querySelector(".stream-bubble").innerHTML = renderMarkdown(hideToolMarkup(acc)) || "<em>Working…</em>";
-          scrollChatBottom();
-        } else if (ev === "tool_status") {
+          let chunk = payload.text || "";
+          if (chunk && separateStreamTurn) {
+            if (acc.trim()) {
+              const trailing = (acc.match(/\s*$/) || [""])[0];
+              const leading = (chunk.match(/^\s*/) || [""])[0];
+              if (!(trailing + leading).includes("\n\n")) {
+                acc = acc.replace(/\s+$/, "") + "\n\n";
+                chunk = chunk.replace(/^\s+/, "");
+              }
+            }
+            separateStreamTurn = false;
+          }
+          acc += chunk;
+          const displayText = hideToolMarkup(acc).replace(/Running tool(?:\.\.\.|…)/gi, "");
+          rowEl.querySelector(".stream-bubble").innerHTML = renderMarkdown(displayText) || "<em>Working…</em>";
+          scrollChatBottom();        } else if (ev === "tool_status") {
+          if (acc) separateStreamTurn = true;
           updateToolPill(streamId, payload);
+          if (rowEl && !acc.trim()) {
+            const bbl = rowEl.querySelector(".stream-bubble");
+            if (bbl) bbl.innerHTML = "<em>" + escHtml(payload.detail || ("Running " + (payload.tool || "tool") + "...")) + "</em>";
+          }
           refreshActivity();
         } else if (ev === "status") {
+          if (acc && payload && payload.new_turn) separateStreamTurn = true;
+          if (rowEl && !acc.trim() && payload && payload.detail) {
+            const bbl = rowEl.querySelector(".stream-bubble");
+            if (bbl) bbl.innerHTML = "<em>" + escHtml(payload.detail) + "</em>";
+          }
           refreshActivity();
         } else if (ev === "approval_required" && payload.approval) {
           $("#approvals-list").insertAdjacentHTML("beforeend", renderApprovalHtml(payload.approval));
@@ -730,14 +1184,12 @@ async function sendChatMessage(e) {
       }
     }
   } finally {
-    state.streaming = false;
-    state.streamAbort = null;
-    state.stopStream = null;
-    $("#btn-send").disabled = false;
-    $("#btn-send").textContent = "Send";
-    $("#btn-send").classList.remove("hidden");
-    const stopBtnDone = $("#btn-stop");
-    if (stopBtnDone) stopBtnDone.classList.add("hidden");
+    state.streamingChats.delete(streamChatId);
+    state.streaming = state.streamingChats.size > 0;
+    const curEntry = state.streamingChats.get(state.activeChatId);
+    state.streamAbort = curEntry ? curEntry.abortController : null;
+    state.stopStream = curEntry ? curEntry.stopStream : null;
+    syncComposerStreamUi();
     if (stoppedByUser) {
       // Keep the streamed partial assistant bubble in the DOM and add the Stopped note.
       // Do not call loadMessages() here: abort happens before the server finishes
@@ -763,21 +1215,59 @@ function openBotModal(bot = null) {
     '<div class="form-group"><label>Name</label><input class="text-input" id="bm-name" required value="' + escHtml(bot ? bot.name : "") + '" /></div>' +
     '<div class="form-group"><label>Role</label><input class="text-input" id="bm-role" value="' + escHtml(bot ? bot.role : "Specialist") + '" /></div>' +
     '<div class="form-inline"><div class="form-group" style="flex:1"><label>Emoji</label><input class="text-input" id="bm-emoji" value="' + escHtml(bot ? bot.emoji : "🤖") + '" /></div>' +
-    '<div class="form-group" style="flex:1"><label>Color</label><input type="color" class="text-input" id="bm-color" value="' + escHtml(bot ? bot.color : "#3b82f6") + '" style="height:36px" /></div></div>' +
+    '<div class="form-group bot-color-field" style="flex:1"><label for="bm-color">Color</label><div class="bot-color-picker"><input type="color" class="text-input" id="bm-color" aria-label="Bot color" value="' + escHtml(bot ? bot.color : "#3b82f6") + '" /><span class="bot-color-preview" aria-hidden="true"></span></div></div></div>' +
     '<div class="form-group"><label>Default Model</label><select class="select-input" id="bm-model">' + modelOpts + '</select></div>' +
     '<div class="form-group"><label>System Prompt</label><textarea class="textarea-input" id="bm-prompt" rows="7">' + escHtml(bot ? bot.system_prompt : "") + '</textarea></div>' +
     '<div class="card-footer">' + (isEdit ? '<button type="button" class="btn btn-danger btn-sm" id="bm-delete">Delete Bot</button>' : "<span></span>") +
     '<button type="submit" class="btn btn-primary">Save Bot</button></div></form>'
   );
+  const colorInput = $("#bm-color");
+  const colorPreview = $(".bot-color-preview");
+  if (colorInput && colorPreview) {
+    const updateColor = () => { colorPreview.style.backgroundColor = colorInput.value || "#3b82f6"; };
+    updateColor();
+    colorInput.addEventListener("input", updateColor);
+    colorInput.addEventListener("change", updateColor);
+  }
   $("#bot-modal-form").onsubmit = async (ev) => {
     ev.preventDefault();
     const payload = {
       name: $("#bm-name").value, role: $("#bm-role").value, emoji: $("#bm-emoji").value,
       color: $("#bm-color").value, default_model_id: $("#bm-model").value, system_prompt: $("#bm-prompt").value,
     };
-    if (isEdit) await api("/api/bots/" + bot.id, { method: "PUT", body: JSON.stringify(payload) });
-    else await api("/api/bots", { method: "POST", body: JSON.stringify(payload) });
-    closeModal(); toast(isEdit ? "Bot updated" : "Bot created"); await loadBotsAndModels();
+    if (isEdit) {
+      await api("/api/bots/" + bot.id, { method: "PUT", body: JSON.stringify(payload) });
+      if (payload.default_model_id && payload.default_model_id !== bot.default_model_id &&
+          bot.id === state.activeBotId && state.activeChatId) {
+        const cid = state.activeChatId;
+        await api("/api/chats/" + cid, { method: "PUT", body: JSON.stringify({ model_id: payload.default_model_id }) });
+        rememberChatSelection(cid, payload.default_model_id);
+      }
+    } else {
+      const created = await api("/api/bots", { method: "POST", body: JSON.stringify(payload) });
+      if (created && created.bot) {
+        state.activeBotId = created.bot.id;
+        state.activeChatId = null;
+        state.chats = [];
+        state.chatSearchQuery = "";
+        state.showArchivedChats = false;
+        const search = $("#chat-search-input");
+        if (search) search.value = "";
+        switchTab("chat");
+      }
+    }
+    closeModal(); toast(isEdit ? "Bot updated" : "Bot created");
+    await loadBotsAndModels();
+    renderBots();
+    populateBotSelects();
+    updateTopbar();
+    if (!isEdit) {
+      syncComposerStreamUi();
+      const inp = $("#chat-input");
+      if (inp) {
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    }
   if (typeof bindMicDeviceEvents === "function") bindMicDeviceEvents();
   if (typeof loadAgentSettings === "function") loadAgentSettings();
   };
@@ -829,7 +1319,7 @@ async function loadKnowledgeAndMemories() {
     '<div class="panel-actions"><label class="toggle-wrap"><input type="checkbox" data-toggle-kb="' + escHtml(k.id) + '" ' + (k.enabled ? "checked" : "") + ' /><span>Active</span></label>' +
     '<button class="btn btn-xs btn-secondary" data-edit-kb="' + escHtml(k.id) + '">Edit</button>' +
     '<button class="btn btn-xs btn-ghost" data-del-kb="' + escHtml(k.id) + '">✕</button></div></div>' +
-    '<div class="card-body">' + escHtml(k.content) + "</div></div>"
+    '<div class="card-body">' + escHtml(normalizeKnowledgeText(k.content)) + "</div></div>"
   ).join("");
   $("#shared-mem-list").innerHTML = state.sharedMemories.length ? state.sharedMemories.map((m) =>
     '<div class="card task-row"><div style="flex:1">' + escHtml(m.content) + '</div><button class="btn btn-xs btn-ghost" data-del-mem="' + escHtml(m.id) + '">✕</button></div>'
@@ -839,13 +1329,17 @@ async function loadKnowledgeAndMemories() {
   ).join("") : '<div class="card muted">No personal memories for this bot yet.</div>';
 }
 
+function normalizeKnowledgeText(value) {
+  return String(value || "").replace(/([A-Za-z])\\+(['’])([A-Za-z])/g, "$1$2$3");
+}
+
 function openKnowledgeModal(item = null) {
   const isEdit = !!item;
   openModal(isEdit ? "Edit Knowledge Block" : "Add Knowledge Block",
     '<form id="kb-form">' +
     '<div class="form-group"><label>Category</label><input class="text-input" id="kb-cat" value="' + escHtml(item ? item.category : "General") + '" required /></div>' +
     '<div class="form-group"><label>Title</label><input class="text-input" id="kb-title" value="' + escHtml(item ? item.title : "") + '" required /></div>' +
-    '<div class="form-group"><label>Content (no passwords or secrets)</label><textarea class="textarea-input" id="kb-content" rows="8" required>' + escHtml(item ? item.content : "") + '</textarea></div>' +
+    '<div class="form-group"><label>Content (no passwords or secrets)</label><textarea class="textarea-input" id="kb-content" rows="8" required>' + escHtml(item ? normalizeKnowledgeText(item.content) : "") + '</textarea></div>' +
     '<div class="card-footer"><span></span><button type="submit" class="btn btn-primary">Save</button></div></form>'
   );
   $("#kb-form").onsubmit = async (ev) => {
@@ -867,7 +1361,7 @@ async function loadRoutines() {
     const b = getBot(r.bot_id);
     const sched = r.schedule_type === "daily" ? ("Daily at " + r.daily_time) : ("Every " + r.interval_minutes + " min");
     return '<div class="card"><div class="card-top"><div><div class="card-title">' + escHtml(r.name) + '</div>' +
-      '<div class="card-meta">' + escHtml((b ? b.emoji + " " + b.name : r.bot_id) + " · " + sched + (r.last_run_at ? " · Last run: " + r.last_run_at : "")) + '</div></div>' +
+      '<div class="card-meta">' + escHtml((b ? b.emoji + " " + b.name : r.bot_id) + " · " + sched + (r.last_run_at ? " · Last run: " + fmtLocalTime(r.last_run_at) : "")) + '</div></div>' +
       '<span class="pill">' + (r.enabled ? "Active" : "Paused") + '</span></div>' +
       '<div class="card-body">' + escHtml(r.prompt) + '</div>' +
       '<div class="card-footer"><div class="panel-actions">' +
@@ -1083,18 +1577,39 @@ document.addEventListener("click", async (e) => {
   const runsRtn = t.closest("[data-runs-routine]");
   if (runsRtn) {
     const res = await api("/api/routines/" + runsRtn.dataset.runsRoutine + "/runs");
-    const body = (res.runs || []).length ? res.runs.map((x) => '<div class="card" style="margin-bottom:8px"><div class="card-meta">' + escHtml(x.started_at + " · " + x.status.toUpperCase()) + '</div><div class="card-body">' + escHtml(x.output) + "</div></div>").join("") : '<div class="muted">No runs recorded yet.</div>';
+    const body = (res.runs || []).length ? res.runs.map((x) => '<div class="card" style="margin-bottom:8px"><div class="card-meta">' + escHtml(fmtLocalTime(x.started_at) + " · " + x.status.toUpperCase()) + '</div><div class="card-body">' + escHtml(x.output) + "</div></div>").join("") : '<div class="muted">No runs recorded yet.</div>';
     openModal("Routine Run History", body); return;
   }
   const delRtn = t.closest("[data-del-routine]");
   if (delRtn) { await api("/api/routines/" + delRtn.dataset.delRoutine, { method: "DELETE" }); loadRoutines(); return; }
+  const contBtn = t.closest(".continue-reply-btn");
+  if (contBtn) {
+    const inp = $("#chat-input");
+    if (inp) {
+      inp.value = "Continue seamlessly from where you left off so the code/answer is complete.";
+      $("#chat-form").requestSubmit();
+    }
+    return;
+  }
   const testMod = t.closest("[data-test-model]");
   if (testMod) {
-    const mid = testMod.dataset.testModel; testMod.disabled = true; testMod.textContent = "Testing...";
+    const mid = testMod.dataset.testModel;
+    const mObj = getModel(mid);
+    const out = document.getElementById("test-res-" + mid);
+    if (mObj && !mObj.is_local && !mObj.has_key) {
+      const msg = "Enter an API key first (click Configure) before testing this cloud model.";
+      if (out) out.innerHTML = '<span style="color:var(--warn)">⚠️ ' + escHtml(msg) + "</span>";
+      toast(msg);
+      return;
+    }
+    testMod.disabled = true; testMod.textContent = "Testing...";
     try {
       const r = await api("/api/models/" + encodeURIComponent(mid) + "/test", { method: "POST" });
-      const out = document.getElementById("test-res-" + mid);
       if (out) out.innerHTML = r.ok ? ('<span style="color:var(--success)">✓ Connected (' + r.latency_ms + "ms)</span>") : ('<span style="color:var(--danger)">✕ ' + escHtml(r.error) + "</span>");
+      if (!r.ok) toast("Connection test failed: " + (r.error || "unreachable"));
+    } catch (err) {
+      if (out) out.innerHTML = '<span style="color:var(--danger)">✕ ' + escHtml(err.message || err) + "</span>";
+      toast("Connection test failed");
     } finally { testMod.disabled = false; testMod.textContent = "⚡ Test Connection"; }
     return;
   }
@@ -1110,19 +1625,62 @@ document.addEventListener("change", async (e) => {
 
 // ---------------- Init ----------------
 async function init() {
+  try {
+    const last = JSON.parse(safeStorageGet("cuddybots_last_chat", "null"));
+    if (last && typeof last.bot_id === "string" && typeof last.chat_id === "string") {
+      state.activeBotId = last.bot_id;
+      state.activeChatId = last.chat_id;
+    }
+  } catch (_) {}
   initTheme();
   $("#btn-theme").onclick = toggleTheme;
   $("#btn-local_srv-toggle").onclick = toggleLocalSrvServer;
   $("#btn-new-bot").onclick = () => openBotModal(null);
   $("#btn-new-chat").onclick = async () => {
+    if (state.showArchivedChats) state.showArchivedChats = false;
+    state.chatSearchQuery = "";
+    const search = $("#chat-search-input");
+    if (search) search.value = "";
     const res = await api("/api/chats", { method: "POST", body: JSON.stringify({ bot_id: state.activeBotId }) });
     state.activeChatId = res.chat.id; await loadChatsForBot(state.activeBotId); switchTab("chat");
+    syncComposerStreamUi();
+    const input = $("#chat-input");
+    if (input) { input.value = ""; input.focus(); }
+    if (typeof window.__closeSlashPopover === "function") window.__closeSlashPopover();
   };
+  const chatNew = $("#btn-chat-new");
+  if (chatNew) {
+    let creatingChat = false;
+    chatNew.onclick = async () => {
+      if (creatingChat) return;
+      creatingChat = true;
+      try { await $("#btn-new-chat").onclick(); }
+      catch (err) { toast("Could not start a new chat: " + err.message); }
+      finally { creatingChat = false; }
+    };
+  }
+  // M5: Wire mobile drawer quick tools
+  const mobFiles = $("#mob-tool-files");
+  if (mobFiles) mobFiles.onclick = () => { $("#sidebar").classList.remove("open"); const b = $("#btn-files-toggle"); if (b) b.click(); };
+  const mobAct = $("#mob-tool-activity");
+  if (mobAct) mobAct.onclick = () => { $("#sidebar").classList.remove("open"); const b = $("#btn-activity-toggle"); if (b) b.click(); };
+  const mobBench = $("#mob-tool-benchmark");
+  if (mobBench) mobBench.onclick = () => { $("#sidebar").classList.remove("open"); openBenchmark(); };
+  const mobTheme = $("#mob-tool-theme");
+  if (mobTheme) mobTheme.onclick = () => { toggleTheme(); };
+  const mobThink = $("#mob-thinking-select");
+  if (mobThink) {
+    mobThink.onchange = () => {
+      const ht = $("#header-thinking-select");
+      if (ht) { ht.value = mobThink.value; ht.dispatchEvent(new Event("change")); }
+    };
+  }
   $("#btn-mobile-menu").onclick = () => {
     if (window.innerWidth <= 820) {
       const opening = !$("#sidebar").classList.contains("open");
       $("#sidebar").classList.toggle("open", opening);
       if (opening) {
+        $(".app-shell").classList.remove("sidebar-collapsed");
         if (typeof setActivityOpen === "function") setActivityOpen(false, false);
         if (typeof setFilesDrawerOpen === "function") setFilesDrawerOpen(false);
       }
@@ -1146,11 +1704,29 @@ async function init() {
     if (e.key === "Escape") {
       const sb = $("#sidebar");
       if (sb && sb.classList.contains("open")) sb.classList.remove("open");
+      // m3 + M2: Escape closes any open modal dialog (and aborts running benchmark)
+      if ($("#bench-backdrop") && !$("#bench-backdrop").classList.contains("hidden")) {
+        closeBenchmark();
+      }
+      if ($("#modal-backdrop") && !$("#modal-backdrop").classList.contains("hidden")) {
+        closeModal();
+      }
+      $$(".modal-backdrop:not(.hidden)").forEach((bd) => {
+        if (bd.id !== "bench-backdrop" && bd.id !== "modal-backdrop") {
+          bd.classList.add("hidden");
+        }
+      });
+      const mp = $("#mention-popover");
+      if (mp) mp.remove();
     }
   });
   if (safeStorageGet("lbs_sidebar_collapsed") === "1" && window.innerWidth > 820) {
     $(".app-shell").classList.add("sidebar-collapsed");
   }
+  window.addEventListener("resize", () => {
+    $(".app-shell").classList.toggle("sidebar-collapsed",
+      window.innerWidth > 820 && safeStorageGet("lbs_sidebar_collapsed") === "1");
+  });
   $("#modal-close").onclick = closeModal;
   $("#modal-backdrop").onclick = (e) => { if (e.target.id === "modal-backdrop") closeModal(); };
   $$(".nav-btn").forEach((b) => b.onclick = () => switchTab(b.dataset.tab));
@@ -1162,18 +1738,119 @@ async function init() {
   const stopBtnInit = $("#btn-stop");
   if (stopBtnInit) stopBtnInit.onclick = (e) => {
     e.preventDefault();
-    if (state.streaming && typeof state.stopStream === "function") state.stopStream();
+    const entry = state.streamingChats.get(state.activeChatId);
+    if (entry && typeof entry.stopStream === "function") entry.stopStream();
   };
-  $("#chat-input").addEventListener("keydown", (e) => {
-    if (window.__slashPopoverOpen && (e.key === "Enter" || e.key === "Tab" || e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Escape")) {
+  const chatInputEl = $("#chat-input");
+  function hideMentionPopover() {
+    const old = $("#mention-popover");
+    if (old) old.remove();
+    chatInputEl.removeAttribute("aria-activedescendant");
+    window.__mentionPopoverOpen = false;
+  }
+  function updateMentionPopover() {
+    const val = chatInputEl.value || "";
+    const pos = chatInputEl.selectionStart || val.length;
+    const before = val.slice(0, pos);
+    const m = before.match(/(?:^|\s)@([A-Za-z0-9_-]*)$/);
+    if (!m || !state.bots.length) { hideMentionPopover(); return; }
+    const q = (m[1] || "").toLowerCase();
+    const matches = state.bots.filter((b) => !q || b.name.toLowerCase().includes(q));
+    if (!matches.length) { hideMentionPopover(); return; }
+    let pop = $("#mention-popover");
+    if (!pop) {
+      pop = document.createElement("div");
+      pop.id = "mention-popover";
+      pop.className = "mention-popover";
+      pop.setAttribute("role", "listbox");
+      $(".composer").appendChild(pop);
+    }
+    window.__mentionPopoverOpen = true;
+    chatInputEl.setAttribute("aria-activedescendant", "mention-option-0");
+    pop.innerHTML = matches.map((b, i) => {
+      const handle = b.name.split(/\s+/)[0];
+      return '<button type="button" role="option" id="mention-option-' + i + '" aria-selected="' + (i === 0 ? "true" : "false") + '" class="mention-item' + (i === 0 ? " active" : "") + '" data-mention-handle="' + escHtml(handle) + '">' +
+        '<span>' + escHtml(b.emoji) + '</span><strong>@' + escHtml(handle) + '</strong><span class="muted">' + escHtml(b.name) + '</span></button>';
+    }).join("");
+    pop.querySelectorAll(".mention-item").forEach((btn) => {
+      btn.onmousedown = (ev) => {
+        ev.preventDefault();
+        const handle = btn.dataset.mentionHandle;
+        const replaced = before.replace(/@[A-Za-z0-9_-]*$/, "@" + handle + " ");
+        chatInputEl.value = replaced + val.slice(pos);
+        chatInputEl.focus();
+        hideMentionPopover();
+      };
+    });
+  }
+  chatInputEl.addEventListener("input", updateMentionPopover);
+  chatInputEl.addEventListener("blur", () => setTimeout(hideMentionPopover, 150));
+  chatInputEl.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const enter = e.key === "Enter" || e.keyCode === 13;
+    const mention = $("#mention-popover");
+    const mentionOpen = Boolean(window.__mentionPopoverOpen && mention && !mention.classList.contains("hidden") && mention.getClientRects().length);
+    if (!mentionOpen) window.__mentionPopoverOpen = false;
+    const slash = $("#slash-cmd-popover");
+    const slashOpen = Boolean(window.__slashPopoverOpen && slash && !slash.classList.contains("hidden") && slash.children.length && slash.getClientRects().length);
+    if (!slashOpen) window.__slashPopoverOpen = false;
+    if (mentionOpen) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        const items = Array.from(mention.querySelectorAll(".mention-item"));
+        if (items.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          let index = items.findIndex((item) => item.classList.contains("active"));
+          if (index < 0) index = e.key === "ArrowDown" ? 0 : items.length - 1;
+          else index = (index + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+          items.forEach((item, i) => {
+            item.classList.toggle("active", i === index);
+            item.setAttribute("aria-selected", i === index ? "true" : "false");
+          });
+          chatInputEl.setAttribute("aria-activedescendant", items[index].id);
+          items[index].scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (e.key === "Escape") { e.preventDefault(); hideMentionPopover(); return; }
+      if ((enter && !e.shiftKey) || e.key === "Tab") {
+        const first = $("#mention-popover .mention-item.active") || $("#mention-popover .mention-item");
+        if (first) { e.preventDefault(); first.dispatchEvent(new MouseEvent("mousedown")); return; }
+      }
+    }
+    if (slashOpen && e.key === "Enter" && e.shiftKey) {
+      if (typeof window.__closeSlashPopover === "function") window.__closeSlashPopover();
       return;
     }
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#chat-form").requestSubmit(); }
+    if (slashOpen && (enter || ["Tab", "ArrowDown", "ArrowUp", "Escape"].includes(e.key))) {
+      return;
+    }
+    if (enter && !e.shiftKey) {
+      e.preventDefault();
+      $("#chat-form").requestSubmit();
+    }
   });
+  async function rememberBotModel(mid) {
+    if (!mid || !state.activeBotId) return;
+    const bot = getBot(state.activeBotId);
+    if (bot) bot.default_model_id = mid;
+    try {
+      await api("/api/bots/" + state.activeBotId, { method: "PUT", body: JSON.stringify({ default_model_id: mid }) });
+    } catch (_) {}
+  }
+  window.__rememberBotModel = rememberBotModel;
   $("#chat-model-select").onchange = async () => {
-    if (!state.activeChatId) return;
+    const picked = $("#chat-model-select").value;
+    const liveMid = await maybeActivateModel(picked);
+    if (liveMid && liveMid !== picked) $("#chat-model-select").value = liveMid;
     const mid = $("#chat-model-select").value;
-    await api("/api/chats/" + state.activeChatId, { method: "PUT", body: JSON.stringify({ model_id: mid }) });
+    const selectedChatId = state.activeChatId;
+    rememberChatSelection(selectedChatId, mid);
+    await rememberBotModel(mid);
+    if (selectedChatId) {
+      await api("/api/chats/" + selectedChatId, { method: "PUT", body: JSON.stringify({ model_id: mid }) });
+    }
+    if (state.activeChatId !== selectedChatId) return;
     const m = getModel(mid); $("#composer-hint").textContent = "Model: " + (m ? modelOptionLabel(m) : mid); updateChatModelBadge(mid);
     syncHeaderModelSelect(mid);
   };
@@ -1216,11 +1893,26 @@ init().catch((e) => toast("Init error: " + e.message));
 
 
 // ---------------- v1.1 GPU Monitor & Auto-Safety ----------------
+let hardwarePollInFlight = false;
+let hardwarePollLast = 0;
 async function refreshGpuStatus() {
+  const pill = $("#gpu-pill");
+  if (!pill || hardwarePollInFlight) return;
+  hardwarePollInFlight = true;
+  try {
+    await refreshGpuStatusNow();
+  } finally {
+    hardwarePollInFlight = false;
+    hardwarePollLast = Date.now();
+  }
+}
+
+async function refreshGpuStatusNow() {
   const pill = $("#gpu-pill");
   if (!pill) return;
   try {
     const h = await api("/api/hardware");
+    if (h.refreshing) return;
     const g = h.gpu || {};
     const c = h.cpu || {};
     const na = (v, suffix) => (v === null || v === undefined ? "N/A" : v + suffix);
@@ -1235,7 +1927,7 @@ async function refreshGpuStatus() {
     } else {
       parts.push("GPU N/A");
     }
-    let cpuTxt = "CPU " + na(c.temp_c, "°C");
+    let cpuTxt = "CPU " + (c.temp_c !== null && c.temp_c !== undefined ? na(c.temp_c, "°C") : (c.short_name || c.name || "N/A"));
     if (c.load_pct !== null && c.load_pct !== undefined) cpuTxt += " · " + Math.round(c.load_pct) + "%";
     parts.push(cpuTxt);
     pill.classList.remove("hidden", "warm", "hot");
@@ -1254,11 +1946,14 @@ async function refreshGpuStatus() {
     }
     let cpuMeta = "";
     if (c.load_pct !== null && c.load_pct !== undefined) cpuMeta = " · " + Math.round(c.load_pct) + "%";
-    blocks.push('<span class="sensor-block"><span class="sensor-name">CPU</span>' + tempHtml(c.temp_c, c.thermal) + (cpuMeta ? '<span class="sensor-meta">' + escHtml(cpuMeta) + "</span>" : "") + "</span>");
+    const cpuDisplay = (c.temp_c === null || c.temp_c === undefined) && (c.short_name || c.name)
+      ? '<span class="sensor-temp sensor-cpu-name">' + escHtml(c.short_name || c.name) + '</span>'
+      : tempHtml(c.temp_c, c.thermal);
+    blocks.push('<span class="sensor-block"><span class="sensor-name">CPU</span>' + cpuDisplay + (cpuMeta ? '<span class="sensor-meta">' + escHtml(cpuMeta) + "</span>" : "") + "</span>");
     $("#gpu-label").innerHTML = blocks.join('<span class="sensor-sep" aria-hidden="true"></span>');
     const tip = [];
     tip.push(g.available ? ("GPU: " + (g.name || "") + ", " + na(g.temp_c, " C") + ", VRAM " + na(g.vram_used_gb, "") + "/" + na(g.vram_total_gb, "") + " GB, load " + na(g.util_pct, "%")) : "GPU: no readable NVIDIA or AMD sensor");
-    tip.push("CPU: " + na(c.temp_c, " C") + ", load " + na(c.load_pct, "%"));
+    tip.push("CPU: " + (c.name ? c.name + ", " : "") + (c.temp_c !== null && c.temp_c !== undefined ? na(c.temp_c, " C") : "temperature unavailable") + ", load " + na(c.load_pct, "%"));
     if (h.ram && h.ram.ram_total_gb) tip.push("RAM: " + h.ram.ram_used_gb + "/" + h.ram.ram_total_gb + " GB");
     tip.push("Thermal: " + (h.thermal === "unknown" ? "N/A" : h.thermal));
     pill.title = tip.join(" | ");
@@ -1272,6 +1967,7 @@ async function refreshGpuStatus() {
       $("#thermal-banner").classList.add("hidden");
     }
   } catch (_) {
+    if (state.streamingChats.size && $("#gpu-label") && $("#gpu-label").children.length) return;
     pill.classList.remove("hidden");
     $("#gpu-label").innerHTML = '<span class="sensor-block"><span class="sensor-name">GPU</span><span class="sensor-temp na">N/A</span></span><span class="sensor-sep" aria-hidden="true"></span><span class="sensor-block"><span class="sensor-name">CPU</span><span class="sensor-temp na">N/A</span></span>';
   }
@@ -1286,6 +1982,8 @@ let micAutoSendTimer = null;
 let micProblem = false;
 let micStatusTimer = null;
 let micStartToken = 0;
+let micContextToken = 0;
+let micControlsReset = false;
 
 const MIC_BROWSER_FALLBACK =
   "Your browser blocked or does not support Web Speech dictation. Open http://localhost:8765 in Chrome or Edge, " +
@@ -1297,6 +1995,7 @@ function micToast(msg) {
   if (!wrap) return;
   const el = document.createElement("div");
   el.className = "toast";
+  el.dataset.micToast = "1";
   el.textContent = msg;
   wrap.appendChild(el);
   setTimeout(() => el.remove(), 10000);
@@ -1330,6 +2029,10 @@ let micMediaStream = null;
 let micAudioCtx = null;
 let micAnalyser = null;
 let micProcessor = null;
+let micSilentGain = null;
+let micMediaRecorder = null;
+let micRecorderChunks = [];
+let micRecorderMime = "";
 let micPcmChunks = [];
 let micSampleRate = 16000;
 let micPeakLevel = 0;
@@ -1382,7 +2085,9 @@ async function refreshMicDevices() {
   try {
     const devs = await navigator.mediaDevices.enumerateDevices();
     const mics = devs.filter((d) => d.kind === "audioinput");
-    if (!mics.length) {
+    const labeled = mics.filter((d) => (d.label && d.label.trim()) || d.deviceId);
+    if (!labeled.length) {
+      sel.innerHTML = "";
       sel.classList.add("hidden");
       return [];
     }
@@ -1402,7 +2107,7 @@ async function refreshMicDevices() {
     }
     const chosen = mics.find((d) => d.deviceId === sel.value) || mics[0];
     if (chosen && chosen.label) micActiveLabel = chosen.label;
-    sel.classList.remove("hidden");
+    sel.classList.toggle("hidden", micControlsReset);
     return mics;
   } catch (_) {
     return [];
@@ -1422,17 +2127,19 @@ function bindMicDeviceEvents() {
       if (micActive || micLocalRecording) {
         stopMic(true);
         setMicStatus("● Switching mic…");
-        setTimeout(() => toggleMic(), 150);
+        const context = micContextToken;
+        setTimeout(() => { if (context === micContextToken) toggleMic(); }, 150);
       }
     };
   }
   if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === "function") {
     navigator.mediaDevices.addEventListener("devicechange", async () => {
+      const context = micContextToken;
       await refreshMicDevices();
-      if (micActive || micLocalRecording) {
+      if (context === micContextToken && (micActive || micLocalRecording)) {
         stopMic(true);
         setMicStatus("● Mic changed, reconnecting…");
-        setTimeout(() => toggleMic(), 250);
+        setTimeout(() => { if (context === micContextToken) toggleMic(); }, 250);
       }
     });
   }
@@ -1442,9 +2149,17 @@ function bindMicDeviceEvents() {
 function cleanupLocalAudioNodes() {
   if (micMeterRaf) { cancelAnimationFrame(micMeterRaf); micMeterRaf = null; }
   setMicMeterVisible(false, 0);
+  if (micMediaRecorder) {
+    try { if (micMediaRecorder.state !== "inactive") micMediaRecorder.stop(); } catch (_) {}
+    micMediaRecorder = null;
+  }
   if (micProcessor) {
-    try { micProcessor.disconnect(); } catch (_) {}
+    try { micProcessor.onaudioprocess = null; micProcessor.disconnect(); } catch (_) {}
     micProcessor = null;
+  }
+  if (micSilentGain) {
+    try { micSilentGain.disconnect(); } catch (_) {}
+    micSilentGain = null;
   }
   if (micAnalyser) {
     try { micAnalyser.disconnect(); } catch (_) {}
@@ -1473,9 +2188,22 @@ function encodePcmToWavBlob(chunks, inputSampleRate) {
     const ratio = inputSampleRate / targetRate;
     const outLen = Math.max(1, Math.round(merged.length / ratio));
     samples = new Float32Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const idx = Math.min(merged.length - 1, Math.floor(i * ratio));
-      samples[i] = merged[idx];
+    if (ratio > 1) {
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(merged.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let acc = 0;
+        for (let j = start; j < end; j++) acc += merged[j];
+        samples[i] = acc / (end - start);
+      }
+    } else {
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * ratio;
+        const idx = Math.min(merged.length - 1, Math.floor(pos));
+        const nxt = Math.min(merged.length - 1, idx + 1);
+        const frac = pos - idx;
+        samples[i] = merged[idx] * (1 - frac) + merged[nxt] * frac;
+      }
     }
   }
   const buffer = new ArrayBuffer(44 + samples.length * 2);
@@ -1503,34 +2231,154 @@ function encodePcmToWavBlob(chunks, inputSampleRate) {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
+function sanitizeDictationText(value) {
+  if (typeof value !== "string") return "";
+  let t = value.trim();
+  if (!t) return "";
+  if (t.startsWith("{") || t.startsWith("[")) {
+    try {
+      const obj = JSON.parse(t);
+      t = obj && typeof obj === "object" && !Array.isArray(obj) ? (obj.text || obj.transcript || "") : "";
+      if (typeof t !== "string") return "";
+    } catch (_) {
+      return "";
+    }
+  }
+  t = t.replace(/<\|[^>]*\|>/g, "");
+  if (/[}\]]\s*[,}\]"]/.test(t) || /^\s*"?(?:text|transcript|segments)"\s*:/.test(t)) return "";
+  t = t.replace(/[{}\[\]\\]/g, " ").replace(/\s+/g, " ").trim();
+  while (t && "\"',:".includes(t[0])) t = t.slice(1).trim();
+  while (t && "\"',:".includes(t[t.length - 1])) t = t.slice(0, -1).trim();
+  return /[\p{L}\p{N}]/u.test(t) ? t : "";
+}
+
+async function decodeRecordedSpeech(blob) {
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!Ctx) return null;
+  try {
+    const ctx = new Ctx(1, 16000, 16000);
+    const bytes = await blob.arrayBuffer();
+    const decoded = await new Promise((resolve, reject) => {
+      const result = ctx.decodeAudioData(bytes, resolve, reject);
+      if (result && typeof result.then === "function") result.then(resolve, reject);
+    });
+    const mono = new Float32Array(decoded.length);
+    for (let c = 0; c < decoded.numberOfChannels; c++) {
+      const data = decoded.getChannelData(c);
+      for (let i = 0; i < data.length; i++) mono[i] += data[i] / decoded.numberOfChannels;
+    }
+    return { samples: mono, rate: decoded.sampleRate };
+  } catch (_) {
+    return null;
+  }
+}
+
 async function finishLocalMicAndTranscribe() {
-  const chunks = micPcmChunks.slice();
-  const srate = micSampleRate || 16000;
-  const peak = micPeakLevel;
-  const label = micActiveLabel || "your microphone";
-  micPcmChunks = [];
+  const context = micContextToken;
+  const rec = micMediaRecorder;
   micLocalRecording = false;
   micActive = false;
   micStarting = false;
   clearMicSilenceTimer();
+
+  // Flush MediaRecorder gracefully so backup chunks are complete if needed
+  if (rec && rec.state !== "inactive") {
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      const prevStop = rec.onstop;
+      rec.onstop = () => { try { if (prevStop) prevStop(); } catch (_) {} finish(); };
+      try { if (typeof rec.requestData === "function") rec.requestData(); } catch (_) {}
+      try { rec.stop(); } catch (_) { finish(); }
+      setTimeout(finish, 600);
+    });
+  }
+
+  if (context !== micContextToken) return;
+  const chunks = micPcmChunks.slice();
+  const recChunks = micRecorderChunks.slice();
+  const recMime = micRecorderMime || "audio/webm";
+  const srate = micSampleRate || 16000;
+  const label = micActiveLabel || "your microphone";
+  micPcmChunks = [];
+  micRecorderChunks = [];
+  micRecorderMime = "";
   cleanupLocalAudioNodes();
   const btn = $("#btn-mic");
-  if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+  if (btn) { btn.classList.remove("recording"); btn.disabled = true; btn.textContent = "⏳ Transcribing..."; }
+  const restoreMicBtn = () => {
+    if (btn) { btn.disabled = false; btn.classList.remove("recording"); btn.textContent = "🎤 Dictate"; }
+  };
 
-  if (!chunks.length) {
+  // Check if PCM chunks contain any non-zero samples; if AudioContext stalled, fall back to MediaRecorder blob.
+  let pcmHasEnergy = false;
+  for (let i = 0; i < chunks.length && !pcmHasEnergy; i++) {
+    const c = chunks[i];
+    for (let j = 0; j < c.length; j += 16) {
+      if (Math.abs(c[j]) > 1e-5) { pcmHasEnergy = true; break; }
+    }
+  }
+
+  let uploadBlob = null;
+  let uploadContentType = "audio/wav";
+  let uploadFilename = "dictation.wav";
+
+  // MediaRecorder starts as soon as the microphone opens and flushes its final
+  // samples on Stop. ScriptProcessor PCM can lose both the beginning and the end.
+  let fullRecording = null;
+  const recordedBlob = recChunks.length ? new Blob(recChunks, { type: recMime }) : null;
+  if (recordedBlob && recordedBlob.size > 0) fullRecording = await decodeRecordedSpeech(recordedBlob);
+  if (context !== micContextToken) return;
+  let fullHasEnergy = false;
+  if (fullRecording) {
+    for (let i = 0; i < fullRecording.samples.length; i += 4) {
+      if (Math.abs(fullRecording.samples[i]) > 0.0001) { fullHasEnergy = true; break; }
+    }
+  }
+  const pcmDuration = chunks.reduce((n, c) => n + c.length, 0) / srate;
+  // Duration alone does not show whether the recorder captured the speech.
+  // Use the parallel PCM capture if it contains substantially more audible audio.
+  const audibleSeconds = (parts, rate) => {
+    let audible = 0;
+    for (const part of parts) {
+      const size = Math.max(1, Math.floor(rate * 0.02));
+      for (let i = 0; i < part.length; i += size) {
+        const end = Math.min(part.length, i + size);
+        let sum = 0;
+        for (let j = i; j < end; j++) sum += part[j] * part[j];
+        if (Math.sqrt(sum / Math.max(1, end - i)) >= 0.008) audible += (end - i) / rate;
+      }
+    }
+    return audible;
+  };
+  const recordedAudible = fullRecording ? audibleSeconds([fullRecording.samples], fullRecording.rate) : 0;
+  const pcmAudible = chunks.length ? audibleSeconds(chunks, srate) : 0;
+  // Prefer the capture containing more audible speech, even when the other
+  // capture has a similar total duration because of silence.
+  const pcmMoreComplete = pcmAudible >= 0.6 && (
+    pcmAudible > recordedAudible * 1.5 + 0.2 || pcmAudible > recordedAudible + 0.6
+  );
+  if (!pcmMoreComplete && fullRecording && fullHasEnergy && (
+      fullRecording.samples.length / fullRecording.rate + 0.15 >= pcmDuration ||
+      recordedAudible > pcmAudible + 0.3)) {
+    uploadBlob = encodePcmToWavBlob([fullRecording.samples], fullRecording.rate);
+  } else if (chunks.length && (pcmHasEnergy || !recChunks.length)) {
+    uploadBlob = encodePcmToWavBlob(chunks, srate);
+  } else if (recordedBlob && fullRecording && !fullHasEnergy && !pcmHasEnergy) {
+    uploadBlob = encodePcmToWavBlob([fullRecording.samples], fullRecording.rate);
+  } else if (recordedBlob) {
+    uploadBlob = recordedBlob;
+    uploadContentType = recMime.split(";")[0].trim() || "audio/webm";
+    uploadFilename = uploadContentType.includes("ogg") ? "dictation.ogg" : "dictation.webm";
+  } else {
+    restoreMicBtn();
     micProblemMessage("No audio was recorded from " + label + ". Pick another mic or try again.", "● No audio recorded");
     return;
   }
-  if (peak < 0.004) {
-    micProblemMessage(
-      "No sound from " + label + ". Pick another mic, or reload the page/restart the browser if you just plugged one in.",
-      "● No sound from " + shortMicName(label)
-    );
-    return;
-  }
 
-  const wavBlob = encodePcmToWavBlob(chunks, srate);
+  // Never block transcription on the level meter: always send captured audio to /api/speech/transcribe.
   const st = await fetchLocalSpeechStatus(true);
+  if (context !== micContextToken) return;
   if (st && st.available && !st.cached && st.state !== "ready") {
     setMicStatus("● Downloading local speech model (first use only)…");
   } else {
@@ -1539,19 +2387,20 @@ async function finishLocalMicAndTranscribe() {
   try {
     const res = await fetch("/api/speech/transcribe", {
       method: "POST",
-      headers: { "Content-Type": "audio/wav", "X-Filename": "dictation.wav" },
-      body: wavBlob,
+      headers: { "Content-Type": uploadContentType, "X-Filename": uploadFilename },
+      body: uploadBlob,
     });
     const data = await res.json().catch(() => ({ ok: false, error: "HTTP " + res.status }));
+    if (context !== micContextToken) return;
     if (!res.ok || !data.ok) {
       micProblemMessage(data.error || "Local speech transcription failed.", "● Transcription error");
       return;
     }
-    const text = String(data.text || "").trim();
+    const text = data.silent ? "" : sanitizeDictationText(data.text);
     if (!text) {
       micProblemMessage(
-        data.detail || ("No speech was recognized from " + label + ". Check the level meter or pick another mic."),
-        "● No speech heard"
+        "No speech detected. Check your mic picker or mute switch, then try speaking again.",
+        "● No speech detected"
       );
       return;
     }
@@ -1565,7 +2414,9 @@ async function finishLocalMicAndTranscribe() {
       $("#chat-form").requestSubmit();
     }
   } catch (e) {
-    micProblemMessage("Could not transcribe locally: " + e.message, "● Transcription error");
+    if (context === micContextToken) micProblemMessage("Could not transcribe locally: " + e.message, "● Transcription error");
+  } finally {
+    if (context === micContextToken) restoreMicBtn();
   }
 }
 
@@ -1581,7 +2432,7 @@ function stopMic(keepStatus) {
       micPcmChunks = [];
       cleanupLocalAudioNodes();
       const b = $("#btn-mic");
-      if (b) { b.classList.remove("recording"); b.textContent = "🎤 Speak"; }
+      if (b) { b.classList.remove("recording"); b.textContent = "🎤 Dictate"; }
       return;
     }
     finishLocalMicAndTranscribe();
@@ -1594,20 +2445,85 @@ function stopMic(keepStatus) {
   micActive = false;
   micStarting = false;
   const btn = $("#btn-mic");
-  if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+  if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Dictate"; }
   if (!keepStatus) setMicStatus("");
+}
+
+function resetDictationForBotSwitch() {
+  const visible = ["#mic-device-select", "#mic-level-wrap", "#mic-status"].some((sel) => {
+    const el = $(sel);
+    return el && !el.classList.contains("hidden");
+  });
+  const btn = $("#btn-mic");
+  const dictationToasts = $$('#toast-wrap [data-mic-toast="1"]');
+  if (!visible && !micActive && !micStarting && !micLocalRecording && !(btn && btn.disabled) && !dictationToasts.length) {
+    // Invalidate any pending start or automatic restart even if its controls are hidden.
+    micContextToken++;
+    return;
+  }
+  micContextToken++;
+  micStartToken++;
+  clearMicSilenceTimer();
+  if (micAutoSendTimer) { clearTimeout(micAutoSendTimer); micAutoSendTimer = null; }
+  if (recognition) {
+    const old = recognition;
+    recognition = null;
+    old.onresult = old.onerror = old.onend = old.onstart = null;
+    old.onaudiostart = old.onspeechstart = old.onsoundstart = old.onspeechend = null;
+    try { old.abort(); } catch (_) {}
+  }
+  if (micMediaRecorder) {
+    try { micMediaRecorder.ondataavailable = null; } catch (_) {}
+  }
+  try { cleanupLocalAudioNodes(); } catch (_) {}
+  micActive = false;
+  micStarting = false;
+  micLocalRecording = false;
+  micProblem = false;
+  micHeardAnySpeech = false;
+  micBrowserGotResult = false;
+  micPcmChunks = [];
+  micRecorderChunks = [];
+  micRecorderMime = "";
+  micBaseText = "";
+  micControlsReset = true;
+  setMicStatus("");
+  const status = $("#mic-status");
+  if (status) { status.textContent = ""; status.classList.add("hidden"); }
+  $("#mic-device-select")?.classList.add("hidden");
+  setMicMeterVisible(false);
+  if (btn) {
+    btn.disabled = false;
+    btn.classList.remove("recording");
+    btn.textContent = "🎤 Dictate";
+  }
+  dictationToasts.forEach((el) => el.remove());
+}
+
+{
+  let currentBot = state.activeBotId;
+  Object.defineProperty(state, "activeBotId", {
+    enumerable: true,
+    configurable: true,
+    get() { return currentBot; },
+    set(value) {
+      const previous = currentBot;
+      currentBot = value;
+      if (previous !== value) resetDictationForBotSwitch();
+    }
+  });
 }
 
 function micErrorMessage(code) {
   switch (code) {
     case "not-allowed":
-      return ["Microphone permission was blocked. Click the lock/mic icon in the address bar, allow the microphone for localhost, then click Speak again. Also check Windows Settings > Privacy & security > Microphone.", "● Mic blocked"];
+      return ["Microphone permission was blocked. Click the lock/mic icon in the address bar, allow the microphone for localhost, then click Dictate again. Also check Windows Settings > Privacy & security > Microphone.", "● Mic blocked"];
     case "service-not-allowed":
       return ["The browser's speech service is not allowed. " + MIC_BROWSER_FALLBACK, "● Speech blocked by browser"];
     case "audio-capture":
       return ["No microphone could be opened. Check that your mic is plugged in and selected in the mic picker or Windows Settings > System > Sound > Input.", "● No microphone"];
     case "no-speech":
-      return ["No sound from " + micActiveLabel + ". Pick another mic, or reload the page/restart the browser if you just plugged one in.", "● No sound from " + shortMicName(micActiveLabel)];
+      return ["No speech detected. Check your mic picker or mute switch, then try speaking again.", "● No speech detected"];
     case "network":
       return ["The browser's online speech service could not be reached (you may be offline or blocked by a firewall). Install faster-whisper (run install.bat) for 100% offline dictation, or press Win + H.", "● Speech network error"];
     case "language-not-supported":
@@ -1622,7 +2538,7 @@ function micErrorMessage(code) {
 function getUserMediaErrorMessage(err) {
   const name = (err && err.name) || "";
   if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
-    return ["Microphone permission was blocked. Click the lock/mic icon in the address bar, allow the microphone for localhost, then click Speak again. Also check Windows Settings > Privacy & security > Microphone.", "● Mic blocked"];
+    return ["Microphone permission was blocked. Click the lock/mic icon in the address bar, allow the microphone for localhost, then click Dictate again. Also check Windows Settings > Privacy & security > Microphone.", "● Mic blocked"];
   }
   if (name === "NotFoundError" || name === "DevicesNotFoundError") {
     return ["No microphone was found. Plug in or enable your mic, then choose it in the mic picker or Windows Settings > System > Sound > Input.", "● No microphone"];
@@ -1639,6 +2555,7 @@ function getUserMediaErrorMessage(err) {
 async function toggleMic() {
   bindMicDeviceEvents();
   if (micActive || micStarting || micLocalRecording) { stopMic(); return; }
+  micControlsReset = false;
   micProblem = false;
   micHeardAnySpeech = false;
   micBrowserGotResult = false;
@@ -1657,28 +2574,78 @@ async function toggleMic() {
   if (btn) btn.textContent = "⏹ Stop Mic";
   setMicStatus("● Starting mic…");
 
+  // Create and resume AudioContext synchronously inside the click gesture so Chrome
+  // never leaves it suspended after async status/permission awaits.
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let preCtx = null;
+  if (AudioCtx) {
+    try {
+      preCtx = new AudioCtx();
+      if (preCtx.state === "suspended") preCtx.resume().catch(() => {});
+    } catch (_) {
+      preCtx = null;
+    }
+  }
+  const closePreCtx = () => {
+    if (preCtx) { try { preCtx.close(); } catch (_) {} preCtx = null; }
+  };
+
+  const useSpecificId = micSelectedDeviceId && micSelectedDeviceId !== "default" && micSelectedDeviceId !== "communications";
+  const audioConstraint = useSpecificId
+    ? { deviceId: { ideal: micSelectedDeviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    : { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+
+  // Request the microphone while checking local speech availability so the
+  // beginning of the user's speech is not lost waiting for that check.
+  let earlyStream = null;
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function" &&
+      (!micSpeechStatusCache || micSpeechStatusCache.available)) {
+    earlyStream = navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+    earlyStream.catch(() => {});
+  }
+  const releaseEarlyStream = () => {
+    if (earlyStream) {
+      earlyStream.then((s) => s.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} })).catch(() => {});
+      earlyStream = null;
+    }
+  };
   const sttStatus = await fetchLocalSpeechStatus(true);
-  if (token !== micStartToken || !micStarting) return;
+  if (token !== micStartToken || !micStarting) { releaseEarlyStream(); closePreCtx(); return; }
 
-  const audioConstraint = (micSelectedDeviceId && micSelectedDeviceId !== "default")
-    ? { deviceId: { ideal: micSelectedDeviceId }, echoCancellation: true, noiseSuppression: true }
-    : { echoCancellation: true, noiseSuppression: true };
+  if (sttStatus && sttStatus.available && earlyStream) {
+    // The local recording path below takes ownership of this stream.
+  } else {
+    releaseEarlyStream();
+  }
 
-  // Local-first path: record with getUserMedia + Web Audio PCM WAV + live input level meter,
+  // Local-first path: record with getUserMedia + Web Audio PCM WAV + MediaRecorder backup + live level meter,
   // then transcribe locally on the server with faster-whisper.
   if (sttStatus && sttStatus.available && navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
     let stream = null;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      const pendingStream = earlyStream;
+      earlyStream = null;
+      stream = await (pendingStream || navigator.mediaDevices.getUserMedia({ audio: audioConstraint }));
     } catch (err) {
-      if (token !== micStartToken) return;
-      micStarting = false;
-      if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
-      const [msg, st] = getUserMediaErrorMessage(err);
-      micProblemMessage(msg, st);
-      return;
+      if (err && (err.name === "OverconstrainedError" || err.name === "ConstraintNotSatisfiedError")) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (err2) {
+          err = err2;
+        }
+      }
+      if (!stream) {
+        closePreCtx();
+        if (token !== micStartToken) return;
+        micStarting = false;
+        if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Dictate"; }
+        const [msg, st] = getUserMediaErrorMessage(err);
+        micProblemMessage(msg, st);
+        return;
+      }
     }
     if (token !== micStartToken || !micStarting) {
+      closePreCtx();
       stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
       return;
     }
@@ -1691,8 +2658,8 @@ async function toggleMic() {
       fetch("/api/speech/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => {});
     }
 
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) {
+    if (!AudioCtx && typeof MediaRecorder === "undefined") {
+      closePreCtx();
       stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
       micStarting = false;
       micProblemMessage("Web Audio is not available in this browser.", "● Mic error");
@@ -1702,77 +2669,138 @@ async function toggleMic() {
     micMode = "local";
     micMediaStream = stream;
     micPcmChunks = [];
+    micRecorderChunks = [];
+    micRecorderMime = "";
     micPeakLevel = 0;
     micBaseText = $("#chat-input").value.trim();
     if (micBaseText) micBaseText += " ";
 
-    micAudioCtx = new AudioCtx();
-    micSampleRate = micAudioCtx.sampleRate || 16000;
-    const source = micAudioCtx.createMediaStreamSource(stream);
-    micAnalyser = micAudioCtx.createAnalyser();
-    micAnalyser.fftSize = 1024;
-    source.connect(micAnalyser);
-
-    micProcessor = micAudioCtx.createScriptProcessor(4096, 1, 1);
-    micProcessor.onaudioprocess = (ev) => {
-      if (!micLocalRecording) return;
-      const ch = ev.inputBuffer.getChannelData(0);
-      micPcmChunks.push(new Float32Array(ch));
-    };
-    source.connect(micProcessor);
-    micProcessor.connect(micAudioCtx.destination);
-
-    micLocalRecording = true;
-    micActive = true;
-    micStarting = false;
-    if (btn) { btn.classList.add("recording"); btn.textContent = "⏹ Stop Mic"; }
-    setMicStatus("● Recording (" + shortMicName(micActiveLabel) + ") — click Stop");
-    setMicMeterVisible(true, 6);
-
-    const dataArr = new Uint8Array(micAnalyser.fftSize);
-    let lastLoudAt = Date.now();
-    const tickMeter = () => {
-      if (!micLocalRecording || !micAnalyser) return;
-      micAnalyser.getByteTimeDomainData(dataArr);
-      let sum = 0;
-      for (let i = 0; i < dataArr.length; i++) {
-        const v = (dataArr[i] - 128) / 128;
-        sum += v * v;
+    // Parallel MediaRecorder backup so recording succeeds even if Web Audio ever stalls
+    if (typeof MediaRecorder !== "undefined") {
+      try {
+        const mimeCandidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"];
+        const chosenMime = mimeCandidates.find((m) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || "";
+        micRecorderMime = chosenMime || "audio/webm";
+        micMediaRecorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+        micMediaRecorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) micRecorderChunks.push(ev.data);
+        };
+        micMediaRecorder.start(250);
+      } catch (_) {
+        micMediaRecorder = null;
       }
-      const rms = Math.sqrt(sum / dataArr.length);
-      if (rms > micPeakLevel) micPeakLevel = rms;
-      if (rms > 0.015) {
-        micHeardAnySpeech = true;
-        lastLoudAt = Date.now();
-        clearMicSilenceTimer();
+    }
+
+    if (AudioCtx) {
+      micAudioCtx = preCtx || new AudioCtx();
+      preCtx = null;
+      if (micAudioCtx.state === "suspended") {
+        try { await micAudioCtx.resume(); } catch (_) {}
       }
-      setMicMeterVisible(true, Math.min(100, rms * 420));
-      // Auto-send after 2.2s pause if user spoke and toggle is on
-      if ($("#mic-autosend-toggle") && $("#mic-autosend-toggle").checked && micHeardAnySpeech && (Date.now() - lastLoudAt > 2200)) {
-        stopMic();
+      if (token !== micStartToken || !micStarting) {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
         return;
       }
-      micMeterRaf = requestAnimationFrame(tickMeter);
-    };
-    micMeterRaf = requestAnimationFrame(tickMeter);
+      micSampleRate = micAudioCtx.sampleRate || 16000;
+      const source = micAudioCtx.createMediaStreamSource(stream);
+      micAnalyser = micAudioCtx.createAnalyser();
+      micAnalyser.fftSize = 1024;
+      source.connect(micAnalyser);
 
-    // 8-second silence watchdog: never stay silent without explaining why
+      micProcessor = micAudioCtx.createScriptProcessor(4096, 1, 1);
+      micSilentGain = micAudioCtx.createGain();
+      micSilentGain.gain.value = 0;
+      let lastLoudAt = Date.now();
+      micProcessor.onaudioprocess = (ev) => {
+        if (!micLocalRecording) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        const copy = new Float32Array(ch);
+        micPcmChunks.push(copy);
+        let sum = 0;
+        for (let i = 0; i < copy.length; i += 4) sum += copy[i] * copy[i];
+        const rms = Math.sqrt(sum / Math.max(1, Math.ceil(copy.length / 4)));
+        if (rms > micPeakLevel) micPeakLevel = rms;
+        if (rms > 0.006) {
+          micHeardAnySpeech = true;
+          lastLoudAt = Date.now();
+          clearMicSilenceTimer();
+        }
+      };
+      source.connect(micProcessor);
+      micProcessor.connect(micSilentGain);
+      micSilentGain.connect(micAudioCtx.destination);
+
+      micLocalRecording = true;
+      micActive = true;
+      micStarting = false;
+      if (btn) { btn.classList.add("recording"); btn.textContent = "⏹ Stop Mic"; }
+      setMicStatus("● Recording (" + shortMicName(micActiveLabel) + ") - click Stop");
+      setMicMeterVisible(true, 6);
+
+      const floatArr = typeof micAnalyser.getFloatTimeDomainData === "function" ? new Float32Array(micAnalyser.fftSize) : null;
+      const byteArr = new Uint8Array(micAnalyser.fftSize);
+      const tickMeter = () => {
+        if (!micLocalRecording || !micAnalyser) return;
+        if (micAudioCtx && micAudioCtx.state === "suspended") {
+          micAudioCtx.resume().catch(() => {});
+        }
+        let sum = 0;
+        if (floatArr) {
+          micAnalyser.getFloatTimeDomainData(floatArr);
+          for (let i = 0; i < floatArr.length; i++) sum += floatArr[i] * floatArr[i];
+        } else {
+          micAnalyser.getByteTimeDomainData(byteArr);
+          for (let i = 0; i < byteArr.length; i++) {
+            const v = (byteArr[i] - 128) / 128;
+            sum += v * v;
+          }
+        }
+        const rms = Math.sqrt(sum / micAnalyser.fftSize);
+        if (rms > micPeakLevel) micPeakLevel = rms;
+        if (rms > 0.006) {
+          micHeardAnySpeech = true;
+          lastLoudAt = Date.now();
+          clearMicSilenceTimer();
+        }
+        setMicMeterVisible(true, Math.min(100, rms * 450));
+        // Auto-send after 2.2s pause if user spoke and toggle is on
+        if ($("#mic-autosend-toggle") && $("#mic-autosend-toggle").checked && micHeardAnySpeech && (Date.now() - lastLoudAt > 2200)) {
+          stopMic();
+          return;
+        }
+        micMeterRaf = requestAnimationFrame(tickMeter);
+      };
+      micMeterRaf = requestAnimationFrame(tickMeter);
+    } else {
+      closePreCtx();
+      micLocalRecording = true;
+      micActive = true;
+      micStarting = false;
+      if (btn) { btn.classList.add("recording"); btn.textContent = "⏹ Stop Mic"; }
+      setMicStatus("● Recording (" + shortMicName(micActiveLabel) + ") - click Stop");
+    }
+
+    // 8-second silence watchdog: advise user without ever stopping or blocking transcription
     clearMicSilenceTimer();
     micSilenceTimer = setTimeout(() => {
-      if (micLocalRecording && !micHeardAnySpeech) {
-        const hint = "No sound from " + micActiveLabel + ". Pick another mic, or reload the page/restart the browser if you just plugged one in.";
-        setMicStatus("● No sound from " + shortMicName(micActiveLabel), true);
-        micToast(hint);
+      if (!micLocalRecording || micHeardAnySpeech) return;
+      if (micAudioCtx && micAudioCtx.state === "suspended") {
+        micAudioCtx.resume().catch(() => {});
+        return;
       }
+      const hint = "No sound detected yet from " + micActiveLabel + ". Click Stop to transcribe anyway, or pick another mic.";
+      setMicStatus("● Low/no level on " + shortMicName(micActiveLabel), true);
+      micToast(hint);
     }, 8000);
     return;
   }
+  closePreCtx();
 
   // Fallback path: browser SpeechRecognition (only if local faster-whisper is not installed)
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
     micStarting = false;
-    if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+    if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Dictate"; }
     micProblemMessage("Local speech engine is not installed and this browser does not support Web Speech. Run install.bat to enable offline dictation.", "● Speech unavailable");
     return;
   }
@@ -1786,7 +2814,7 @@ async function toggleMic() {
     } catch (err) {
       if (token !== micStartToken) return;
       micStarting = false;
-      if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+      if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Dictate"; }
       const [msg, st] = getUserMediaErrorMessage(err);
       micProblemMessage(msg, st);
       return;
@@ -1840,7 +2868,7 @@ async function toggleMic() {
     let finalPart = "";
     let interimPart = "";
     for (let i = 0; i < event.results.length; i++) {
-      const tr = event.results[i][0].transcript;
+      const tr = sanitizeDictationText(event.results[i][0].transcript);
       if (event.results[i].isFinal) finalPart += tr;
       else interimPart += tr;
     }
@@ -1871,15 +2899,15 @@ async function toggleMic() {
       micActive = false;
       micStarting = false;
       const b = $("#btn-mic");
-      if (b) { b.classList.remove("recording"); b.textContent = "🎤 Speak"; }
+      if (b) { b.classList.remove("recording"); b.textContent = "🎤 Dictate"; }
       return;
     }
     const endedSilently = micActive && !micBrowserGotResult;
     stopMic(endedSilently);
     if (endedSilently) {
       micProblemMessage(
-        "No sound from " + micActiveLabel + " (browser speech stopped with no text). Pick another mic, reload the page, or run install.bat for local offline speech.",
-        "● No speech heard"
+        "No speech detected. Check your mic picker or mute switch, then try speaking again.",
+        "● No speech detected"
       );
     }
   };
@@ -1887,7 +2915,7 @@ async function toggleMic() {
     recognition.start();
   } catch (e) {
     micStarting = false;
-    if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Speak"; }
+    if (btn) { btn.classList.remove("recording"); btn.textContent = "🎤 Dictate"; }
     micProblemMessage("Could not start the mic: " + e.message + ". " + MIC_BROWSER_FALLBACK, "● Mic error");
   }
 }
@@ -1922,24 +2950,57 @@ async function loadAgentSettings() {
   }
 }
 
+function _resetSpeakButtons() {
+  document.querySelectorAll(".speak-msg-btn").forEach((b) => {
+    b.classList.remove("speaking");
+    b.textContent = "🔊 Read Aloud";
+  });
+}
+
 function speakText(raw, msgId = null) {
   if (!("speechSynthesis" in window)) {
     toast("Read Aloud is not supported in this browser.");
     return;
   }
-  if (msgId && state.speakingMsgId === msgId && window.speechSynthesis.speaking) {
+  if (msgId && state.speakingMsgId === msgId) {
     window.speechSynthesis.cancel();
     state.speakingMsgId = null;
+    _resetSpeakButtons();
     return;
   }
   window.speechSynthesis.cancel();
+  _resetSpeakButtons();
+  const voices = typeof window.speechSynthesis.getVoices === "function" ? window.speechSynthesis.getVoices() : [];
   const clean = String(raw || "").replace(/```[\s\S]*?```/g, " code block omitted ").replace(/[#*`_>]/g, " ").replace(/\s+/g, " ").trim();
   if (!clean) return;
   const u = new SpeechSynthesisUtterance(clean.slice(0, 4000));
   u.rate = 1.03;
-  state.speakingMsgId = msgId;
-  u.onend = () => { state.speakingMsgId = null; };
-  window.speechSynthesis.speak(u);
+  state.speakingMsgId = msgId || ("tts-" + Date.now());
+  const btn = msgId ? document.querySelector('.speak-msg-btn[data-speak-msg="' + msgId + '"]') : null;
+  if (btn) {
+    btn.classList.add("speaking");
+    btn.textContent = "⏹ Stop";
+  }
+  const done = () => {
+    state.speakingMsgId = null;
+    _resetSpeakButtons();
+  };
+  u.onend = done;
+  u.onerror = (event) => {
+    done();
+    if (event && (event.error === "canceled" || event.error === "interrupted")) return;
+    if (!voices || voices.length === 0) return; // The missing-voices notice was already shown.
+    toast("Read Aloud could not play audio in this browser.");
+  };
+  if (!voices || voices.length === 0) {
+    toast("No text-to-speech voices were detected in this browser. Read Aloud may be silent.");
+  }
+  try {
+    window.speechSynthesis.speak(u);
+  } catch (e) {
+    done();
+    if (voices && voices.length) toast("Read Aloud failed: " + (e.message || e));
+  }
 }
 
 // ---------------- v1.1 Quick Actions & Export Chat ----------------
@@ -2032,7 +3093,11 @@ window.addEventListener("DOMContentLoaded", () => {
   const disTh = $("#btn-dismiss-thermal");
   if (disTh) disTh.onclick = () => $("#thermal-banner").classList.add("hidden");
   refreshGpuStatus();
-  setInterval(refreshGpuStatus, 5000);
+  setInterval(() => {
+    if (document.hidden) return;
+    if (state.streamingChats.size && Date.now() - hardwarePollLast < 10000) return;
+    refreshGpuStatus();
+  }, 5000);
 });
 
 // ---------------- v1.2 Live Activity Panel + tool status ----------------
@@ -2072,6 +3137,14 @@ function activityOpenPref() {
 
 function setActivityOpen(open, remember) {
   activityState.open = open;
+  if (open && window.innerWidth <= 600) {
+    const filesDrawer = $("#files-drawer");
+    if (filesDrawer && !filesDrawer.classList.contains("hidden")) {
+      filesDrawer.classList.add("hidden");
+      const filesButton = $("#btn-files-toggle");
+      if (filesButton) filesButton.setAttribute("aria-pressed", "false");
+    }
+  }
   const panel = $("#activity-panel");
   if (panel) panel.classList.toggle("open", open);
   const btn = $("#btn-activity-toggle");
@@ -2115,7 +3188,7 @@ function renderActivity() {
     return '<button type="button" class="activity-card' + cls + mine + '" data-activity-bot="' + escHtml(b.bot_id) + '" data-activity-chat="' + escHtml(b.chat_id || "") + '">' +
       '<div class="activity-top"><span class="act-dot ' + dot + '"></span><span class="activity-name">' + escHtml((b.emoji || "") + " " + b.name) + '</span>' +
       '<span class="activity-state">' + escHtml(statusLabel(b, elapsed)) + "</span></div>" +
-      '<div class="activity-detail">' + escHtml(detail) + "</div>" +
+      (detail && detail.trim().toLowerCase() !== String(statusLabel(b, elapsed)).trim().toLowerCase() ? '<div class="activity-detail">' + escHtml(detail) + "</div>" : "") +
       '<div class="activity-last">' + escHtml(last) + "</div></button>";
   }).join("");
   const sub = $("#activity-sub");
@@ -2267,7 +3340,7 @@ async function loadIntegrations() {
         plist.innerHTML = projs.map((p) =>
           '<div class="staging-project-row">' +
             '<div><strong>' + escHtml(p.project) + '</strong> <span class="muted">(' + p.file_count + ' files' + (p.has_zip ? ', ZIP ready' : '') + ')</span></div>' +
-            '<a class="btn btn-xs btn-secondary" href="' + escHtml(p.preview_url) + '" target="_blank" rel="noopener">Open Preview ↗</a>' +
+            '<a class="btn btn-xs btn-secondary" href="' + escHtml(previewViewPath(p.preview_url)) + '" target="_blank" rel="noopener">Open Preview ↗</a>' +
           '</div>'
         ).join("");
       }
@@ -2289,6 +3362,12 @@ function initIntegrationsPanel() {
       if (out) out.textContent = "Testing staging-only Hostinger MCP wrapper…";
       try {
         const res = await api("/api/integrations/hostinger/test", { method: "POST", body: "{}" });
+        if (!res.ok) {
+          const msg = res.error || "Hostinger Staging MCP is not configured yet.";
+          if (out) out.textContent = "⚠️ " + msg;
+          toast("Hostinger staging is not configured yet");
+          return;
+        }
         const r = res.result || {};
         const stCount = Array.isArray(r.staging_sites) ? r.staging_sites.length : 0;
         const lvCount = r.live_sites_locked_count || 0;
@@ -2333,14 +3412,28 @@ function initIntegrationsPanel() {
   if (wpTest) {
     wpTest.onclick = async () => {
       const out = $("#wpstaging-test-output");
+      const urlVal = ($("#wpstaging-url") && $("#wpstaging-url").value || "").trim();
+      if (!urlVal) {
+        const msg = "Enter a WordPress staging URL and save settings before testing.";
+        if (out) out.textContent = "⚠️ " + msg;
+        toast(msg);
+        return;
+      }
       wpTest.disabled = true;
       if (out) out.textContent = "Testing read-only WordPress staging REST endpoint…";
       try {
         const res = await api("/api/integrations/wpstaging/test", { method: "POST", body: "{}" });
+        if (!res.ok) {
+          const msg = res.error || "WordPress staging test failed.";
+          if (out) out.textContent = "⚠️ " + msg;
+          toast(msg);
+          return;
+        }
         if (out) out.textContent = "✅ Reachable (HTTP " + (res.status || 200) + "): " + (res.site_or_user || "");
         toast("WordPress staging reachable");
       } catch (err) {
         if (out) out.textContent = "⚠️ " + (err.message || err);
+        toast("WordPress staging test failed");
       } finally {
         wpTest.disabled = false;
       }
@@ -2358,7 +3451,7 @@ document.addEventListener("DOMContentLoaded", () => {
 const PROMPT_TEMPLATES = {
   build: "@Web Build a clean, modern, mobile-friendly website for [site/project name]. Save every file in staging/[site/project name]/ with an index.html, styles.css, and any needed pages. Use natural, human-sounding copy with no AI clichés, make it look polished on phone and desktop, then give me the local preview link.",
   staging: "@Web Package staging/[project]/ into a ZIP and upload it to the Hostinger staging host your Hostinger staging domain. Show me the Approve/Deny card before anything is uploaded, and give me the staging link when it is done.",
-  seo: "@SEO Run an SEO & AEO audit on [live site URL] using the audit_url tool. List the title, meta description, headings, schema, and indexing issues you find, then give me the top 5 fixes in priority order.",
+  seo: "Run an SEO & AEO audit on [live site URL] using the audit_url tool. List the title, meta description, headings, schema, and indexing issues you find, then give me the top 5 fixes in priority order.",
   post: "@Web Write a natural, helpful [article or landing page] about [topic] for [site name]. Write like a real person: plain words, varied sentence length, no AI clichés or filler, no em dashes, and never invent facts, prices, or numbers. Start with a clear title and end with a short, useful next step.",
   competitor: "@Data Use web_search and web_fetch to research the competitor [competitor name or URL]. Summarize what they offer, their pricing if it is published, what their pages do well, and where [my site] can do better. Cite the URLs you used and don't guess at anything you couldn't find.",
   csv: "@Data Use the csv_summary tool on the workspace CSV [uploads/filename.csv] and explain the results in plain English: what the columns are, how many rows, any missing values, and the key numbers or patterns I should know about.",
@@ -2377,7 +3470,7 @@ function applyPromptTemplate(key) {
 }
 
 // 2) Drag-and-drop + paperclip attachments
-const ATTACH_ALLOWED = [".csv", ".tsv", ".txt", ".md", ".html", ".htm", ".css", ".js", ".json", ".xml", ".yaml", ".yml", ".sql", ".py", ".ps1", ".log"];
+const ATTACH_ALLOWED = [".csv", ".tsv", ".txt", ".md", ".html", ".htm", ".css", ".js", ".json", ".xml", ".yaml", ".yml", ".sql", ".py", ".ps1", ".log", ".pdf", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".gif"];
 const ATTACH_MAX = 10 * 1024 * 1024;
 state.attachments = [];
 
@@ -2399,28 +3492,116 @@ function renderAttachChips() {
   ).join("");
 }
 
+function showAttachmentProgress(text, cancel) {
+  let row = $("#attach-progress");
+  if (!row) {
+    const chips = $("#attach-chip-row");
+    if (!chips) return;
+    row = document.createElement("div");
+    row.id = "attach-progress";
+    row.className = "attach-progress";
+    row.setAttribute("role", "status");
+    row.setAttribute("aria-live", "polite");
+    chips.insertAdjacentElement("afterend", row);
+  }
+  row.innerHTML = "";
+  row.hidden = !text;
+  if (!text) return;
+  const label = document.createElement("span");
+  label.textContent = text;
+  row.appendChild(label);
+  if (cancel) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-xs btn-ghost";
+    btn.textContent = "Cancel upload";
+    btn.onclick = cancel;
+    row.appendChild(btn);
+  }
+}
+
+function sendAttachment(fd, filename) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let finished = false;
+    const finish = (err, value) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const cancel = () => {
+      finish(new Error("Upload canceled."));
+      try { xhr.abort(); } catch (_) {}
+    };
+    const update = (text) => showAttachmentProgress(text, cancel);
+    const timer = setTimeout(() => {
+      finish(new Error("The upload timed out. Try attaching the file again."));
+      try { xhr.abort(); } catch (_) {}
+    }, 30000);
+    try {
+      xhr.open("POST", "/api/upload", true);
+      xhr.timeout = 30000;
+      xhr.upload.onprogress = (e) => {
+        if (finished) return;
+        if (e.lengthComputable && e.total) {
+          const pct = Math.min(100, Math.round(e.loaded * 100 / e.total));
+          update(pct < 100 ? ("Uploading " + filename + "... " + pct + "%") : ("Processing " + filename + "..."));
+        }
+      };
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}") || {}; } catch (_) {}
+        if (!xhr.status) finish(new Error("The connection closed before the upload finished."));
+        else finish(null, { status: xhr.status, ok: xhr.status >= 200 && xhr.status < 300, data });
+      };
+      xhr.onerror = () => finish(new Error("Could not connect to Cuddybots. Try attaching the file again."));
+      xhr.ontimeout = () => finish(new Error("The upload timed out. Try attaching the file again."));
+      xhr.onabort = () => finish(new Error("Upload canceled."));
+      update("Uploading " + filename + "...");
+      xhr.send(fd);
+    } catch (err) {
+      finish(err);
+    }
+  });
+}
+
+state.uploadingAttachments = 0;
 async function uploadAttachmentFiles(fileList) {
   const files = Array.from(fileList || []);
-  for (const f of files) {
-    const ext = (f.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
-    if (!ATTACH_ALLOWED.includes(ext)) { toast("Can't attach " + f.name + ": only text/data files (CSV, TXT, MD, HTML, JSON, ...) are allowed."); continue; }
-    if (f.size > ATTACH_MAX) { toast("Can't attach " + f.name + ": larger than 10 MB."); continue; }
-    const fd = new FormData();
-    fd.append("file", f, f.name);
-    try {
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401 && data.auth_required && typeof showMobileAuthModal === "function") { showMobileAuthModal(); break; }
-      if (!res.ok || !data.ok) { toast("Upload failed: " + (data.error || ("HTTP " + res.status))); continue; }
-      state.attachments.push(data);
-      toast("Attached " + data.relative_path);
-    } catch (err) {
-      toast("Upload failed: " + (err.message || err));
+  if (!files.length) return;
+  state.uploadingAttachments = (state.uploadingAttachments || 0) + 1;
+  try {
+    for (const f of files) {
+      const ext = (f.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+      if (!ATTACH_ALLOWED.includes(ext)) { toast("Can't attach " + f.name + ": this file type is not supported."); continue; }
+      if (f.size > ATTACH_MAX) { toast("Can't attach " + f.name + ": larger than 10 MB."); continue; }
+      if (f.size === 0) { toast("Can't attach " + f.name + ": the file is empty."); continue; }
+      const fd = new FormData();
+      fd.append("file", f, f.name);
+      try {
+        const res = await sendAttachment(fd, f.name);
+        const data = res.data;
+        if (res.status === 401 && data.auth_required && typeof showMobileAuthModal === "function") { showMobileAuthModal(); break; }
+        if (!res.ok || !data.ok || !data.relative_path) {
+          toast("Upload failed: " + (data.error || (res.ok ? "The server returned an invalid response." : ("HTTP " + res.status))));
+          continue;
+        }
+        state.attachments.push(data);
+        renderAttachChips();
+        toast("Attached " + data.relative_path);
+      } catch (err) {
+        toast("Upload failed: " + ((err && err.message) || err));
+      }
     }
+  } finally {
+    state.uploadingAttachments = Math.max(0, (state.uploadingAttachments || 1) - 1);
+    if (!state.uploadingAttachments) showAttachmentProgress("");
+    renderAttachChips();
+    const input = $("#chat-input");
+    if (input) input.focus();
   }
-  renderAttachChips();
-  const input = $("#chat-input");
-  if (input) input.focus();
 }
 
 function initAttachments() {
@@ -2428,8 +3609,21 @@ function initAttachments() {
   const overlay = $("#drop-overlay");
   const btn = $("#btn-attach");
   const picker = $("#attach-file-input");
-  if (btn && picker) btn.onclick = () => picker.click();
-  if (picker) picker.onchange = () => { uploadAttachmentFiles(picker.files); picker.value = ""; };
+  if (btn && picker) btn.onclick = () => {
+    try {
+      picker.value = "";
+      picker.click();
+    } catch (err) {
+      toast("Could not open the file picker. Drag and drop the file into the chat instead.");
+    }
+  };
+  if (picker) picker.onchange = () => {
+    const selected = Array.from(picker.files || []);
+    picker.value = "";
+    if (selected.length) {
+      uploadAttachmentFiles(selected).catch((err) => toast("Upload failed: " + ((err && err.message) || err)));
+    }
+  };
   const chipRow = $("#attach-chip-row");
   if (chipRow) chipRow.addEventListener("click", (e) => {
     const rm = e.target.closest("[data-attach-remove]");
@@ -2653,7 +3847,8 @@ document.addEventListener("DOMContentLoaded", () => {
           });
           toast(res.message || "Switched local model");
           if (state.activeChatId) {
-            $("#chat-model-select").value = "local-llama";
+            rememberChatSelection(state.activeChatId, "local-llama");
+            $("#chat-model-select").value = resolveLiveModelId("local-llama");
             updateChatModelBadge("local-llama");
             await api("/api/chats/" + state.activeChatId, {
               method: "PUT",
@@ -2667,13 +3862,16 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } else if (val.startsWith("model:")) {
         const mid = val.slice(6);
-        $("#chat-model-select").value = mid;
-        if (state.activeChatId) {
-          await api("/api/chats/" + state.activeChatId, {
+        const selectedChatId = state.activeChatId;
+        rememberChatSelection(selectedChatId, mid);
+        if (typeof window.__rememberBotModel === "function") await window.__rememberBotModel(mid);
+        if (selectedChatId) {
+          await api("/api/chats/" + selectedChatId, {
             method: "PUT",
             body: JSON.stringify({ model_id: mid }),
           });
         }
+        if (state.activeChatId !== selectedChatId) return;
         const m = getModel(mid);
         $("#composer-hint").textContent = "Model: " + (m ? modelOptionLabel(m) : mid);
         updateChatModelBadge(mid);
@@ -2740,15 +3938,17 @@ async function loadWorkspaceFiles() {
     }
     list.innerHTML = files.map((f) => {
       const rp = escHtml(f.relative_path);
-      const dl = "/api/workspace/download?path=" + encodeURIComponent(f.relative_path);
+      const staged = f.source === "staging";
+      const dl = "/api/workspace/download?path=" + encodeURIComponent(f.relative_path) + (staged ? "&source=staging" : "");
       return '<div class="ws-file-row">'
         + '<div class="ws-file-info">'
         + '<div class="ws-file-name" title="' + rp + '">' + escHtml(f.name) + '</div>'
         + '<div class="ws-file-meta">' + rp + ' · ' + formatBytes(f.size_bytes || 0) + '</div>'
         + '</div>'
         + '<div class="ws-file-actions">'
+        + (f.preview_path ? '<a class="btn btn-xs btn-secondary ws-preview-btn" href="' + escHtml(f.preview_path) + '" target="_blank" rel="noopener" title="Open Live Preview">Preview</a>' : '')
         + '<a class="btn btn-xs btn-secondary" href="' + dl + '" download title="Download file">⬇</a>'
-        + '<button type="button" class="btn btn-xs btn-secondary ws-copy-desk-btn" data-rel="' + rp + '" title="Copy to Desktop\\LocalBot-Exports">🖥️</button>'
+        + '<button type="button" class="btn btn-xs btn-secondary ws-copy-desk-btn"' + (staged ? ' data-source="staging"' : '') + ' data-rel="' + rp + '" title="Copy to Desktop\\LocalBot-Exports">🖥️</button>'
         + '</div>'
         + '</div>';
     }).join("");
@@ -2759,6 +3959,9 @@ async function loadWorkspaceFiles() {
 
 function setFilesDrawerOpen(open) {
   const drawer = $("#files-drawer");
+  if (open && window.innerWidth <= 600 && typeof setActivityOpen === "function") {
+    setActivityOpen(false, false);
+  }
   const btn = $("#btn-files-toggle");
   if (!drawer) return;
   drawer.classList.toggle("hidden", !open);
@@ -2787,7 +3990,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const res = await api("/api/workspace/copy-desktop", {
         method: "POST",
-        body: JSON.stringify({ rel_path: rel }),
+        body: JSON.stringify({ rel_path: rel, source: cbtn.dataset.source || "" }),
       });
       toast(res.message || "Copied to Desktop\\LocalBot-Exports");
     } catch (err) {
@@ -2895,32 +4098,31 @@ function initUsageTicker() {
   // main area and the right-anchored popover would slide under the sidebar (clipped by
   // .main-area overflow). Shift it right just enough to stay fully visible.
   const placeUsagePopover = () => {
-    pop.style.position = "";
-    pop.style.left = "";
-    pop.style.right = "";
-    pop.style.top = "";
-    pop.style.width = "";
-    if (pop.classList.contains("hidden")) return;
-    if (window.innerWidth <= 900) return; // CSS pins it inside the viewport at <= 900px
-    const rect = pop.getBoundingClientRect();
-    const sidebar = $("#sidebar");
-    let minLeft = 12;
-    if (sidebar) {
-      const sb = sidebar.getBoundingClientRect();
-      if (sb.width > 0 && sb.right > 0 && getComputedStyle(sidebar).position !== "fixed") {
-        minLeft = Math.max(minLeft, sb.right + 12);
-      }
-    }
-    const maxRight = window.innerWidth - 12;
-    let shift = 0;
-    if (rect.left < minLeft) shift = minLeft - rect.left;
-    if (rect.right + shift > maxRight) shift = maxRight - rect.right;
-    if (Math.abs(shift) < 0.5) return;
+    if (pop.parentElement !== document.body) document.body.appendChild(pop);
     pop.style.position = "fixed";
-    pop.style.left = Math.round(rect.left + shift) + "px";
-    pop.style.top = Math.round(rect.top) + "px";
     pop.style.right = "auto";
-    pop.style.width = Math.round(rect.width) + "px";
+    pop.style.bottom = "auto";
+    pop.style.margin = "0";
+    if (pop.classList.contains("hidden")) return;
+    const anchor = pill.getBoundingClientRect();
+    const width = Math.min(300, window.innerWidth - 24);
+    pop.style.width = width + "px";
+    const left = Math.max(12, Math.min(anchor.right - width, window.innerWidth - width - 12));
+    const below = window.innerHeight - anchor.bottom - 20;
+    const above = anchor.top - 20;
+    pop.style.maxHeight = "";
+    const wanted = pop.scrollHeight + 2;
+    let top;
+    if (wanted <= below || below >= above) {
+      top = anchor.bottom + 8;
+      pop.style.maxHeight = Math.max(100, below) + "px";
+    } else {
+      const height = Math.min(wanted, Math.max(100, above));
+      top = Math.max(12, anchor.top - height - 8);
+      pop.style.maxHeight = Math.max(100, above) + "px";
+    }
+    pop.style.left = Math.round(left) + "px";
+    pop.style.top = Math.round(top) + "px";
   };
   pill.onclick = (e) => {
     e.stopPropagation();
@@ -2962,8 +4164,18 @@ function openBenchmark() {
   $("#bench-backdrop").classList.remove("hidden");
 }
 
+function abortBenchmark() {
+  benchState.canceled = true;
+  if (benchState.abortController) {
+    try { benchState.abortController.abort(); } catch (_) {}
+  }
+}
+
 function closeBenchmark() {
-  if (benchState.running) { toast("Benchmark is still running"); return; }
+  if (benchState.running) {
+    abortBenchmark();
+    toast("Benchmark canceled");
+  }
   $("#bench-backdrop").classList.add("hidden");
 }
 
@@ -3081,9 +4293,13 @@ function rigStatsText(card) {
 async function runBenchmark() {
   if (benchState.running) return;
   benchState.running = true;
+  benchState.canceled = false;
+  benchState.abortController = new AbortController();
   const runBtn = $("#bench-run");
+  const cancelBtn = $("#bench-cancel");
   runBtn.disabled = true;
   runBtn.textContent = "Running…";
+  if (cancelBtn) cancelBtn.classList.remove("hidden");
   $("#bench-error").classList.add("hidden");
   $("#rig-card").classList.add("hidden");
   $("#bench-actions").classList.add("hidden");
@@ -3093,11 +4309,21 @@ async function runBenchmark() {
   const results = [];
   try {
     for (const id of ids) {
+      if (benchState.canceled) break;
       setBenchStep(id, "Running…", "");
-      const r = await api("/api/benchmark/run", { method: "POST", body: JSON.stringify({ model_id: modelId, prompt_id: id }) });
+      const r = await api("/api/benchmark/run", {
+        method: "POST",
+        body: JSON.stringify({ model_id: modelId, prompt_id: id }),
+        signal: benchState.abortController.signal,
+      });
       results.push(r);
       if (r.ok) setBenchStep(id, Number(r.tok_s).toFixed(1) + " tok/s · TTFT " + r.ttft_ms + " ms · " + r.output_tokens + " tokens", "ok");
       else setBenchStep(id, "Failed: " + (r.error || "unknown error"), "bad");
+    }
+    if (benchState.canceled) {
+      $("#bench-error").textContent = "Benchmark canceled.";
+      $("#bench-error").classList.remove("hidden");
+      return;
     }
     const okRes = results.filter((r) => r.ok);
     if (!okRes.length) {
@@ -3134,12 +4360,19 @@ async function runBenchmark() {
     $("#bench-actions").classList.remove("hidden");
     refreshUsage();
   } catch (e) {
-    $("#bench-error").textContent = "Benchmark error: " + e.message;
-    $("#bench-error").classList.remove("hidden");
+    if (benchState.canceled || (e && e.name === "AbortError")) {
+      $("#bench-error").textContent = "Benchmark canceled.";
+      $("#bench-error").classList.remove("hidden");
+    } else {
+      $("#bench-error").textContent = "Benchmark error: " + e.message;
+      $("#bench-error").classList.remove("hidden");
+    }
   } finally {
     benchState.running = false;
+    benchState.abortController = null;
     runBtn.disabled = false;
     runBtn.textContent = "▶ Run Again";
+    if (cancelBtn) cancelBtn.classList.add("hidden");
   }
 }
 
@@ -3175,6 +4408,8 @@ function initBenchmark() {
   $("#bench-close").onclick = closeBenchmark;
   $("#bench-backdrop").addEventListener("click", (e) => { if (e.target.id === "bench-backdrop") closeBenchmark(); });
   $("#bench-run").onclick = runBenchmark;
+  const benchCancelBtn = $("#bench-cancel");
+  if (benchCancelBtn) benchCancelBtn.onclick = () => { abortBenchmark(); toast("Benchmark canceled"); };
   $("#bench-download").onclick = downloadRigPng;
   $("#bench-copy").onclick = copyRigStats;
 }
@@ -3217,9 +4452,9 @@ function browserCardHtml(b) {
       '</div>' +
       '<div class="browser-setup-controls">' +
         '<label class="toggle-wrap"><input type="checkbox" class="js-browser-enabled" ' + (b.enabled ? "checked" : "") + ' /><span>Enable Browser Tools for Bots</span></label>' +
-        '<label class="toolbar-label">Mode: ' +
-          '<select class="select-input js-browser-mode" style="width:auto;display:inline-block">' +
-            '<option value="headless"' + (b.mode === "headless" ? " selected" : "") + '>Headless (background)</option>' +
+        '<label class="toolbar-label browser-mode-label"><span>Mode:</span>' +
+          '<select class="select-input js-browser-mode" aria-label="Browser mode">' +
+            '<option value="headless"' + (b.mode === "headless" ? " selected" : "") + '>Headless</option>' +
             '<option value="visible"' + (b.mode === "visible" ? " selected" : "") + '>Visible Browser</option>' +
           '</select>' +
         '</label>' +
@@ -3514,7 +4749,7 @@ function openCustomMcpModal(srv = null) {
   openModal(isEdit ? ("Configure MCP: " + srv.name) : "Add Custom MCP Server",
     '<form id="custom-mcp-form">' +
       '<div class="form-group"><label>Server Name</label><input class="text-input" id="mcp-name" required value="' + escHtml(srv ? srv.name : "") + '" placeholder="e.g. Local Files or Company API" /></div>' +
-      '<div class="form-group"><label>Transport</label><select class="select-input" id="mcp-transport"><option value="stdio"' + (transport === "stdio" ? " selected" : "") + '>stdio (Local Command: npx, uvx, python)</option><option value="http"' + (transport === "http" ? " selected" : "") + '>HTTP / Streamable SSE URL</option></select></div>' +
+      '<div class="form-group"><label>Transport</label><select class="select-input" id="mcp-transport"><option value="stdio"' + (transport === "stdio" ? " selected" : "") + '>stdio (Local Command)</option><option value="http"' + (transport === "http" ? " selected" : "") + '>HTTP / Streamable SSE URL</option></select></div>' +
       '<div id="mcp-stdio-fields">' +
         '<div class="form-group"><label>Command</label><input class="text-input" id="mcp-cmd" value="' + escHtml(srv ? srv.command : "npx") + '" placeholder="npx, uvx, python3, node..." /></div>' +
         '<div class="form-group"><label>Arguments (one per line)</label><textarea class="text-input" id="mcp-args" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-memory">' + escHtml(srv ? (srv.args || []).join("\n") : "") + '</textarea></div>' +
@@ -3578,7 +4813,7 @@ function openMcpJsonImportModal() {
   openModal("Paste MCP JSON (Cursor / Claude Desktop Format)",
     '<form id="mcp-json-form">' +
       '<p class="muted">Paste any standard <code>mcpServers</code> JSON block (stdio command/args or HTTP url).</p>' +
-      '<div class="form-group"><textarea class="text-input" id="mcp-json-input" rows="10" required placeholder="' + escHtml(sample) + '"></textarea></div>' +
+      '<div class="form-group"><textarea class="text-input" id="mcp-json-input" rows="10" required placeholder="Paste MCP JSON here"></textarea></div>' +
       '<div class="card-footer"><span></span><button type="submit" class="btn btn-primary">Import MCP Servers</button></div>' +
     '</form>'
   );
@@ -4319,7 +5554,7 @@ function drawArenaCard(result) {
   ctx.fillStyle = "#64748b";
   ctx.font = "600 14px system-ui, -apple-system, Segoe UI, sans-serif";
   ctx.textAlign = "right";
-  ctx.fillText("v2.1.2  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
+  ctx.fillText("v2.1.4  |  Rate $" + Number(result.electricity_rate_kwh || 0.16).toFixed(2) + "/kWh", W - 48, H - 28);
   ctx.textAlign = "left";
 }
 
@@ -4346,6 +5581,14 @@ async function runArenaComparison() {
   const modelA = $("#arena-model-a") ? $("#arena-model-a").value : "";
   const modelB = $("#arena-model-b") ? $("#arena-model-b").value : "";
   const rate = parseFloat($("#arena-rate-kwh") ? $("#arena-rate-kwh").value : "0.16");
+  if (modelA && modelB && modelA === modelB) {
+    if (state.models.length < 2) {
+      toast("Only 1 model is installed. Add or start a second model in Settings to compare two different models.");
+    } else {
+      toast("Model A and Model B are the same model. Pick two different models for a real comparison.");
+    }
+    return;
+  }
   if (!prompt) {
     toast("Enter a prompt to run in the Arena.");
     return;
@@ -4422,6 +5665,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
 const SLASH_COMMANDS = [
   {
+    cmd: "/new",
+    desc: "Start a fresh chat with this bot",
+    template: "/new",
+  },
+  {
     cmd: "/summarize",
     desc: "Structured summary with key takeaways and action items",
     template: "Summarize the following clearly with:\n1. Executive Summary (2-3 sentences)\n2. Key Takeaways (bullets)\n3. Action Items & Owners\n\nContent:\n",
@@ -4465,8 +5713,16 @@ function initSlashCommands() {
     slashSelectedIdx = 0;
   }
 
+  window.__closeSlashPopover = closePopover;
+
   function applySlashItem(item) {
     if (!item) return;
+    if (item.cmd === "/new") {
+      input.value = "";
+      closePopover();
+      $("#btn-new-chat").click();
+      return;
+    }
     input.value = item.template;
     closePopover();
     input.focus();
@@ -5016,7 +6272,7 @@ async function loadOllamaModelsModal() {
         statusBar.textContent = "Ollama Connected (" + data.ollama_url + ")  |  " + hwTxt;
       } else {
         statusBar.className = "ollama-status-bar offline";
-        statusBar.textContent = data.error || "Ollama is not running locally. Start Ollama to pull models with 1 click.";
+        statusBar.innerHTML = escHtml(data.error || "Ollama is not running locally. Start Ollama to pull models with 1 click.") + ' <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:underline;margin-left:6px">Download Ollama</a>';
       }
     }
 
@@ -5318,3 +6574,148 @@ document.addEventListener("visibilitychange", () => {
     }
   }
 });
+
+// v2.1.3 Auto-collapse Live Activity panel when viewport resizes to mobile width
+window.addEventListener("resize", () => {
+  if (window.innerWidth <= 820) {
+    const p = document.getElementById("activity-panel");
+    if (p) p.classList.remove("open");
+    if (typeof setActivityOpen === "function") {
+      try { setActivityOpen(false, false); } catch (_) {}
+    }
+  }
+});
+
+// ---------------- Keyboard shortcuts and accessibility ----------------
+const KEYBOARD_SHORTCUTS = [
+  ["Enter", "Send the message in the chat box"],
+  ["Shift + Enter", "Insert a new line in the chat box"],
+  ["?", "Show keyboard shortcuts (when not typing in a field)"],
+  ["Escape", "Close the open dialog, or close drawers, popovers, and slash and @ menus"],
+  ["/", "Show slash commands when typed at the start of the chat box"],
+  ["@", "Show teammate mentions when typed in the chat box"],
+  ["Up / Down", "Move through the open slash command or @ mention menu"],
+  ["Enter / Tab", "Choose the highlighted option when the slash or @ menu is open"],
+  ["Enter in chat rename", "Save the new chat name"],
+  ["Enter in Knowledge Base search", "Search indexed documents"],
+  ["Ctrl / Cmd + Enter", "Send the message in the chat box"]
+];
+
+function keyboardShortcutsHtml() {
+  return '<ul class="keyboard-shortcuts-list">' + KEYBOARD_SHORTCUTS.map((s) =>
+    '<li><kbd>' + escHtml(s[0]) + '</kbd><span>' + escHtml(s[1]) + '</span></li>'
+  ).join("") + "</ul>";
+}
+
+function showKeyboardShortcuts() {
+  openModal("Keyboard shortcuts", keyboardShortcutsHtml());
+}
+
+function closeAllDrawersAndPopovers() {
+  const mp = $("#mention-popover");
+  if (mp) mp.remove();
+  window.__mentionPopoverOpen = false;
+  if (typeof window.__closeSlashPopover === "function") window.__closeSlashPopover();
+  else {
+    const sp = $("#slash-cmd-popover");
+    if (sp) sp.classList.add("hidden");
+    window.__slashPopoverOpen = false;
+  }
+  const usage = $("#usage-popover");
+  if (usage) usage.classList.add("hidden");
+  const usagePill = $("#usage-pill");
+  if (usagePill) usagePill.setAttribute("aria-expanded", "false");
+  const files = $("#files-drawer");
+  if (files && !files.classList.contains("hidden")) setFilesDrawerOpen(false);
+  const activity = $("#activity-panel");
+  if (activity && activity.classList.contains("open")) setActivityOpen(false, false);
+  const sidebar = $("#sidebar");
+  if (sidebar && sidebar.classList.contains("open")) sidebar.classList.remove("open");
+}
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" || e.key === "Esc") {
+    const modal = Array.from(document.querySelectorAll(".modal-backdrop, [role='dialog'][aria-modal='true']")).some((m) =>
+      !m.classList.contains("hidden") && !m.hidden && getComputedStyle(m).display !== "none" &&
+      getComputedStyle(m).visibility !== "hidden" && (m.classList.contains("modal-backdrop") || m.getClientRects().length > 0) &&
+      m.id !== "usage-popover");
+    if (modal) return;
+    if (e.target && e.target.id === "chat-rename-input") return;
+    closeAllDrawersAndPopovers();
+    return;
+  }
+  if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.isComposing) {
+    const t = e.target;
+    const editable = t && (t.isContentEditable || (t.closest && t.closest("input, textarea, select, [contenteditable='true']")));
+    if (editable) return;
+    const modal = Array.from(document.querySelectorAll(".modal-backdrop")).some((m) => !m.classList.contains("hidden"));
+    if (modal) {
+      if (!$("#modal-backdrop").classList.contains("hidden") && $("#modal-title").textContent === "Keyboard shortcuts") {
+        e.preventDefault();
+        closeModal();
+      }
+      return;
+    }
+    e.preventDefault();
+    showKeyboardShortcuts();
+  }
+}, true);
+
+document.addEventListener("DOMContentLoaded", () => {
+  const list = $("#settings-keyboard-shortcuts");
+  if (list) list.innerHTML = keyboardShortcutsHtml();
+  $("#modal-close")?.setAttribute("aria-label", "Close dialog");
+});
+
+
+// Preview links and keyboard shortcut hints
+function previewViewPath(value) {
+  const raw = String(value || "");
+  try {
+    const u = new URL(raw, window.location.href);
+    if (u.origin !== window.location.origin && !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) return raw;
+    if (u.origin !== window.location.origin && u.port && u.port !== window.location.port) return raw;
+    if (/^\/preview\/[A-Za-z0-9_-]+(?:\/|$)/.test(u.pathname)) {
+      return u.pathname.replace(/^\/preview\//, "/preview-view/") + u.search + u.hash;
+    }
+  } catch (_) {}
+  return raw;
+}
+
+function applyShortcutHints() {
+  const hints = [
+    ["#chat-input", "Enter to send. Shift + Enter for a new line. Type / for commands or @ to mention a teammate.", "Enter Shift+Enter"],
+    ["#btn-send", "Send message (Enter). Press ? for keyboard shortcuts.", "Enter"],
+    ["#btn-files-toggle", "Open Workspace Files drawer (download or copy to Desktop). Escape closes it.", "Escape"],
+    ["#btn-activity-toggle", "Show or hide the Live Activity panel. Escape closes it.", "Escape"],
+    ["#files-drawer #btn-files-close", "Close Files drawer (Escape)", "Escape"],
+    ["#btn-activity-close", "Hide Live Activity (Escape)", "Escape"],
+    ["#usage-pill", "Live generation speed and estimated cloud API dollars saved. Escape closes the usage details.", "Escape"],
+    ["#btn-new-chat", "Start a new saved chat. Type /new in the chat box.", ""],
+    ["#btn-keyboard-shortcuts", "Keyboard shortcuts (?)", "?"],
+    ["#mic-device-select", "Choose microphone", ""],
+    ["#btn-theme", "Toggle Dark/Light Theme. Press ? for keyboard shortcuts.", ""]
+  ];
+  hints.forEach(([selector, title, keys]) => {
+    const el = $(selector);
+    if (!el) return;
+    el.title = title;
+    if (keys) el.setAttribute("aria-keyshortcuts", keys);
+  });
+}
+
+document.addEventListener("DOMContentLoaded", applyShortcutHints);
+
+document.addEventListener("click", (e) => {
+  const link = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+  if (!link || link.hasAttribute("download")) return;
+  const href = link.getAttribute("href") || "";
+  if (!href.includes("/preview/")) return;
+  const next = previewViewPath(href);
+  if (next !== href) {
+    link.setAttribute("href", next);
+    link.setAttribute("target", "_blank");
+    link.setAttribute("rel", "noopener");
+  }
+}, true);
+

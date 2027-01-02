@@ -704,11 +704,18 @@ def extract_file_text(filename: str, data: bytes, max_chars: int = 20000) -> str
         text = data.decode("utf-8", errors="replace")
         delim = "\t" if ext == ".tsv" else ","
         try:
-            rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+            rows = []
+            total_rows = 0
+            for row in csv.reader(io.StringIO(text), delimiter=delim):
+                total_rows += 1
+                if len(rows) < 61:
+                    rows.append([c[:500] for c in row[:25]] if row else [])
+                    if len(rows) == 1:
+                        header_columns = len(row)
             if rows:
                 header = rows[0]
                 lines = [
-                    f"Spreadsheet ({ext.lstrip('.').upper()}): {max(0, len(rows)-1)} data rows, {len(header)} columns",
+                    f"Spreadsheet ({ext.lstrip('.').upper()}): {max(0, total_rows-1)} data rows, {header_columns} columns",
                     "| " + " | ".join(c.replace("|", "/") for c in header[:25]) + " |",
                     "| " + " | ".join("---" for _ in header[:25]) + " |",
                 ]

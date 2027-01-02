@@ -1,14 +1,14 @@
-# Cuddybots v2.1.2 by Launch Tavern
+# Cuddybots v2.1.4 by Launch Tavern
 
 **Cuddybots: your local AI bot studio.** Formerly Local Bot Studio, Cuddybots is a free, MIT open-source desktop app for Windows, macOS, and Linux that runs specialized AI bots on your own hardware and lets you control them from your phone.
 
-[**Download the v2.1.2 ZIP**](https://cuddybots.com/) | [Official site](https://cuddybots.com/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
+[**Download the v2.1.4 ZIP**](https://cuddybots.com/) | [Official site](https://cuddybots.com/) | [Hugging Face Space](https://huggingface.co/spaces/launchtavern/local-bot-studio) | [SourceForge](https://sourceforge.net/projects/local-bot-studio/) | [Tip the Tavern](https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e)
 
 For the exact current ZIP size and SHA-256 checksum, see the [latest GitHub release](https://github.com/launchtavern/cuddybots/releases/latest).
 
 Get one free email every week from Launch Tavern: [Launch Tavern newsletter](https://launchtavern.com/newsletter/)
 
-## What is new in v2.1.2
+## What is new in v2.1.4
 
 - **Bots keep working through long multi-step tasks:** Multi-step research, lead hunts, and site audits run to completion automatically without stalling mid-task.
 - **Bigger research budget, adjustable in Settings:** Tool step budgets are now higher by default (25 steps, adjustable from 5 to 60 in Settings) with smooth "keep going" continuation.
@@ -42,22 +42,36 @@ Get one free email every week from Launch Tavern: [Launch Tavern newsletter](htt
 Cuddybots needs **Python 3.10 or newer**. Download and unpack the ZIP, then follow the steps for your system.
 
 ### Windows
-1. Unpack `cuddybots-v2.1.2.zip` to a folder on your PC.
+1. Unpack `cuddybots-v2.1.4.zip` to a folder on your PC.
 2. Double-click `install.bat` (first run only).
 3. Double-click `start.bat`. Cuddybots starts and opens in your browser.
 
 ### macOS
-1. Unpack `cuddybots-v2.1.2.zip`.
+1. Unpack `cuddybots-v2.1.4.zip`.
 2. Double-click `Cuddybots.command` in Finder. The first run installs dependencies, then starts the app and opens your browser.
 
 ### Linux
-1. Unpack `cuddybots-v2.1.2.zip`.
-2. In the Cuddybots folder, run `chmod +x install.sh start.sh`.
-3. Run `./install.sh` once, then `./start.sh`.
+1. Unpack `cuddybots-v2.1.4.zip`.
+2. On Debian/Ubuntu, make sure `python3-venv` is installed (`sudo apt install python3-venv`).
+3. In the Cuddybots folder, run `chmod +x install.sh start.sh`.
+4. Run `./install.sh` once, then `./start.sh`. To use a custom port instead of the default `8765`, run `BOT_STUDIO_PORT=8800 ./start.sh`.
+
+### Getting your first local AI model
+
+Cuddybots runs local AI models on your computer (no paid API key required). If you don't have a local model yet, pick one of these two quick options:
+
+1. **Easiest (Ollama):** Download and install [Ollama](https://ollama.com/download), open a terminal (or Command Prompt on Windows), and run:
+   ```bash
+   ollama pull qwen2.5:3b
+   ```
+   Cuddybots detects it automatically. You can also pull more models anytime from the **Models** tab inside Cuddybots.
+2. **GGUF model file:** Download any `.gguf` model file and place it in the `models/` folder inside your Cuddybots folder (or set `LOCAL_MODELS_DIR` to your GGUF folder). Cuddybots will list it in the model dropdown and start it on demand when you pick it.
+
+Prefer cloud models instead? Open **Settings** in Cuddybots and add an OpenAI, Anthropic, or Gemini API key.
 
 ## Upgrading from Local Bot Studio v2.0.x
 
-Unpack v2.1.2 and copy your existing `data/` folder into the new folder (or point `BOT_STUDIO_DATA_DIR` at your existing data folder). All bots, chats, settings, memory, Knowledge Base documents, routines, and Mobile Control sessions load automatically.
+Unpack v2.1.4 and copy your existing `data/` folder into the new folder (or point `BOT_STUDIO_DATA_DIR` at your existing data folder). All bots, chats, settings, memory, Knowledge Base documents, routines, and Mobile Control sessions load automatically.
 
 ## Uninstalling
 

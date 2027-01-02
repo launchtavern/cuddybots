@@ -12,7 +12,7 @@
   <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
   <link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48" href="/icons/favicon.ico" />
-  <link rel="stylesheet" href="/styles.css?v=211" />
+  <link rel="stylesheet" href="/styles.css?v=214" />
 </head>
 <body>
   <div class="update-notice-banner hidden" id="update-notice-banner" role="status" aria-live="polite">
@@ -28,7 +28,7 @@
           <span class="brand-icon"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" aria-hidden="true" focusable="false" width="34" height="34"><defs><radialGradient id="app-brand-shell" cx="35%" cy="22%" r="78%"><stop stop-color="#FFFFFF"/><stop offset=".48" stop-color="#F1F5FF"/><stop offset=".78" stop-color="#C8D5F4"/><stop offset="1" stop-color="#8E9FEA"/></radialGradient><linearGradient id="app-brand-rim" x1="0" y1="1" x2="1" y2="0"><stop stop-color="#22D3EE"/><stop offset=".5" stop-color="#60A5FA"/><stop offset="1" stop-color="#A78BFA"/></linearGradient><linearGradient id="app-brand-visor" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#18243D"/><stop offset="1" stop-color="#080F20"/></linearGradient><linearGradient id="app-brand-ear" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#60A5FA"/><stop offset=".5" stop-color="#EDF6FF"/><stop offset="1" stop-color="#3B82F6"/></linearGradient><radialGradient id="app-brand-ball" cx="35%" cy="30%" r="70%"><stop stop-color="#E0FAFF"/><stop offset=".45" stop-color="#7DD3FC"/><stop offset="1" stop-color="#38BDF8"/></radialGradient></defs><path d="M13 16v48" stroke="#60A5FA" stroke-width="4.5" stroke-linecap="round"/><circle cx="13" cy="13" r="11" fill="#38BDF8" opacity=".22"/><circle cx="13" cy="13" r="7.5" fill="url(#app-brand-ball)"/><g><rect x="5" y="54" width="20" height="38" rx="10" fill="url(#app-brand-ear)" stroke="#7DD3FC" stroke-width="1.8"/><path d="M19 56c3 8 3 26 0 34" fill="none" stroke="#2563EB" stroke-width="3"/></g><g transform="translate(128 0) scale(-1 1)"><rect x="5" y="54" width="20" height="38" rx="10" fill="url(#app-brand-ear)" stroke="#A78BFA" stroke-width="1.8"/><path d="M19 56c3 8 3 26 0 34" fill="none" stroke="#2563EB" stroke-width="3"/></g><ellipse cx="64" cy="73" rx="49" ry="51" fill="#60A5FA" opacity=".18"/><ellipse cx="64" cy="73" rx="46" ry="48" fill="url(#app-brand-shell)" stroke="url(#app-brand-rim)" stroke-width="2.4"/><path d="M47 30l5 10c2 3 4 4 7 4h10c3 0 5-1 7-4l5-10" fill="none" stroke="#60A5FA" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M30 47c3-6 7-9 11-11" fill="none" stroke="#FFFFFF" stroke-width="3.5" stroke-linecap="round"/><rect x="27" y="50" width="74" height="51" rx="24" fill="url(#app-brand-visor)" stroke="#60A5FA" stroke-width="2.4"/><path d="M34 67c3-10 9-12 23-12-2 8-10 14-23 17Z" fill="#FFFFFF" opacity=".10"/><ellipse cx="47" cy="74" rx="9.5" ry="13" fill="#22D3EE" opacity=".18"/><ellipse cx="81" cy="74" rx="9.5" ry="13" fill="#22D3EE" opacity=".18"/><ellipse cx="47" cy="74" rx="6.2" ry="10" fill="#3DE7F7"/><ellipse cx="81" cy="74" rx="6.2" ry="10" fill="#3DE7F7"/><path d="M56 87c5 4 11 4 16 0" fill="none" stroke="#3DE7F7" stroke-width="3" stroke-linecap="round"/></svg></span>
           <div>
             <div class="brand-title">Cuddybots</div>
-            <div class="brand-sub">by Launch Tavern · v2.1.2</div>
+            <div class="brand-sub">by Launch Tavern · v2.1.4</div>
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:4px">
@@ -63,6 +63,22 @@
         <div class="chat-list" id="chat-list"></div>
         <div class="archived-toggle-wrap">
           <button type="button" class="btn btn-xs btn-ghost archived-toggle-btn hidden" id="btn-toggle-archived">🗄 Archived (0)</button>
+        </div>
+      </div>
+      <div class="mobile-drawer-tools" id="mobile-drawer-tools">
+        <div class="sidebar-section-head"><span>QUICK TOOLS</span></div>
+        <div class="mobile-tools-grid">
+          <button type="button" class="btn btn-xs btn-secondary" id="mob-tool-files">📁 Files</button>
+          <button type="button" class="btn btn-xs btn-secondary" id="mob-tool-activity">📡 Activity</button>
+          <button type="button" class="btn btn-xs btn-secondary" id="mob-tool-benchmark">🏁 Benchmark</button>
+          <button type="button" class="btn btn-xs btn-secondary" id="mob-tool-theme">🌙 Theme</button>
+        </div>
+        <div style="margin-top:6px">
+          <select id="mob-thinking-select" class="select-input select-sm" aria-label="Mobile Thinking mode" style="width:100%">
+            <option value="medium">Thinking: Medium</option>
+            <option value="high">Thinking: High</option>
+            <option value="xhigh">Thinking: Extra High</option>
+          </select>
         </div>
       </div>
       <div class="sidebar-credit">Built by <a href="https://cuddybots.com/" target="_blank" rel="noopener noreferrer">Launch Tavern</a> · <a href="https://buy.stripe.com/6oU28sgsp12F6yUaFaasg0e" target="_blank" rel="noopener noreferrer" id="sidebar-tip-link">Tip the Tavern</a></div>
@@ -111,7 +127,7 @@
           </div>
           <button type="button" class="btn btn-sm btn-secondary bench-btn" id="btn-benchmark" title="Run a 3-prompt benchmark and make a shareable Rig Score Card">🏁 Benchmark Rig</button>
           <div class="header-model-wrap" title="Switch between local and cloud models">
-            <select id="header-model-select" class="select-input header-model-select" aria-label="Model Switcher"></select>
+            <select id="header-model-select" class="select-input header-model-select" aria-label="Model Switcher"><option value="" disabled selected>Loading models...</option></select>
             <button class="btn btn-xs btn-ghost" id="btn-model-settings" title="Model & Cloud Settings">⚙️</button>
           </div>
           <div class="header-thinking-wrap" title="Thinking effort for local models (Medium, High, Extra High)">
@@ -152,8 +168,11 @@
         </div>
         <div class="chat-toolbar">
           <div class="toolbar-group">
+            <button type="button" class="btn btn-sm btn-primary" id="btn-chat-new" title="Start a fresh chat with this bot (/new)" aria-label="New Chat">+ New Chat</button>
+          </div>
+          <div class="toolbar-group">
             <label for="chat-model-select" class="toolbar-label">Model:</label>
-            <select id="chat-model-select" class="select-input"></select>
+            <select id="chat-model-select" class="select-input"><option value="" disabled selected>Loading models...</option></select>
             <span class="pill pill-local" id="chat-model-badge">Local</span>
           </div>
           <div class="toolbar-group">
@@ -165,7 +184,7 @@
           <div class="toolbar-group">
             <label class="toggle-wrap" title="Automatically read bot replies aloud">
               <input type="checkbox" id="chat-tts-toggle" />
-              <span>🔊 Read Aloud</span>
+              <span>🔊 Auto-Read</span>
             </label>
           </div>
           <div class="toolbar-group">
@@ -202,7 +221,7 @@
           <button type="button" class="qa-chip preset-chip" data-preset="pull_product">🛒 Pull Product Data</button>
           <button type="button" class="qa-chip preset-chip" data-preset="build_stage">🏗️ Build &amp; Stage Page</button>
           <select id="more-templates-select" class="select-input select-xs more-templates-select" aria-label="More site templates">
-            <option value="">More templates ▾</option>
+            <option value="">More templates</option>
             <option value="build">🏗️ Build Website</option>
             <option value="staging">🚀 Upload to Staging</option>
             <option value="seo">📈 SEO Audit</option>
@@ -239,7 +258,7 @@
             </div>
             <div class="composer-right-controls">
               <button type="button" class="btn btn-secondary btn-attach" id="btn-attach" title="Attach a file (or drag and drop files onto the chat)">📎</button>
-              <button type="button" class="btn btn-secondary btn-mic" id="btn-mic" title="Click to dictate with your microphone">🎤 Speak</button>
+              <button type="button" class="btn btn-secondary btn-mic" id="btn-mic" title="Click to dictate with your microphone">🎤 Dictate</button>
               <button type="submit" class="btn btn-primary" id="btn-send">Send</button>
               <button type="button" class="btn btn-stop hidden" id="btn-stop" title="Stop generating">&#9632; Stop</button>
             </div>
@@ -518,7 +537,7 @@
         <div class="panel-header">
           <div>
             <h2>Models &amp; Connections</h2>
-            <p class="muted">Works with Ollama, LM Studio, llama.cpp, Strata (http://127.0.0.1:8090/v1, start manually after reboot), Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server, plus optional BYOK cloud keys.</p>
+            <p class="muted">Works with eight local engines: Ollama, LM Studio, llama.cpp, Strata, Magnitude, vLLM, KoboldCpp, and LocalAI, plus any OpenAI-compatible local server and optional BYOK cloud keys.</p>
           </div>
           <div class="panel-actions"><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-ollama-models">📦 Ollama Models</button><button type="button" class="btn btn-secondary btn-sm" id="btn-settings-gpu-rec">🎮 What Fits My GPU?</button><button class="btn btn-primary btn-sm" id="btn-new-model">+ Add Custom Model</button></div>
         </div>
@@ -548,7 +567,7 @@
             <div class="form-group">
               <label for="settings-temp-color-select">Temperature Readout Color</label>
               <select class="select-input" id="settings-temp-color-select">
-                <option value="auto">Auto (green, amber, red by temperature)</option>
+                <option value="auto">Auto temperature colors</option>
                 <option value="high-contrast">High Contrast (bold white or black, red when hot)</option>
                 <option value="cyan">Cyan</option>
                 <option value="amber">Amber / Gold</option>
@@ -559,6 +578,11 @@
           </div>
         </div>
 
+        <div class="card" id="keyboard-shortcuts-card" style="margin-bottom:16px">
+          <h3>Keyboard shortcuts</h3>
+          <div id="settings-keyboard-shortcuts"></div>
+        </div>
+
         <!-- v2.1.2 Agent & Research Budget -->
         <div class="card" id="agent-budget-card" style="margin-bottom:16px">
           <h3>Agent &amp; Research Budget</h3>
@@ -566,6 +590,7 @@
             <div class="form-group">
               <label for="settings-max-tool-steps">Max tool steps per reply</label>
               <select class="select-input" id="settings-max-tool-steps">
+                <option value="5">5 steps (very quick)</option>
                 <option value="10">10 steps (quick tasks)</option>
                 <option value="15">15 steps (balanced)</option>
                 <option value="25" selected>25 steps (default, research &amp; audits)</option>
@@ -652,9 +677,9 @@
           </div>
           <form id="cloud-config-form" class="cloud-config-grid">
             <input type="text" id="cloud-cfg-name" class="text-input" placeholder="Display Name (e.g. Cloud Fast Model)" />
-            <input type="url" id="cloud-cfg-url" class="text-input" placeholder="Endpoint URL (e.g. https://api.openai.com/v1)" />
+            <input type="url" id="cloud-cfg-url" class="text-input" placeholder="Endpoint URL (https://...)" />
             <input type="text" id="cloud-cfg-model" class="text-input" placeholder="Model Name (e.g. gpt-4o-mini)" />
-            <input type="password" id="cloud-cfg-key" class="text-input" placeholder="API Key (leave blank to keep saved)" autocomplete="off" />
+            <input type="password" id="cloud-cfg-key" class="text-input" placeholder="API key (blank keeps saved)" autocomplete="off" />
             <div style="display:flex;align-items:center;gap:8px;grid-column:1/-1">
               <button type="submit" class="btn btn-primary btn-sm">Save Cloud Config</button>
               <span class="muted" id="cloud-cfg-hint" style="font-size:12px"></span>
@@ -766,7 +791,7 @@
 
   <!-- Generic Modal -->
   <div class="modal-backdrop hidden" id="modal-backdrop">
-    <div class="modal-card" id="modal-card">
+    <div class="modal-card" id="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1">
       <div class="modal-header">
         <h3 id="modal-title">Edit</h3>
         <button class="btn btn-xs btn-ghost" id="modal-close">✕</button>
@@ -777,7 +802,7 @@
 
   <!-- v1.7.0 Benchmark My Rig modal -->
   <div class="modal-backdrop hidden" id="bench-backdrop">
-    <div class="modal-card bench-modal" id="bench-modal" role="dialog" aria-label="Benchmark My Rig">
+    <div class="modal-card bench-modal" id="bench-modal" role="dialog" aria-modal="true" aria-label="Benchmark My Rig">
       <div class="modal-header">
         <h3>🏁 Benchmark My Rig</h3>
         <button class="btn btn-xs btn-ghost" id="bench-close" title="Close">✕</button>
@@ -785,7 +810,7 @@
       <div class="modal-body">
         <div class="bench-intro">
           <span class="muted">Model: <strong id="bench-model-name">--</strong></span>
-          <button type="button" class="btn btn-sm btn-primary" id="bench-run">▶ Run 3-Prompt Benchmark</button>
+          <div style="display:flex;gap:8px;align-items:center"><button type="button" class="btn btn-sm btn-primary" id="bench-run">▶ Run 3-Prompt Benchmark</button><button type="button" class="btn btn-sm btn-danger hidden" id="bench-cancel">■ Cancel</button></div>
         </div>
         <ol class="bench-steps" id="bench-steps">
           <li data-step="quick_chat"><span class="bench-step-name">1. Quick Chat</span><span class="bench-step-result muted">Waiting</span></li>
@@ -806,7 +831,7 @@
 
   <!-- v1.9.0 What Fits My GPU? Modal -->
   <div class="modal-backdrop hidden" id="gpu-rec-backdrop">
-    <div class="modal-card gpu-rec-modal" id="gpu-rec-modal" role="dialog" aria-label="What Fits My GPU?">
+    <div class="modal-card gpu-rec-modal" id="gpu-rec-modal" role="dialog" aria-modal="true" aria-label="What Fits My GPU?">
       <div class="modal-header">
         <h3>🎮 What Fits My GPU?</h3>
         <button type="button" class="btn btn-xs btn-ghost" id="gpu-rec-close" title="Close">✕</button>
@@ -831,7 +856,7 @@
         <div class="gpu-rec-models-grid" id="gpu-rec-models"></div>
 
         <div class="gpu-rec-compat muted" id="gpu-rec-compat" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
-          <span>Works with Ollama, LM Studio, llama.cpp, Strata (start manually after reboot), Magnitude, vLLM, KoboldCpp, LocalAI, and any OpenAI-compatible local server.</span>
+          <span>Works with eight local engines: Ollama, LM Studio, llama.cpp, Strata, Magnitude, vLLM, KoboldCpp, and LocalAI, plus any OpenAI-compatible local server.</span>
           <button type="button" class="btn btn-xs btn-primary" id="btn-gpu-rec-open-ollama">📦 Open 1-Click Ollama Downloader</button>
         </div>
       </div>
@@ -840,7 +865,7 @@
 
   <!-- v2.0.0 1-Click Ollama Model Downloader Modal -->
   <div class="modal-backdrop hidden" id="ollama-models-backdrop">
-    <div class="modal-card ollama-models-modal" id="ollama-models-modal" role="dialog" aria-label="Ollama Model Downloader">
+    <div class="modal-card ollama-models-modal" id="ollama-models-modal" role="dialog" aria-modal="true" aria-label="Ollama Model Downloader">
       <div class="modal-header">
         <h3>📦 Ollama Model Downloader</h3>
         <div style="display:flex;gap:6px;align-items:center">
@@ -896,7 +921,7 @@
 
   <!-- v2.0.0 Mobile Pairing Lock Screen Modal (shown to unauthenticated remote devices) -->
   <div class="modal-backdrop hidden" id="mobile-auth-backdrop">
-    <div class="modal-card mobile-auth-modal" id="mobile-auth-modal" role="dialog" aria-label="Pair Mobile Device">
+    <div class="modal-card mobile-auth-modal" id="mobile-auth-modal" role="dialog" aria-modal="true" aria-label="Pair Mobile Device">
       <div class="modal-header">
         <h3>📱 Pair This Phone</h3>
       </div>
@@ -920,6 +945,6 @@
 
   <div class="toast-wrap" id="toast-wrap"></div>
 
-  <script src="/app.js?v=211"></script>
+  <script src="/app.js?v=214"></script>
 </body>
 </html>

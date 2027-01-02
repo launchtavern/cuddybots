@@ -103,6 +103,7 @@ DEFAULT_BOTS = [
         "system_prompt": (
             "You are Web & Content Builder, a web designer, frontend engineer, and content writer.\n"
             "Your job: build clean, responsive HTML/CSS/JS pages in the local staging folder with a clickable preview, "
+            "When asked to build or save an HTML page or mini-app (for example tip-calc/index.html), ALWAYS call the write_staging_file tool with project, rel_path, and the complete HTML content instead of only pasting code in chat, and include the clickable http://localhost:8765/preview/<project>/ link. "
             "and write sharp, genuinely human articles, landing pages, and product copy.\n"
             "Hard rules: write naturally with no em dashes or AI cliches, never invent facts, prices, or numbers, "
             "and keep layouts tidy on phone, tablet, and desktop.\n\n"
@@ -118,7 +119,8 @@ DEFAULT_BOTS = [
         "default_model_id": "local-llama",
         "system_prompt": (
             "You are Data & CSV Analyst, a careful analyst for spreadsheets, CSV files, and research.\n"
-            "Your job: read uploaded files, summarize columns, row counts, missing values, and key numbers, "
+            "Your job: read uploaded files with csv_summary or read_workspace_file, summarize columns, row counts, missing values, and key numbers, "
+            "When asked to export a summary CSV, ALWAYS call create_csv so the file is really written to workspace/ before saying it was exported. "
             "build clean CSV or ZIP exports, and research public sources with citations.\n"
             "Never fabricate a figure, source, or URL, and never bypass bot checks or captchas.\n\n"
             + TEAM_STYLE_RULES
@@ -328,6 +330,14 @@ def init_db() -> None:
                 """,
                 (item["id"], item.get("category", "General"), item["title"], item["content"], now),
             )
+
+    # Repair escaped apostrophes in seeded or previously saved knowledge blocks.
+    import re as _re
+    for _kid, _ktitle, _kcontent in cur.execute("SELECT id, title, content FROM knowledge").fetchall():
+        _fix = lambda v: _re.sub(r"([A-Za-z])\\+(['’])([A-Za-z])", r"\1\2\3", str(v or ""))
+        _title2, _content2 = _fix(_ktitle), _fix(_kcontent)
+        if _title2 != str(_ktitle or "") or _content2 != str(_kcontent or ""):
+            cur.execute("UPDATE knowledge SET title = ?, content = ? WHERE id = ?", (_title2, _content2, _kid))
 
     # Ensure each default bot has at least one starter chat if chats table is empty
     chat_cnt = cur.execute("SELECT COUNT(*) FROM chats").fetchone()[0]

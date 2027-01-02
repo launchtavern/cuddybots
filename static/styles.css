@@ -157,6 +157,14 @@ html, body {
 .msg-row.assistant .msg-bubble {
   background: var(--bg-elev); border: 1px solid var(--border); border-bottom-left-radius: 4px;
 }
+.msg-row.assistant .msg-bubble a { color: #7dd3fc; text-decoration: underline; text-underline-offset: 2px; }
+.msg-row.assistant .msg-bubble a:hover { color: #bae6fd; }
+.msg-row.assistant .msg-bubble a:visited { color: #c4b5fd; }
+[data-theme="light"] .msg-row.assistant .msg-bubble a { color: #1d4ed8; }
+[data-theme="light"] .msg-row.assistant .msg-bubble a:hover { color: #1e40af; }
+[data-theme="light"] .msg-row.assistant .msg-bubble a:visited { color: #6d28d9; }
+[data-theme="high-contrast"] .msg-row.assistant .msg-bubble a { color: #fde047; font-weight: 600; }
+.msg-row.user .msg-bubble a { color: #ffffff; text-decoration: underline; text-underline-offset: 2px; }
 .msg-bubble p { margin: 0 0 8px; }
 .msg-bubble p:last-child { margin-bottom: 0; }
 .msg-bubble ul, .msg-bubble ol { margin: 6px 0; padding-left: 20px; }
@@ -291,7 +299,54 @@ html, body {
 .modal-body { padding: 16px 18px; }
 
 /* Toasts */
-.toast-wrap { position: fixed; bottom: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 200; }
+.toast-wrap { position: fixed; bottom: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 200; max-width: 360px; pointer-events: none; }
+.toast { pointer-events: auto; }
+@media (max-width: 768px) {
+  .toast-wrap { top: 54px; bottom: auto; left: 10px; right: 10px; max-width: none; }
+}
+/* m6: visible color picker swatch */
+input[type="color"].text-input, #bm-color {
+  width: 56px; min-width: 56px; height: 40px; min-height: 40px;
+  flex: 0 0 40px; align-self: flex-start; padding: 3px; cursor: pointer;
+}
+input[type="color"]::-webkit-color-swatch-wrapper {
+  display: flex; width: 100%; height: 32px; min-height: 32px;
+  padding: 0; margin: 0; box-sizing: border-box;
+}
+input[type="color"]::-webkit-color-swatch {
+  display: block; flex: none; width: 100%; height: 32px; min-height: 32px;
+  border: 0; padding: 0; margin: 0; border-radius: 4px; box-sizing: border-box;
+}
+input[type="color"]::-moz-color-swatch {
+  height: 32px; border: 0; border-radius: 4px;
+}
+/* M5: mobile quick-tools drawer section */
+.mobile-drawer-tools { display: none; padding: 8px 10px; border-top: 1px solid var(--border); }
+.mobile-tools-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+/* P2: compact desktop topbar so 1440px stays 1-2 rows (<= 96px) */
+@media (min-width: 1024px) {
+  .topbar { padding: 5px 12px; gap: 6px; min-height: 48px; }
+  .topbar-left { flex: 0 1 190px; min-width: 120px; }
+  .topbar-sub { display: none; }
+  .topbar-right { gap: 4px; row-gap: 4px; flex: 1 1 auto; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; justify-content: flex-end; }
+  .topbar-right > * { flex: 0 0 auto; white-space: nowrap; }
+  .topbar-right .btn { padding: 3px 7px; font-size: 11.5px; line-height: 1.25; }
+  .gpu-pill, .usage-pill, .local_srv-pill { padding: 2px 7px; font-size: 11.5px; }
+  .header-model-select { max-width: 170px; font-size: 11.5px; height: 28px; padding: 2px 6px; }
+  .header-thinking-select { max-width: 118px; font-size: 11.5px; height: 28px; padding: 2px 6px; }
+}
+/* m4: @mention autocomplete popover */
+.mention-popover {
+  position: absolute; bottom: 100%; left: 12px; margin-bottom: 6px; min-width: 240px; max-width: 320px;
+  background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: var(--shadow); z-index: 120; padding: 4px; display: flex; flex-direction: column; gap: 2px;
+}
+.mention-item {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 7px;
+  background: transparent; border: none; color: var(--text); text-align: left; cursor: pointer; font-size: 13px;
+}
+.mention-item:hover, .mention-item.active { background: var(--bg-elev-2); }
+.composer { position: relative; }
 .toast {
   background: var(--bg-elev-2); color: var(--text); border: 1px solid var(--border);
   border-radius: 9px; padding: 9px 14px; font-size: 13px; box-shadow: var(--shadow);
@@ -819,17 +874,15 @@ html, body {
 
   .quick-actions-bar,
   .presets-bar {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
+    flex-wrap: wrap;
+    overflow-x: hidden;
+    overflow-y: auto;
     align-items: center;
-    gap: 6px;
-    padding: 4px 8px;
-    height: 38px;
-    min-height: 38px;
-    max-height: 38px;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: thin;
+    gap: 5px;
+    padding: 5px 8px;
+    height: auto;
+    min-height: 36px;
+    max-height: 82px;
   }
   .quick-actions-bar .qa-chip,
   .quick-actions-bar .more-templates-select,
@@ -840,10 +893,11 @@ html, body {
 
   .composer { padding: 6px 8px 8px; gap: 4px; }
   .composer textarea {
-    min-height: 36px;
-    height: 40px;
-    max-height: 64px;
-    padding: 6px 8px;
+    min-height: 54px;
+    height: 58px;
+    max-height: 92px;
+    padding: 8px 10px;
+    line-height: 1.35;
     resize: none;
     font-size: 16px;
   }
@@ -1895,7 +1949,7 @@ html, body {
     gap: 6px;
     min-width: 0;
   }
-  /* Desktop-only top bar controls move into the sidebar drawer on phones */
+  /* Desktop-only top bar controls move into the sidebar drawer on phones; keep compact Files & Theme in topbar */
   .topbar-right > #vram-pill,
   .topbar-right > #btn-gpu-rec,
   .topbar-right > #usage-wrap,
@@ -1903,11 +1957,16 @@ html, body {
   .topbar-right > .header-model-wrap,
   .topbar-right > .header-thinking-wrap,
   .topbar-right > #local_srv-pill,
-  .topbar-right > #btn-files-toggle,
-  .topbar-right > #btn-activity-toggle,
-  .topbar-right > #btn-theme {
+  .topbar-right > #btn-activity-toggle {
     display: none !important;
   }
+  .topbar-right > #btn-files-toggle,
+  .topbar-right > #btn-theme {
+    display: inline-flex !important;
+    padding: 4px 7px;
+    font-size: 12px;
+  }
+  .mobile-drawer-tools { display: block !important; }
   .topbar #gpu-pill {
     display: inline-flex;
     flex-wrap: nowrap;
@@ -2104,7 +2163,7 @@ body > .app-shell { flex: 1 1 auto; height: auto; min-height: 0; }
   align-items: center;
   width: 58px;
   height: 10px;
-  background: var(--bg-panel-alt, rgba(255,255,255,0.08));
+  background: var(--bg-elev, rgba(255,255,255,0.08));
   border: 1px solid var(--border, rgba(255,255,255,0.14));
   border-radius: 999px;
   overflow: hidden;
@@ -2124,4 +2183,603 @@ body > .app-shell { flex: 1 1 auto; height: auto; min-height: 0; }
 }
 @media (max-width: 640px) {
   .mic-device-select { max-width: 130px; }
+}
+
+/* v2.1.3 layout polish */
+.sidebar { overflow: hidden; }
+.chats-section { flex: 1 1 auto; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.chat-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.sidebar-footer { flex-shrink: 0; margin-top: auto; }
+.empty-chat { margin: 0 auto; padding: 10px 20px; flex-shrink: 0; }
+.empty-emoji { font-size: 32px; margin-bottom: 4px; }
+.composer-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.composer-left-controls { min-width: 0; flex: 1 1 220px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.composer-right-controls { display: flex; flex-direction: row; align-items: center; gap: 6px; flex-wrap: nowrap; flex-shrink: 0; white-space: nowrap; }
+.composer-right-controls .btn { white-space: nowrap; flex-shrink: 0; }
+.speak-msg-btn.speaking { color: var(--accent); font-weight: 600; }
+@media (max-width: 640px) {
+  .chat-input { min-height: 48px; padding-bottom: 10px; line-height: 1.4; }
+}
+
+/* Desktop header: title, models and file controls above telemetry and tools. */
+@media (min-width: 1200px) {
+  .main-area > header.topbar {
+    display: flex !important; flex-wrap: wrap !important; align-items: center !important;
+    padding: 6px 12px !important; gap: 4px 6px !important; min-height: 48px !important;
+    height: auto !important;
+  }
+  .main-area > header.topbar .topbar-left {
+    order: 1; flex: 0 1 auto !important; min-width: 0 !important; max-width: 260px !important; gap: 6px;
+  }
+  .main-area > header.topbar .topbar-title {
+    white-space: nowrap; overflow: visible; text-overflow: clip;
+  }
+  .main-area > header.topbar .topbar-sub { display: none !important; }
+  .main-area > header.topbar .topbar-right { display: contents !important; }
+  .main-area > header.topbar .topbar-right > * {
+    flex: 0 0 auto !important; white-space: nowrap !important; max-width: 100%;
+  }
+  .main-area > header.topbar .header-model-wrap { order: 2; margin-left: auto; }
+  .main-area > header.topbar .header-thinking-wrap { order: 3; }
+  .main-area > header.topbar #btn-files-toggle { order: 4; }
+  .main-area > header.topbar #btn-activity-toggle { order: 5; }
+  .main-area > header.topbar #btn-theme { order: 6; }
+  .main-area > header.topbar #gpu-pill { order: 10; }
+  .main-area > header.topbar .topbar-right > #vram-pill,
+  .main-area > header.topbar .topbar-right > #btn-gpu-rec,
+  .main-area > header.topbar .topbar-right > #btn-ollama-models,
+  .main-area > header.topbar .topbar-right > #usage-wrap,
+  .main-area > header.topbar .topbar-right > #btn-benchmark,
+  .main-area > header.topbar .topbar-right > #local_srv-pill { order: 11; }
+
+  .main-area > header.topbar .btn { padding: 3px 6px !important; font-size: 11.5px !important; line-height: 1.25; }
+  .main-area > header.topbar .gpu-pill,
+  .main-area > header.topbar .usage-pill,
+  .main-area > header.topbar .local_srv-pill {
+    padding: 2px 6px !important; font-size: 11.5px !important; max-width: none !important;
+  }
+  .main-area > header.topbar .vram-pill { font-size: 11.5px; padding: 2px 6px; }
+}
+
+@media (min-width: 1024px) {
+  .main-area > header.topbar #header-model-select {
+    min-width: 0 !important; max-width: 340px !important; font-size: 11.5px !important;
+    height: 28px !important; padding: 2px 6px !important;
+  }
+  .main-area > header.topbar #header-thinking-select {
+    width: 166px !important; min-width: 166px !important; max-width: none !important;
+    font-size: 11.5px !important; height: 28px !important; padding: 2px 24px 2px 6px !important;
+  }
+}
+@media (min-width: 1024px) and (max-width: 1199px) {
+  .topbar { flex-wrap: wrap !important; align-items: center !important; padding: 5px 12px !important; gap: 6px !important; min-height: 48px !important; }
+  .topbar-right { flex: 1 1 auto !important; flex-wrap: wrap !important; justify-content: flex-end !important; gap: 4px !important; row-gap: 3px !important; overflow: visible !important; }
+  .topbar-right > * { flex: 0 0 auto !important; white-space: nowrap !important; }
+}
+
+/* Shared header and non-overlapping side panels. */
+@media screen {
+  body .app-shell {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 1fr);
+    width: 100%;
+    overflow: hidden;
+  }
+  body .app-shell > #sidebar { grid-column: 1; grid-row: 1 / 5; min-height: 0; }
+  body .app-shell > .main-area { display: contents; }
+  body .app-shell > .main-area > header.topbar {
+    grid-column: 2 / 5; grid-row: 1;
+    position: relative; z-index: 60;
+    min-width: 0; overflow: visible; box-sizing: border-box;
+  }
+  body .app-shell > .main-area > .thermal-banner { grid-column: 2; grid-row: 2; }
+  body .app-shell > .main-area > .tab-panel {
+    grid-column: 2; grid-row: 3 / 5; min-width: 0; min-height: 0; box-sizing: border-box;
+  }
+  body .app-shell > #files-drawer {
+    grid-column: 3; grid-row: 3 / 5;
+    position: relative; inset: auto; z-index: 5;
+    width: 280px; min-width: 0; max-width: 100%; height: auto; min-height: 0;
+    box-sizing: border-box; box-shadow: none; border-left: 1px solid var(--border);
+  }
+  body .app-shell > #activity-panel.open {
+    grid-column: 4; grid-row: 3 / 5;
+    position: relative; inset: auto; z-index: 5;
+    min-height: 0; box-sizing: border-box;
+  }
+  body .app-shell:has(> #files-drawer:not(.hidden)):has(> #activity-panel.open) > #files-drawer {
+    grid-column: 3; grid-row: 3 / 4;
+  }
+  body .app-shell:has(> #files-drawer:not(.hidden)):has(> #activity-panel.open) > #activity-panel.open {
+    grid-column: 3; grid-row: 4 / 5;
+    border-top: 1px solid var(--border);
+    width: 280px; min-width: 0;
+  }
+}
+
+/* Give the desktop header the full window width so every control fits in two rows. */
+@media screen and (min-width: 821px) {
+  body .app-shell > #sidebar { grid-row: 2 / 5; }
+  body .app-shell > .main-area > header.topbar {
+    grid-column: 1 / 5;
+    display: flex !important; flex-wrap: wrap !important; align-items: center !important;
+    padding: 6px 12px !important; gap: 4px 6px !important; height: auto !important; min-height: 48px !important;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-left {
+    order: 1; flex: 0 1 auto !important; min-width: 0 !important; max-width: 300px !important; gap: 6px;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-title {
+    white-space: nowrap; overflow: visible; text-overflow: clip; font-size: 15px;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-sub { display: none !important; }
+  body .app-shell > .main-area > header.topbar .topbar-right { display: contents !important; }
+  body .app-shell > .main-area > header.topbar .topbar-right > * {
+    flex: 0 0 auto !important; white-space: nowrap !important; max-width: 100%;
+  }
+  body .app-shell > .main-area > header.topbar .header-model-wrap { order: 2; margin-left: auto; }
+  body .app-shell > .main-area > header.topbar .header-thinking-wrap { order: 3; }
+  body .app-shell > .main-area > header.topbar #btn-files-toggle { order: 4; }
+  body .app-shell > .main-area > header.topbar #btn-activity-toggle { order: 5; }
+  body .app-shell > .main-area > header.topbar #btn-theme { order: 6; }
+  body .app-shell > .main-area > header.topbar #gpu-pill { order: 10; }
+  body .app-shell > .main-area > header.topbar .topbar-right > #vram-pill { order: 11; }
+  body .app-shell > .main-area > header.topbar .topbar-right > #btn-gpu-rec { order: 12; }
+  body .app-shell > .main-area > header.topbar .topbar-right > #btn-ollama-models { order: 13; }
+  body .app-shell > .main-area > header.topbar .topbar-right > #usage-wrap { order: 14; }
+  body .app-shell > .main-area > header.topbar .topbar-right > #btn-benchmark { order: 15; }
+  body .app-shell > .main-area > header.topbar .topbar-right > #local_srv-pill { order: 16; }
+  body .app-shell > .main-area > header.topbar .btn {
+    padding: 3px 6px !important; font-size: 11.5px !important; line-height: 1.25;
+  }
+  body .app-shell > .main-area > header.topbar .gpu-pill,
+  body .app-shell > .main-area > header.topbar .usage-pill,
+  body .app-shell > .main-area > header.topbar .local_srv-pill,
+  body .app-shell > .main-area > header.topbar .vram-pill {
+    padding: 2px 6px !important; font-size: 11.5px !important; max-width: none !important;
+  }
+  body .app-shell > .main-area > header.topbar #header-model-select,
+  body .app-shell > .main-area > header.topbar #header-thinking-select {
+    box-sizing: border-box;
+  }
+}
+
+@media screen and (min-width: 601px) and (max-width: 820px) {
+  body .app-shell { grid-template-columns: minmax(0, 1fr) auto auto; }
+  body .app-shell > #sidebar { grid-column: 1; grid-row: 3 / 5; }
+  body .app-shell > .main-area > header.topbar {
+    grid-column: 1 / 4;
+    display: flex !important; flex-wrap: wrap !important; gap: 4px 6px !important;
+    padding: 5px 8px !important; height: auto !important;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-left { order: 1; flex: 0 1 auto; }
+  body .app-shell > .main-area > header.topbar .topbar-sub { display: none !important; }
+  body .app-shell > .main-area > header.topbar .topbar-title { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+  body .app-shell > .main-area > header.topbar .topbar-right { display: contents !important; }
+  body .app-shell > .main-area > header.topbar .topbar-right > * { max-width: 100%; white-space: nowrap; }
+  body .app-shell > .main-area > header.topbar .btn { padding: 3px 6px !important; font-size: 11.5px !important; }
+  body .app-shell > .main-area > header.topbar .gpu-pill,
+  body .app-shell > .main-area > header.topbar .usage-pill,
+  body .app-shell > .main-area > header.topbar .local_srv-pill {
+    padding: 2px 6px !important; font-size: 11.5px !important;
+  }
+  body .app-shell > .main-area > header.topbar #header-thinking-select {
+    width: 166px !important; min-width: 166px !important; max-width: none !important;
+    font-size: 11.5px !important; padding: 2px 24px 2px 6px !important;
+  }
+  body .app-shell > .main-area > header.topbar #header-model-select {
+    width: 200px !important; min-width: 0 !important; max-width: 200px !important;
+    font-size: 11.5px !important;
+  }
+  body .app-shell > .main-area > .thermal-banner { grid-column: 1; }
+  body .app-shell > .main-area > .tab-panel { grid-column: 1; }
+  body .app-shell > #files-drawer { grid-column: 2; width: 240px; }
+  body .app-shell > #activity-panel.open { grid-column: 3; width: 240px; min-width: 0; }
+  body .app-shell:has(> #files-drawer:not(.hidden)):has(> #activity-panel.open) > #files-drawer { grid-column: 2; }
+  body .app-shell:has(> #files-drawer:not(.hidden)):has(> #activity-panel.open) > #activity-panel.open { grid-column: 2; width: 240px; }
+}
+
+@media screen and (max-width: 600px) {
+  body .app-shell { grid-template-columns: minmax(0, 1fr); }
+  body .app-shell > #sidebar { grid-column: 1; grid-row: 3 / 5; }
+  body .app-shell > .main-area > header.topbar {
+    grid-column: 1;
+    display: flex !important; flex-wrap: wrap !important;
+    height: auto !important; min-height: 0 !important; padding: 4px 8px !important;
+    gap: 3px 6px !important; justify-content: space-between;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-left {
+    flex: 1 0 100% !important; width: 100%; min-width: 0 !important;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-title-wrap { flex: 1 1 auto; min-width: 0; }
+  body .app-shell > .main-area > header.topbar .topbar-title {
+    display: block; width: auto; max-width: 100% !important;
+    white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+    overflow-wrap: anywhere; font-size: 15px; line-height: 1.25;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-right {
+    flex: 1 1 auto !important; width: 100% !important; min-width: 0;
+    flex-wrap: wrap !important; justify-content: flex-end; gap: 4px !important;
+  }
+  body .app-shell > .main-area > .thermal-banner { grid-column: 1; }
+  body .app-shell > .main-area > .tab-panel { grid-column: 1; }
+  body .app-shell > #files-drawer,
+  body .app-shell > #activity-panel.open,
+  body .app-shell:has(> #files-drawer:not(.hidden)):has(> #activity-panel.open) > #files-drawer,
+  body .app-shell:has(> #files-drawer:not(.hidden)):has(> #activity-panel.open) > #activity-panel.open {
+    grid-column: 1; grid-row: 4 / 5;
+    width: 100% !important; min-width: 0 !important; max-width: 100% !important;
+    height: auto !important; border-left: 0; border-top: 1px solid var(--border);
+  }
+  body .app-shell:has(> #files-drawer:not(.hidden)) > .main-area > .tab-panel,
+  body .app-shell:has(> #activity-panel.open) > .main-area > .tab-panel {
+    grid-column: 1; grid-row: 3 / 4;
+  }
+  body .app-shell:has(> #files-drawer:not(.hidden)) > #activity-panel.open {
+    display: none;
+  }
+  body .app-shell > #activity-panel .activity-header,
+  body .app-shell > #files-drawer .activity-header { padding: 7px 10px; }
+}
+
+#usage-popover {
+  position: fixed;
+  z-index: 1000;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  white-space: normal;
+}
+@media screen and (min-width: 821px) {
+  body .app-shell > .main-area > header.topbar {
+    justify-content: flex-start !important;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-right > * {
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+  }
+}
+@media screen and (min-width: 601px) and (max-width: 820px) {
+  body .app-shell > .main-area > header.topbar {
+    justify-content: flex-start !important;
+  }
+  body .app-shell > .main-area > header.topbar .topbar-left { order: -1; }
+}
+
+
+/* Antigravity UI: controls, themes and keyboard help */
+.browser-mode-label {
+  display: inline-flex; flex-direction: row; flex-wrap: nowrap; align-items: center;
+  gap: 8px; white-space: nowrap; max-width: 100%; min-width: 0;
+}
+.browser-mode-label > span { flex: none; }
+select.js-browser-mode {
+  display: block; flex: 0 0 auto; width: 220px; min-width: 0; max-width: calc(100% - 52px);
+  min-height: 36px; height: 36px; padding: 5px 30px 5px 10px;
+  white-space: nowrap; line-height: 20px; text-overflow: clip;
+  appearance: none; -webkit-appearance: none;
+  background-color: var(--bg);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%238b95a8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center; background-size: 12px 8px;
+}
+@media (max-width: 360px) {
+  .browser-mode-label { width: 100%; }
+  select.js-browser-mode { flex: 1 1 auto; width: auto; }
+}
+select.more-templates-select, #more-templates-select {
+  min-width: 160px; max-width: 100%; white-space: nowrap; height: 32px;
+}
+html body input[type="color"]#bm-color {
+  -webkit-appearance: none; appearance: none;
+  display: block; box-sizing: border-box;
+  width: 56px; min-width: 56px; max-width: 56px;
+  height: 40px; min-height: 40px; max-height: 40px;
+  flex: 0 0 40px; align-self: flex-start; padding: 3px;
+  background-color: var(--bg); border: 1px solid var(--control-border, var(--border));
+}
+html body #bm-color::-webkit-color-swatch-wrapper {
+  display: block; width: 100%; height: 32px; min-height: 32px; padding: 0;
+}
+html body #bm-color::-webkit-color-swatch {
+  display: block; width: 100%; height: 32px; min-height: 32px;
+}
+
+html { color-scheme: dark; }
+html[data-theme="light"] { color-scheme: light; }
+html[data-theme="dark"], html[data-theme="midnight"], html[data-theme="forest"],
+html[data-theme="amber"], html[data-theme="high-contrast"] {
+  color-scheme: dark;
+  --control-border: #8b96ab;
+}
+html[data-theme="midnight"] { --control-border: #91a5d8; }
+html[data-theme="forest"] { --control-border: #8fb3a2; }
+html[data-theme="amber"] { --control-border: #b9a586; }
+html[data-theme="high-contrast"] { --control-border: #ffffff; }
+
+html .theme-swatches .theme-dot {
+  flex: none; border: 1px solid var(--control-border, #6b7280) !important;
+}
+[data-theme="light"] .theme-swatches .theme-dot { border-color: #6b7280 !important; }
+html .theme-swatches .theme-swatch.active .theme-dot {
+  background: var(--accent) !important;
+  border-color: var(--text) !important;
+  box-shadow: 0 0 0 2px var(--bg);
+}
+html[data-theme]:not([data-theme="light"]) .theme-swatch,
+html[data-theme]:not([data-theme="light"]) .subtab-btn,
+html[data-theme]:not([data-theme="light"]) .store-filter-btn,
+html[data-theme]:not([data-theme="light"]) .pill,
+html[data-theme]:not([data-theme="light"]) .usage-pill,
+html[data-theme]:not([data-theme="light"]) .local_srv-pill,
+html[data-theme]:not([data-theme="light"]) .header-thinking-select,
+html[data-theme]:not([data-theme="light"]) .js-browser-mode,
+html[data-theme]:not([data-theme="light"]) .status-badge,
+html[data-theme]:not([data-theme="light"]) #btn-theme {
+  border-color: var(--control-border);
+}
+html[data-theme]:not([data-theme="light"]) .theme-swatch.active,
+html[data-theme]:not([data-theme="light"]) .subtab-btn.active,
+html[data-theme]:not([data-theme="light"]) .store-filter-btn.active {
+  border-color: var(--accent);
+}
+html .theme-swatch.active { box-shadow: 0 0 0 2px var(--accent); background: var(--bg-elev); color: var(--text); }
+html[data-theme]:not([data-theme="light"]) #btn-theme { background: var(--bg-elev-2); color: var(--accent); }
+html[data-theme="forest"] .store-filter-btn.active { color: #071b12; }
+select option { background-color: var(--bg-elev); color: var(--text); }
+
+.keyboard-shortcuts-list {
+  list-style: none; padding: 0; margin: 10px 0 0;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 20px;
+}
+.keyboard-shortcuts-list li {
+  display: flex; align-items: flex-start; gap: 10px; min-width: 0;
+  color: var(--text); font-size: 13px; line-height: 1.4;
+}
+.keyboard-shortcuts-list kbd {
+  flex: 0 1 auto; max-width: 48%; padding: 2px 7px; border-radius: 5px;
+  border: 1px solid var(--control-border, var(--border));
+  background: var(--bg-elev-2); color: var(--text);
+  font-family: inherit; font-size: 12px; font-weight: 600; overflow-wrap: anywhere;
+}
+.keyboard-shortcuts-list span { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 820px) {
+  .keyboard-shortcuts-list { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Stable model picker widths prevent labels from shrinking the picker itself. */
+#chat-model-select {
+  width: 320px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.chat-toolbar .toolbar-group:has(> #chat-model-select) { min-width: 0; max-width: 100%; }
+
+@media screen and (max-width: 820px) {
+  select.js-browser-mode {
+    flex: 1 1 auto;
+    width: 200px;
+    padding-left: 8px;
+    padding-right: 26px;
+  }
+  .browser-mode-label { gap: 6px; }
+}
+
+/* Keep the two-line mobile composer placeholder fully visible. */
+@media (max-width: 640px) {
+  .composer textarea#chat-input {
+    height: 68px;
+    min-height: 68px;
+    box-sizing: border-box;
+    padding-top: 7px;
+    padding-bottom: 7px;
+  }
+}
+
+/* Antigravity run 2: chat controls, notifications, timestamps and color picker */
+#btn-chat-new { white-space: nowrap; flex: 0 0 auto; }
+.sidebar #btn-new-chat { min-height: 32px; white-space: nowrap; }
+html body .toast-wrap {
+  position: fixed; top: 12px; bottom: auto; right: 16px; left: auto;
+  width: min(360px, calc(100vw - 32px)); max-width: calc(100vw - 32px);
+  z-index: 1200; pointer-events: none;
+}
+.msg-time {
+  margin-left: 6px; font-size: 11px; color: var(--text-muted);
+  opacity: 0; white-space: nowrap; transition: opacity .12s;
+}
+.msg-row:hover .msg-time, .msg-row:focus-within .msg-time { opacity: 1; }
+@media (hover: none) { .msg-time { opacity: 1; } }
+.bot-color-picker { position: relative; display: block; width: 64px; height: 42px; flex: 0 0 auto; align-self: flex-start; }
+.bot-color-preview {
+  position: absolute; inset: 4px; border-radius: 4px; pointer-events: none;
+  border: 1px solid rgba(255,255,255,.18); box-sizing: border-box;
+}
+html body input[type="color"]#bm-color {
+  width: 64px; min-width: 64px; max-width: 64px;
+  height: 42px; min-height: 42px; max-height: 42px;
+  flex: 0 0 42px;
+}
+html body select#header-model-select, html body select#chat-model-select {
+  color: var(--text, #f1f5f9); opacity: 1;
+}
+@media (max-width: 480px) {
+  html body .toast-wrap { top: 8px; right: 8px; left: 8px; width: auto; }
+}
+
+.attach-progress { display: flex; align-items: center; gap: 8px; padding: 4px 8px; font-size: 12px; color: var(--text, inherit); }
+.attach-progress[hidden] { display: none; }
+
+
+/* Final accessibility and responsive layout rules */
+html body .toast-wrap {
+  position: fixed !important; top: 8px !important; bottom: auto !important;
+  right: 12px !important; left: auto !important;
+  width: min(360px, calc(100vw - 24px)) !important;
+  max-width: calc(100vw - 24px) !important;
+  max-height: 35dvh !important; overflow: hidden !important;
+  pointer-events: none !important; z-index: 1200;
+}
+html body .toast-wrap .toast, html body .toast-wrap .toast * {
+  pointer-events: none !important;
+}
+html body .toast-wrap .toast {
+  box-sizing: border-box; max-width: 100%; overflow-wrap: anywhere;
+}
+
+html body #sidebar .brand-title { white-space: nowrap; overflow: visible; }
+html body #quick-actions-bar {
+  height: auto !important; max-height: none !important;
+  overflow: visible !important; flex-wrap: wrap !important;
+  flex-shrink: 0 !important;
+}
+html body #quick-actions-bar > * {
+  flex-shrink: 0; max-width: 100%; white-space: normal;
+}
+
+
+html body .composer .mic-status {
+  white-space: normal !important; overflow: visible !important;
+  text-overflow: clip !important; overflow-wrap: anywhere;
+  min-width: 0; line-height: 1.35; max-height: none !important; height: auto !important;
+}
+html body .composer .mic-autosend-wrap { white-space: nowrap; flex: 0 0 auto; }
+
+html body .composer:has(#mic-status:not(.hidden)) #composer-hint,
+html body .composer:has(#mic-device-select:not(.hidden)) #composer-hint {
+  display: none !important;
+}
+html body .composer:has(#mic-status:not(.hidden)) .composer-actions,
+html body .composer:has(#mic-device-select:not(.hidden)) .composer-actions {
+  display: grid !important;
+  grid-template-columns: minmax(0, 150px) 36px minmax(0, 1fr) auto auto;
+  align-items: center; gap: 6px;
+}
+html body .composer:has(#mic-status:not(.hidden)) .composer-left-controls,
+html body .composer:has(#mic-device-select:not(.hidden)) .composer-left-controls {
+  display: contents !important;
+}
+html body .composer:has(#mic-status:not(.hidden)) #mic-device-select,
+html body .composer:has(#mic-device-select:not(.hidden)) #mic-device-select {
+  grid-column: 1; grid-row: 1; width: 100%; min-width: 0; max-width: 150px; box-sizing: border-box;
+}
+html body .composer:has(#mic-status:not(.hidden)) #mic-level-wrap,
+html body .composer:has(#mic-device-select:not(.hidden)) #mic-level-wrap {
+  grid-column: 2; grid-row: 1; width: 36px; box-sizing: border-box;
+}
+html body .composer:has(#mic-status:not(.hidden)) #mic-status {
+  grid-column: 3; grid-row: 1;
+}
+html body .composer:has(#mic-status:not(.hidden)) .mic-autosend-wrap,
+html body .composer:has(#mic-device-select:not(.hidden)) .mic-autosend-wrap {
+  grid-column: 4; grid-row: 1;
+}
+html body .composer:has(#mic-status:not(.hidden)) .composer-right-controls,
+html body .composer:has(#mic-device-select:not(.hidden)) .composer-right-controls {
+  grid-column: 5; grid-row: 1; flex-wrap: nowrap; gap: 6px;
+}
+@media screen and (max-width: 1000px) {
+  html body .composer:has(#mic-status:not(.hidden)) .composer-actions,
+  html body .composer:has(#mic-device-select:not(.hidden)) .composer-actions {
+    grid-template-columns: minmax(0, 1fr) 36px auto;
+  }
+  html body .composer:has(#mic-status:not(.hidden)) .mic-autosend-wrap,
+  html body .composer:has(#mic-device-select:not(.hidden)) .mic-autosend-wrap {
+    grid-column: 3; grid-row: 1;
+  }
+  html body .composer:has(#mic-status:not(.hidden)) #mic-status {
+    grid-column: 1 / -1; grid-row: 2;
+  }
+  html body .composer:has(#mic-status:not(.hidden)) .composer-right-controls,
+  html body .composer:has(#mic-device-select:not(.hidden)) .composer-right-controls {
+    grid-column: 1 / -1; grid-row: 3; justify-content: flex-end;
+  }
+}
+
+@media screen and (max-width: 820px) {
+  html body .app-shell > #sidebar {
+    width: min(310px, calc(100vw - 32px));
+    max-width: calc(100vw - 16px);
+    box-sizing: border-box;
+  }
+  html body .app-shell.sidebar-collapsed > #sidebar.open {
+    display: flex !important; left: 0 !important;
+    width: min(310px, calc(100vw - 32px)) !important;
+    min-width: 0 !important; padding: 14px 12px !important;
+    opacity: 1 !important; pointer-events: auto !important;
+    visibility: visible !important; transform: none !important;
+  }
+  html body #sidebar .brand-row {
+    display: flex; flex-wrap: wrap; align-items: center;
+    gap: 6px; min-width: 0; flex-shrink: 0;
+  }
+  html body #sidebar .brand-row > .brand {
+    flex: 1 1 100%; width: 100%; min-width: 0; overflow: visible;
+  }
+  html body #sidebar .brand-row > .brand > div { min-width: 0; }
+  html body #sidebar .brand-sub { white-space: normal; overflow: visible; }
+  html body #sidebar .brand-row > div:last-child {
+    display: flex; flex: 1 0 100%; align-items: center;
+    justify-content: flex-start; gap: 6px;
+  }
+  html body #sidebar #btn-new-bot,
+  html body #sidebar #btn-mobile-sidebar-close {
+    flex: 0 0 auto !important; width: auto !important;
+    min-width: 32px; white-space: nowrap !important;
+    overflow: visible !important; padding: 5px 9px !important;
+  }
+
+  html body .app-shell > .main-area > header.topbar .topbar-left {
+    min-width: 0 !important; max-width: 100% !important; overflow: visible !important;
+  }
+  html body .app-shell > .main-area > header.topbar .topbar-title-wrap {
+    flex: 1 1 auto !important; min-width: 0 !important; overflow: visible !important;
+  }
+  html body .app-shell > .main-area > header.topbar .topbar-title {
+    display: block !important; flex: 1 1 100%; width: 100%;
+    white-space: normal !important; overflow: visible !important;
+    text-overflow: clip !important; overflow-wrap: anywhere;
+  }
+  html body .app-shell > .main-area > header.topbar #gpu-pill {
+    display: flex !important; flex: 0 1 auto !important;
+    width: auto !important; min-width: 0 !important; max-width: 100% !important;
+    height: auto !important; box-sizing: border-box;
+    overflow: visible !important; white-space: normal !important;
+  }
+  html body .app-shell > .main-area > header.topbar #gpu-label {
+    display: flex !important; flex-wrap: wrap !important;
+    min-width: 0 !important; max-width: 100% !important;
+    overflow: visible !important; white-space: normal !important;
+  }
+  html body .app-shell > .main-area > header.topbar #gpu-label .sensor-block {
+    flex: 0 1 auto !important; flex-wrap: wrap; max-width: 100%;
+    min-width: 0; white-space: normal !important; overflow: visible !important;
+  }
+  html body .app-shell > .main-area > header.topbar #gpu-label .sensor-name,
+  html body .app-shell > .main-area > header.topbar #gpu-label .sensor-temp {
+    max-width: 100%; white-space: normal !important;
+    overflow: visible !important; overflow-wrap: anywhere;
+  }
+}
+
+#files-drawer .ws-file-row { flex-wrap: wrap; }
+#files-drawer .ws-file-name, #files-drawer .ws-file-meta {
+  white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere;
+}
+
+@media screen and (max-width: 820px) {
+  html body .app-shell > #sidebar:not(.open) {
+    left: -100vw !important;
+  }
+  html body .app-shell.sidebar-collapsed > #sidebar:not(.open) {
+    left: -100vw !important;
+  }
+  html body .app-shell, html body .main-area {
+    overflow: clip;
+  }
+  html body .app-shell > .main-area {
+    min-width: 0;
+    max-width: 100%;
+  }
 }

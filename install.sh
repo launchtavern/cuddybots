@@ -42,6 +42,16 @@ if ! ".venv/bin/python" -c 'import pypdf' >/dev/null 2>&1; then
   echo " but PDFs may not index until you run: .venv/bin/python -m pip install pypdf"
 fi
 
+if ! ".venv/bin/python" -c 'import faster_whisper' >/dev/null 2>&1; then
+  echo " Retrying offline voice (faster-whisper) install..."
+  ".venv/bin/python" -m pip install 'faster-whisper>=1.0.0' || true
+fi
+if ! ".venv/bin/python" -c 'import faster_whisper' >/dev/null 2>&1; then
+  echo
+  echo " Offline voice dictation (faster-whisper) could not be installed."
+  echo " Cuddybots still runs, and you can retry with: .venv/bin/python -m pip install faster-whisper"
+fi
+
 chmod +x start.sh "Cuddybots.command" 2>/dev/null || true
 
 echo

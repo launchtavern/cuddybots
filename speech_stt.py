@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Cuddybots v2.1.2 - Local-first Speech-to-Text (faster-whisper, CPU int8, zero cloud)."""
 
+import json
+import re
 import importlib.util
 import io
 import os
@@ -267,12 +269,53 @@ def _guess_ext(content_type: str, filename: str) -> str:
     return ".webm"
 
 
+
+def clean_transcript(value):
+    if isinstance(value, dict):
+        value = value.get("text") or value.get("transcript") or ""
+    if not isinstance(value, str):
+        return ""
+    t = value.strip()
+    if not t:
+        return ""
+    if t.startswith(("{", "[")):
+        try:
+            obj = json.loads(t)
+        except Exception:
+            m = re.search(r'"(?:text|transcript)"\s*:\s*"((?:\\.|[^"\\])*)"', t)
+            if not m:
+                return ""
+            try:
+                t = json.loads('"' + m.group(1) + '"')
+            except Exception:
+                return ""
+        else:
+            if not isinstance(obj, dict):
+                return ""
+            t = obj.get("text") or obj.get("transcript") or ""
+            if not isinstance(t, str):
+                return ""
+    t = re.sub(r"<\|[^>]*\|>", "", t)
+    # English dictation can occasionally contain isolated characters from another script.
+    if len(re.findall(r"[A-Za-z]", t)) >= 6:
+        foreign = re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", t)
+        if len(foreign) <= 2:
+            t = re.sub(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", "", t)
+    t = re.sub(r"\b(?:cutty|cuddie|cuddle|cuddy|cuty|kutty|kuddy)[ -]?bots\b", "Cuddybots", t, flags=re.I) if re.search(r"bots", t, re.I) else t
+    # Discard malformed partial JSON rather than putting a garbled fragment in chat.
+    if re.search(r'["\\]*\s*[}\]]\s*[,}\]"]', t) or re.search(r'^\s*["\']?\s*(?:text|transcript|segments)"\s*:', t):
+        return ""
+    t = re.sub(r'[{}\[\]\\]', " ", t)
+    t = t.strip(" \t\r\n\",:")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t if any(c.isalnum() for c in t) else ""
+
 def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename: str = "") -> dict:
     """Transcribe recorded audio bytes locally using faster-whisper."""
     if not audio_bytes or len(audio_bytes) < 64:
         return {
             "ok": False,
-            "error": "No audio was captured. Make sure your microphone is not muted and speak before stopping.",
+            "error": "No speech detected. Make sure your microphone is not muted and speak before stopping.",
         }
     if len(audio_bytes) > MAX_AUDIO_BYTES:
         return {
@@ -298,7 +341,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename:
                     "rms": 0.0,
                     "engine": "faster-whisper",
                     "model": DEFAULT_MODEL,
-                    "detail": "The recording was empty. Check that the right microphone is selected.",
+                    "detail": "No speech detected. The recording was empty. Check that the right microphone is selected.",
                 }
             if rms < 0.0015:
                 return {
@@ -309,7 +352,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename:
                     "rms": round(rms, 5),
                     "engine": "faster-whisper",
                     "model": DEFAULT_MODEL,
-                    "detail": "No sound was detected in the recording. Check your mic picker, mute switch, or Windows Sound input.",
+                    "detail": "No speech detected. Check your mic picker, mute switch, or Windows Sound input.",
                 }
             audio_input = audio_arr
         else:
@@ -320,20 +363,97 @@ def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename:
             finally:
                 os.close(fd)
             audio_input, duration, rms = _decode_non_wav_to_float32_16k(temp_path)
+            if len(audio_input) == 0 or rms < 0.0015:
+                return {
+                    "ok": True,
+                    "text": "",
+                    "silent": True,
+                    "duration": round(float(duration), 2),
+                    "rms": round(float(rms), 5),
+                    "engine": "faster-whisper",
+                    "model": DEFAULT_MODEL,
+                    "detail": "No speech detected. Check your mic picker, mute switch, or Windows Sound input.",
+                }
 
-        segments, info = model.transcribe(
-            audio_input,
-            language="en",
-            beam_size=1,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400},
-        )
-        parts = []
-        for seg in segments:
-            t = (getattr(seg, "text", "") or "").strip()
-            if t:
-                parts.append(t)
-        transcript = " ".join(parts).strip()
+        import numpy as np
+        # Keep quiet speech audible without clipping already loud recordings.
+        if len(audio_input):
+            peak = float(np.max(np.abs(audio_input)))
+            if 0.005 <= peak < 0.35:
+                audio_input = (audio_input * min(0.8 / peak, 8.0)).astype(np.float32)
+
+        # Reject non-speech before transcription. Whisper can hallucinate words
+        # such as "You" when given background noise, especially on the retry
+        # that runs without voice detection.
+        from faster_whisper.vad import get_speech_timestamps, VadOptions
+        speech = get_speech_timestamps(
+            np.asarray(audio_input, dtype=np.float32),
+            VadOptions(threshold=0.5, min_speech_duration_ms=100,
+                       min_silence_duration_ms=400, speech_pad_ms=100),
+        ) if len(audio_input) else []
+        if not speech:
+            return {
+                "ok": True,
+                "text": "",
+                "silent": True,
+                "duration": round(float(duration), 2),
+                "rms": round(float(rms), 5) if rms is not None else None,
+                "engine": "faster-whisper",
+                "model": DEFAULT_MODEL,
+                "detail": "No speech detected. Check your mic picker, mute switch, or Windows Sound input.",
+            }
+
+        def decode(vad=True):
+            kw = dict(language="en", beam_size=5, vad_filter=vad,
+                      condition_on_previous_text=False)
+            if vad:
+                kw["vad_parameters"] = {"min_silence_duration_ms": 400, "speech_pad_ms": 400}
+            else:
+                kw["temperature"] = 0.0
+            segs, inf = model.transcribe(audio_input, **kw)
+            segments_list = list(segs)
+            kept = []
+            for seg in segments_list:
+                no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+                avg = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+                if no_speech >= 0.6 and (no_speech >= 0.85 or avg < -0.5):
+                    continue
+                kept.append(seg)
+            segments_list = kept
+            text = clean_transcript(" ".join((getattr(seg, "text", "") or "").strip()
+                                            for seg in segments_list).strip())
+            scores = [float(getattr(seg, "avg_logprob", 0.0) or 0.0) for seg in segments_list]
+            score = sum(scores) / len(scores) if scores else -10.0
+            repeated = bool(re.search(r"\b(\w+)(?:[\s,]+\1){2,}\b", text, flags=re.I))
+            if repeated:
+                score -= 1.0
+            return text, inf, score, repeated
+
+        transcript, info, score, repeated = decode(True)
+        # Voice detection can discard most of a quiet or uneven recording while
+        # returning a confident fragment. Compare against the full audio when
+        # the recognized text is unusually short for the amount of sound.
+        active_seconds = 0.0
+        if len(audio_input):
+            frame = 320
+            count = len(audio_input) // frame
+            if count:
+                frames = np.asarray(audio_input[:count * frame], dtype=np.float32).reshape(count, frame)
+                energy = np.sqrt(np.mean(frames * frames, axis=1))
+                threshold = max(0.008, float(np.percentile(energy, 90)) * 0.18)
+                active_seconds = float(np.count_nonzero(energy >= threshold)) * frame / 16000.0
+        words = re.findall(r"\w+", transcript)
+        possibly_short = active_seconds >= 1.8 and len(words) < max(3, int(active_seconds * 1.1))
+        if len(audio_input) and (not transcript or score < -0.65 or repeated or possibly_short):
+            alternate, alternate_info, alternate_score, alternate_repeated = decode(False)
+            alternate_words = re.findall(r"\w+", alternate)
+            more_complete = (possibly_short and len(alternate_words) > len(words) + 1
+                             and alternate_score >= -0.9 and not alternate_repeated)
+            if alternate and (not transcript or more_complete or
+                              (alternate_score > score and (score < -0.65 or repeated))):
+                transcript = alternate
+                info = alternate_info
+
         if not duration and info is not None:
             duration = float(getattr(info, "duration", 0.0) or 0.0)
         return {
@@ -344,7 +464,7 @@ def transcribe_audio_bytes(audio_bytes: bytes, content_type: str = "", filename:
             "rms": round(rms, 5) if rms is not None else None,
             "engine": "faster-whisper",
             "model": DEFAULT_MODEL,
-            "detail": "" if transcript else "Audio was recorded, but no clear speech was recognized. Try speaking closer to the mic or picking another input.",
+            "detail": "" if transcript else "No speech detected. Try speaking closer to the mic or picking another input.",
         }
     except Exception as e:
         return {
